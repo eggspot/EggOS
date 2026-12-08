@@ -7,7 +7,9 @@
 //! framebuffers the kernel gives it, and its cursor window shows the pointer (#197); an RK3568's
 //! or RK3588's VOP2 is taken over the same way, the RK3568's lit on HDMI when it is dark. The
 //! DE2 mixer that feeds HDMI is lit on HDMI at the screen's own mode when a screen answers, and
-//! every mixer shows the pointer on its video channel.
+//! every mixer shows the pointer on its video channel. An MSM8996's MDP5 whose other interfaces
+//! are idle is lit on HDMI at the screen's own mode, split across two layer mixers when one does
+//! not reach.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -23,7 +25,11 @@ use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
 use eggos_drivers::gpu::allwinner_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
-use eggos_drivers::gpu::qualcomm_mdp5::{self, Mdp5, Pipe};
+use eggos_drivers::gpu::qualcomm_display::Msm8996Hdmi;
+use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
+use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
+use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
+use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
 use eggos_drivers::gpu::rockchip_display::{self, Rk3568Hdmi, RockchipHdmi};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
@@ -108,7 +114,8 @@ enum Engine {
     },
     Mdp5 {
         mdp: Mdp5<Mmio>,
-        pipe: Pipe,
+        scanout: Scanout,
+        screen: Option<(Msm8996Hdmi<Mmio>, Timing)>,
     },
 }
 
@@ -143,7 +150,7 @@ extern "C" fn flip(context: usize, address: u64) {
         Engine::Vop { vop, .. } => vop.flip(address),
         Engine::Vop2 { vop, .. } => vop.flip(address),
         Engine::Mixer { mixer, channel, .. } => mixer.flip(*channel, address),
-        Engine::Mdp5 { mdp, pipe } => mdp.flip(*pipe, address),
+        Engine::Mdp5 { mdp, scanout, .. } => mdp.flip(*scanout, address),
     }
 }
 
@@ -152,7 +159,7 @@ extern "C" fn flipped(context: usize) -> bool {
         Engine::Vop { vop, .. } => vop.flipped(),
         Engine::Vop2 { vop, .. } => vop.flipped(),
         Engine::Mixer { mixer, .. } => mixer.flipped(),
-        Engine::Mdp5 { mdp, pipe } => mdp.flipped(*pipe),
+        Engine::Mdp5 { mdp, scanout, .. } => mdp.flipped(*scanout),
     }
 }
 
@@ -200,6 +207,21 @@ extern "C" fn light(context: usize, address: u64) -> bool {
                 &mut pause,
             );
             lit.map(|lit_channel| *channel = lit_channel).is_ok()
+        }
+        Engine::Mdp5 {
+            mdp,
+            scanout,
+            screen: Some((hdmi, timing)),
+        } => {
+            let stride = timing.width * 4;
+            let lit = hdmi.light(
+                mdp,
+                timing,
+                (address, stride),
+                &mut waiting(MODE_SET_MS),
+                &mut pause,
+            );
+            lit.map(|lit_scanout| *scanout = lit_scanout).is_ok()
         }
         _ => false,
     }
@@ -387,6 +409,61 @@ fn mixer_screen(calls: &ProbeCalls, identifier: &[u8]) -> Option<MixerScreen> {
     })
 }
 
+fn mapped_entries<const N: usize>(
+    calls: &ProbeCalls,
+    tree: &'static [u8],
+    compatible: &[u8],
+) -> Option<[Mmio; N]> {
+    let node = fdt::enabled_compatible(tree, compatible)?;
+    let mut mapped = alloc::vec::Vec::with_capacity(N);
+    for (start, length) in node.reg_entries().take(N) {
+        let at = (calls.map_window)(calls.context, start, length);
+        if at == 0 {
+            return None;
+        }
+        // SAFETY: the kernel mapped this register block as device memory for good.
+        mapped.push(unsafe { Mmio::new(at, length as usize) });
+    }
+    mapped.try_into().ok()
+}
+
+fn powered_clocks(calls: &ProbeCalls) -> Result<Option<Mmcc<Mmio>>, &'static str> {
+    let Some(regs) = device_tree(calls).and_then(|tree| {
+        mapped_node(calls, tree, qualcomm_mmcc::COMPATIBLE)
+    }) else {
+        return Ok(None);
+    };
+    let mmcc = Mmcc { regs };
+    match mmcc.power_up_display(&mut waiting(MODE_SET_MS)) {
+        true => Ok(Some(mmcc)),
+        false => Err("the display's power domain did not come up"),
+    }
+}
+
+fn msm8996_screen(
+    calls: &ProbeCalls,
+    mdp: &Mdp5<Mmio>,
+    mmcc: Option<Mmcc<Mmio>>,
+) -> Option<(Msm8996Hdmi<Mmio>, Timing)> {
+    if !mdp.interface_free(HDMI_INTERFACE) {
+        return None;
+    }
+    let tree = device_tree(calls)?;
+    let [pll, lane_0, lane_1, lane_2, lane_3, phy] =
+        mapped_entries::<6>(calls, tree, qualcomm_hdmi_phy::COMPATIBLE)?;
+    let hdmi = Msm8996Hdmi {
+        hdmi: QualcommHdmi::new(mapped_node(calls, tree, qualcomm_hdmi::COMPATIBLE)?),
+        phy: HdmiPhy {
+            pll,
+            lanes: [lane_0, lane_1, lane_2, lane_3],
+            phy,
+        },
+        mmcc: mmcc?,
+    };
+    let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
+    Some((hdmi, timing))
+}
+
 fn cursor_block(host: &Host) -> Option<abi::DmaBlock> {
     let mut block = abi::DmaBlock {
         cpu: core::ptr::null_mut(),
@@ -467,11 +544,28 @@ fn found(
         return Ok((engine, plane, false, false));
     }
     if identifier == qualcomm_mdp5::COMPATIBLE {
+        let mmcc = powered_clocks(calls)?;
         let mdp = Mdp5::new(regs).ok_or("the display processor is not an MDP5")?;
+        if let Some((hdmi, timing)) = msm8996_screen(calls, &mdp, mmcc) {
+            let plane = (0, timing.width, timing.height, timing.width * 4);
+            let engine = Engine::Mdp5 {
+                mdp,
+                scanout: Scanout {
+                    pipe: qualcomm_mdp5::Pipe::Rgb0,
+                    right: None,
+                },
+                screen: Some((hdmi, timing)),
+            };
+            return Ok((engine, plane, true, true));
+        }
         let lit = mdp.lit_pipe().ok_or("the bootloader lit no 32-bit pipe")?;
         let plane = (lit.address, lit.width, lit.height, lit.stride);
-        let pipe = lit.pipe;
-        return Ok((Engine::Mdp5 { mdp, pipe }, plane, true, false));
+        let engine = Engine::Mdp5 {
+            mdp,
+            scanout: lit.scanout(),
+            screen: None,
+        };
+        return Ok((engine, plane, true, false));
     }
     Err("not a display controller this module drives")
 }

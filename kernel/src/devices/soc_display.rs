@@ -8,7 +8,8 @@
 //! is taken over the same way, and an RK3568's VOP2 left dark, or feeding HDMI, is lit on HDMI
 //! at the screen's own mode. The DE2 mixer that feeds HDMI (the H3's and H5's first, the A64's
 //! second) is lit on HDMI at the screen's own mode when a screen answers; every mixer shows the
-//! pointer on its video channel.
+//! pointer on its video channel. An MSM8996's MDP5 whose other interfaces are idle is lit on
+//! HDMI at the screen's own mode, split across two layer mixers when one does not reach.
 
 use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
@@ -21,7 +22,11 @@ use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
 use eggos_drivers::gpu::allwinner_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
-use eggos_drivers::gpu::qualcomm_mdp5::{self, Mdp5, Pipe};
+use eggos_drivers::gpu::qualcomm_display::Msm8996Hdmi;
+use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
+use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
+use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
+use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
 use eggos_drivers::gpu::rockchip_display::{self, Rk3568Hdmi, RockchipHdmi};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
@@ -147,16 +152,16 @@ impl FlipEngine for MixerEngine {
 
 struct Mdp5Engine {
     mdp: Mdp5<Mmio>,
-    pipe: Pipe,
+    scanout: Scanout,
 }
 
 impl FlipEngine for Mdp5Engine {
     fn flip(&mut self, address: u64) {
-        self.mdp.flip(self.pipe, address);
+        self.mdp.flip(self.scanout, address);
     }
 
     fn flipped(&mut self) -> bool {
-        self.mdp.flipped(self.pipe)
+        self.mdp.flipped(self.scanout)
     }
 }
 
@@ -369,16 +374,99 @@ fn probe_allwinner(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError
     crate::display::flipping::take_over(probe, engine, plane, false)
 }
 
+fn mapped_entries<const N: usize>(
+    probe: &mut dyn Probe,
+    tree: &'static [u8],
+    compatible: &[u8],
+) -> Option<[Mmio; N]> {
+    let node = fdt::enabled_compatible(tree, compatible)?;
+    let mut mapped = alloc::vec::Vec::with_capacity(N);
+    for (start, length) in node.reg_entries().take(N) {
+        let virt = probe
+            .map_window(PhysicalRange::from_start_length(start, length))
+            .ok()?;
+        // SAFETY: `map_window` mapped this register block as device memory for good.
+        mapped.push(unsafe { Mmio::new(virt, length as usize) });
+    }
+    mapped.try_into().ok()
+}
+
+fn msm8996_hdmi(probe: &mut dyn Probe, mmcc: Mmcc<Mmio>) -> Option<Msm8996Hdmi<Mmio>> {
+    let tree = probe.device_tree()?;
+    let hdmi = mapped_node(probe, tree, qualcomm_hdmi::COMPATIBLE)?;
+    let [pll, lane_0, lane_1, lane_2, lane_3, phy] =
+        mapped_entries::<6>(probe, tree, qualcomm_hdmi_phy::COMPATIBLE)?;
+    Some(Msm8996Hdmi {
+        hdmi: QualcommHdmi::new(hdmi),
+        phy: HdmiPhy {
+            pll,
+            lanes: [lane_0, lane_1, lane_2, lane_3],
+            phy,
+        },
+        mmcc,
+    })
+}
+
+/// Lights an MSM8996's MDP5 on HDMI at the screen's own mode (#198): when no other interface's
+/// timing generator runs and a screen answers.
+fn light_qualcomm_hdmi(
+    probe: &mut dyn Probe,
+    mdp: &Mdp5<Mmio>,
+    mmcc: Option<Mmcc<Mmio>>,
+) -> Option<Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError>> {
+    if !mdp.interface_free(HDMI_INTERFACE) {
+        return None;
+    }
+    let hdmi = msm8996_hdmi(probe, mmcc?)?;
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    let timing = hdmi.preferred_timing(&mut || deadline.keep_waiting())?;
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    Some((|| -> Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, true)?,
+            own_buffer(probe, bytes, true)?,
+        ];
+        let mut deadline = probe.deadline(MODE_SET_MS);
+        let scanout = hdmi
+            .light(
+                mdp,
+                &timing,
+                (buffers[0].address, stride),
+                &mut || deadline.keep_waiting(),
+                &mut |microseconds| pause_on(&*probe, microseconds),
+            )
+            .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers, scanout))
+    })())
+}
+
 fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
+    let mmcc = probe
+        .device_tree()
+        .and_then(|tree| mapped_node(probe, tree, qualcomm_mmcc::COMPATIBLE))
+        .map(|regs| Mmcc { regs });
+    if let Some(mmcc) = mmcc.as_ref() {
+        let mut deadline = probe.deadline(MODE_SET_MS);
+        if !mmcc.power_up_display(&mut || deadline.keep_waiting()) {
+            return Err(ProbeError::Refused(
+                "the display's power domain did not come up",
+            ));
+        }
+    }
     let mdp = Mdp5::new(registers(probe, id)?)
         .ok_or(ProbeError::Refused("the display processor is not an MDP5"))?;
+    if let Some(lit) = light_qualcomm_hdmi(probe, &mdp, mmcc) {
+        let (width, height, stride, buffers, scanout) = lit?;
+        return install_flipping(Mdp5Engine { mdp, scanout }, (width, height, stride), buffers);
+    }
     let lit = mdp
         .lit_pipe()
         .ok_or(ProbeError::Refused("the bootloader lit no 32-bit pipe"))?;
     let plane = (lit.address, lit.width, lit.height, lit.stride);
     let engine = Mdp5Engine {
         mdp,
-        pipe: lit.pipe,
+        scanout: lit.scanout(),
     };
     crate::display::flipping::take_over(probe, engine, plane, true)
 }

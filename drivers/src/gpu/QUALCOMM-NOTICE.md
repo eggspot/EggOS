@@ -1,4 +1,4 @@
-# Notices for Qualcomm's MDP5 (`drivers/src/gpu/qualcomm_mdp5.rs`)
+# Notices for Qualcomm's MDP5 and HDMI (`drivers/src/gpu/qualcomm_*.rs`)
 
 The MDP5 source pipes' registers, the flush bits of control path 0 and the two block layouts
 (`qualcomm_mdp5.rs`, D549) are taken from Qualcomm's Little Kernel bootloader as kept in
@@ -6,6 +6,16 @@ lk2nd: `platform/msm_shared/mdp5.c`, `platform/msm_shared/include/mdp5.h` and th
 `platform/<chip>/include/platform/iomap.h` headers of the MSM8226, MSM8974, MSM8916, MSM8953,
 MSM8994 and MSM8996. They are published under the BSD 3-clause licence below. EggOS's code is
 its own, written from them. The notice is reproduced as the licence requires.
+
+The MDP5's mode setting and split display (`qualcomm_mdp5.rs`), the HDMI transmitter
+(`qualcomm_hdmi.rs`), the MSM8996 HDMI PHY and PLL (`qualcomm_hdmi_phy.rs`), the display's
+multimedia clocks (`qualcomm_mmcc.rs`) and their glue (`qualcomm_display.rs`, #198) were
+learned from Linux's `drivers/gpu/drm/msm/` (`disp/mdp5/mdp5_cfg.c`, `mdp5_ctl.c`,
+`mdp5_crtc.c`, `mdp5_plane.c`, `mdp5_mixer.c`, `mdp5_encoder.c`, `disp/mdp_format.c`,
+`hdmi/hdmi.c`, `hdmi_bridge.c`, `hdmi_i2c.c`, `hdmi_phy_8996.c`, and the register descriptions
+`registers/display/mdp5.xml`, `mdp_common.xml` and `hdmi.xml`) and
+`drivers/clk/qcom/mmcc-msm8996.c` (GPL-2.0, read as facts about the hardware; nothing is copied).
+The PHY's drive levels and fixed PLL values are the hardware's register values.
 
 ## Qualcomm Little Kernel
 
