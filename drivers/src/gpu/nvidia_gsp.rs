@@ -217,3 +217,18 @@ mod tests {
         assert_eq!(gsp_firmware(&elf(&[(".text", &[0])]), "tu10x"), None);
     }
 }
+
+/// The devices the `nvidia-display` driver module takes (#221): NVIDIA's display controllers
+/// (PCI class 03h, subclasses 00h and 02h).
+pub const MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] = &[
+    crate::module::index::ModuleMatch::PciVendorClass {
+        vendor: 0x10de,
+        class: 0x03,
+        subclass: 0x00,
+    },
+    crate::module::index::ModuleMatch::PciVendorClass {
+        vendor: 0x10de,
+        class: 0x03,
+        subclass: 0x02,
+    },
+];

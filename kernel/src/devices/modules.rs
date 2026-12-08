@@ -1206,6 +1206,14 @@ fn device_of(node: &DeviceNode, mapped: &[usize; abi::MOST_REGIONS]) -> abi::Dev
         region_count: count,
         regions,
         identifier,
+        pci_address: match node.identity {
+            Identity::Pci(function) => {
+                u32::from(function.address.bus) << 8
+                    | u32::from(function.address.device) << 3
+                    | u32::from(function.address.function)
+            }
+            _ => 0,
+        },
     }
 }
 

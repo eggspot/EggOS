@@ -134,6 +134,8 @@ pub struct Device {
     pub regions: [Region; MOST_REGIONS],
     /// A device-tree node's first `compatible` string, an ACPI device's `_HID`, zero-padded.
     pub identifier: [u8; IDENTIFIER_BYTES],
+    /// The PCI function's bus, device and function (`bus << 8 | device << 3 | function`).
+    pub pci_address: u32,
 }
 
 impl Device {

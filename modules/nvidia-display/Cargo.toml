@@ -1,0 +1,18 @@
+[package]
+name = "eggos-module-nvidia-display"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+eggos-drivers = { path = "../../drivers" }
+eggos-hal = { path = "../../hal" }
+
+[lints]
+workspace = true
