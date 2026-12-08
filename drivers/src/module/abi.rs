@@ -17,6 +17,8 @@ pub const NAME_BYTES: usize = 24;
 pub const REASON_BYTES: usize = 64;
 /// The most register regions a device lists.
 pub const MOST_REGIONS: usize = 6;
+/// The bytes of a device's identifying string.
+pub const IDENTIFIER_BYTES: usize = 64;
 
 /// A module's entry: called once, after linking, with the kernel's services.
 pub type Entry = extern "C" fn(host: &'static Host) -> &'static Module;
@@ -85,6 +87,20 @@ pub struct Device {
     pub coherent: bool,
     pub region_count: u32,
     pub regions: [Region; MOST_REGIONS],
+    /// A device-tree node's first `compatible` string, an ACPI device's `_HID`, zero-padded.
+    pub identifier: [u8; IDENTIFIER_BYTES],
+}
+
+impl Device {
+    /// [`Self::identifier`]'s bytes, up to its first zero byte.
+    pub fn identifier(&self) -> &[u8] {
+        let end = self
+            .identifier
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(IDENTIFIER_BYTES);
+        &self.identifier[..end]
+    }
 }
 
 /// The kernel's calls about the one device being probed; `context` goes back with each.
@@ -97,6 +113,30 @@ pub struct ProbeCalls {
     pub config_write: extern "C" fn(context: usize, offset: u16, value: u32),
     /// The kernel's deadline polling: whether `milliseconds` from the probe's start remain.
     pub within: extern "C" fn(context: usize, milliseconds: u64) -> bool,
+    /// Maps `bytes` of registers at `physical` as device memory; where, or 0 when the kernel
+    /// cannot now (a module loaded after boot gets only the regions [`Device`] lists).
+    pub map_window: extern "C" fn(context: usize, physical: u64, bytes: u64) -> usize,
+    /// Takes over the plane the firmware lit with the engine `port` flips: a second
+    /// framebuffer, both mapped write-combining, the kernel's display flipping between them.
+    pub install_flipping_display: extern "C" fn(context: usize, port: *const FlipPort) -> Outcome,
+}
+
+/// A display engine that shows one of two framebuffers, and the plane the firmware lit on it:
+/// its physical address, size and row bytes; `context` goes back with each call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FlipPort {
+    pub context: usize,
+    /// Shows the frame at `address` from the next frame on.
+    pub flip: extern "C" fn(context: usize, address: u64),
+    /// Whether the engine shows what the last flip named.
+    pub flipped: extern "C" fn(context: usize) -> bool,
+    pub address: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    /// Whether the engine reaches only the first 4 GiB.
+    pub below_4_gib: bool,
 }
 
 /// How a probe ended.

@@ -4,11 +4,14 @@
 //! shown half drawn. The first buffer is the one the firmware lit, the second the kernel's own.
 
 use super::{Mode, Rect, Scanout};
-use crate::devices::Deadline;
+use crate::devices::dma::DmaRegion;
+use crate::devices::{Deadline, Probe, ProbeError};
+use eggos_hal::PhysicalRange;
 use alloc::vec;
 use alloc::vec::Vec;
 
 const MAX_PENDING: usize = 16;
+const FOUR_GIGABYTES: u64 = 1 << 32;
 
 /// A display engine that shows a frame at a device address and says when it does.
 pub trait FlipEngine: Send {
@@ -129,3 +132,46 @@ impl<E: FlipEngine> Scanout for FlippingScanout<E> {
         Ok(rects.len())
     }
 }
+
+/// Takes over the plane the firmware lit (its physical address, size and row bytes) with
+/// `engine` (D548): a second framebuffer of the kernel's, both mapped write-combining, and the
+/// kernel's display flipping between them. `below_4_gib` engines get a second framebuffer in
+/// the first 4 GiB or none.
+pub fn take_over<E: FlipEngine + 'static>(
+    probe: &mut dyn Probe,
+    engine: E,
+    (address, width, height, stride): (u64, u32, u32, u32),
+    below_4_gib: bool,
+) -> Result<(), ProbeError> {
+    let bytes = u64::from(stride) * u64::from(height);
+    if stride < width * 4 || bytes == 0 {
+        return Err(ProbeError::Refused(
+            "the lit plane's rows are shorter than its width",
+        ));
+    }
+    let firmware = probe.map_write_combining(PhysicalRange::from_start_length(address, bytes))?;
+    let second = DmaRegion::allocate(bytes as usize)
+        .map_err(|_| ProbeError::Refused("no memory for a second framebuffer"))?;
+    let physical = second.physical();
+    if below_4_gib && physical + bytes > FOUR_GIGABYTES {
+        return Err(ProbeError::Refused(
+            "the second framebuffer lies past 4 GiB",
+        ));
+    }
+    let own = probe.map_write_combining(PhysicalRange::from_start_length(physical, bytes))?;
+    let _ = second;
+    let buffers = [
+        Buffer {
+            address,
+            window: firmware,
+        },
+        Buffer {
+            address: physical,
+            window: own,
+        },
+    ];
+    let scanout = FlippingScanout::new(engine, Mode::new(width, height), stride as usize, buffers)
+        .ok_or(ProbeError::Refused("no memory for the frame"))?;
+    super::install(scanout).map_err(|_| ProbeError::Refused("a display is already in use"))
+}
+

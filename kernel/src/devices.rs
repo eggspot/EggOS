@@ -839,7 +839,7 @@ pub fn discover_and_probe<P: Platform>(memory: &mut Memory<P>) -> Report {
         report.discovery_error = Some(error);
     }
     probe_all(&mut probe, BUILTIN);
-    modules::note_wanted::<P>(probe.table, probe.memory);
+    modules::load_at_boot::<P>(&mut probe);
     {
         let BootProbe {
             table,

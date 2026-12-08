@@ -35,6 +35,11 @@ const MODULES: &[Module] = &[
         package: "eggos-module-hd-audio",
         matches: eggos_drivers::sound::hda::MODULE_MATCHES,
     },
+    Module {
+        name: "soc-display",
+        package: "eggos-module-soc-display",
+        matches: eggos_drivers::gpu::SOC_DISPLAY_MODULE_MATCHES,
+    },
 ];
 
 /// What [`build`] made: the index, and each object with its path in the image.

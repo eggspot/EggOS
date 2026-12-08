@@ -113,36 +113,33 @@ pub fn assignments() -> Vec<(DeviceId, &'static str)> {
     assigned
 }
 
-/// Notes every unbound device of the table a module takes, maps its registers and the pages
-/// of each module wanted. Runs at boot after the built-in drivers' probing, on the boot CPU
-/// before any other starts; does nothing for a kernel built without modules.
-pub fn note_wanted<P: Platform>(table: &super::DeviceTable, memory: &mut Memory<P>) {
-    if modules().is_none_or(|index| index.is_empty()) {
+/// Notes device `id`, which module `entry` takes but which could not be offered it while the
+/// kernel booted: its registers are mapped and the module's pages kept, for the thread
+/// [`start`] runs once the file systems are mounted. On the boot CPU before any other starts.
+fn note_one<P: Platform>(
+    table: &super::DeviceTable,
+    memory: &mut Memory<P>,
+    id: DeviceId,
+    entry: &ModuleEntry<'static>,
+) {
+    let Some(node) = table.get(id) else {
+        return;
+    };
+    let mut noted = NOTED.lock();
+    let mut mapped = [0usize; abi::MOST_REGIONS];
+    for (slot, region) in mapped.iter_mut().zip(node.regions()) {
+        *slot = super::window::map::<P>(memory, region).unwrap_or(0);
+    }
+    noted.wanted.push(Wanted {
+        device: id,
+        module: entry.name,
+        mapped,
+    });
+    if noted.pages.iter().any(|pages| pages.module == entry.name) {
         return;
     }
-    let mut noted = NOTED.lock();
-    for (id, node) in table.iter() {
-        if node.binding != Binding::Unbound {
-            continue;
-        }
-        let Some(entry) = module_for(&node.identity) else {
-            continue;
-        };
-        let mut mapped = [0usize; abi::MOST_REGIONS];
-        for (slot, region) in mapped.iter_mut().zip(node.regions()) {
-            *slot = super::window::map::<P>(memory, region).unwrap_or(0);
-        }
-        noted.wanted.push(Wanted {
-            device: id,
-            module: entry.name,
-            mapped,
-        });
-        if noted.pages.iter().any(|pages| pages.module == entry.name) {
-            continue;
-        }
-        if let Some(pages) = reserve_pages::<P>(memory, &entry) {
-            noted.pages.push(pages);
-        }
+    if let Some(pages) = reserve_pages::<P>(memory, entry) {
+        noted.pages.push(pages);
     }
 }
 
@@ -384,42 +381,113 @@ impl crate::sound::SoundOutput for ModuleSound {
     }
 }
 
-struct ProbeContext {
+struct ProbeContext<'a> {
     config: Option<&'static dyn ConfigSpace>,
     address: Option<eggos_drivers::pci::Address>,
     started: u64,
     ticks_per_millisecond: u64,
+    probe: Option<&'a mut dyn super::Probe>,
+}
+
+fn context_of<'a>(context: usize) -> &'a mut ProbeContext<'a> {
+    // SAFETY: `context` is the live `ProbeContext` of this probe, used by nothing else meanwhile.
+    unsafe { &mut *(context as *mut ProbeContext<'a>) }
+}
+
+fn with_config<R>(
+    context: &ProbeContext<'_>,
+    use_it: impl FnOnce(&dyn ConfigSpace, eggos_drivers::pci::Address) -> R,
+) -> Option<R> {
+    let address = context.address?;
+    let config = match context.probe.as_deref() {
+        Some(probe) => probe.pci_config(),
+        None => context.config,
+    }?;
+    Some(use_it(config, address))
 }
 
 extern "C" fn probe_config_read(context: usize, offset: u16) -> u32 {
-    // SAFETY: `context` is the `ProbeContext` the kernel made for this probe, alive during it.
-    let context = unsafe { &*(context as *const ProbeContext) };
-    match (context.config, context.address) {
-        (Some(config), Some(address)) => config.read32(address, offset & !3),
-        _ => u32::MAX,
-    }
+    with_config(context_of(context), |config, address| {
+        config.read32(address, offset & !3)
+    })
+    .unwrap_or(u32::MAX)
 }
 
 extern "C" fn probe_config_write(context: usize, offset: u16, value: u32) {
-    // SAFETY: as for reads.
-    let context = unsafe { &*(context as *const ProbeContext) };
-    if let (Some(config), Some(address)) = (context.config, context.address) {
-        config.write32(address, offset & !3, value);
-    }
+    let _ = with_config(context_of(context), |config, address| {
+        config.write32(address, offset & !3, value)
+    });
 }
 
 extern "C" fn probe_within(context: usize, milliseconds: u64) -> bool {
-    // SAFETY: as for reads.
-    let context = unsafe { &*(context as *const ProbeContext) };
+    let context = context_of(context);
     let elapsed = host_ticks().saturating_sub(context.started);
     elapsed < milliseconds.saturating_mul(context.ticks_per_millisecond)
 }
 
-/// Starts the thread that loads the wanted modules once the file systems are mounted; whether
-/// any module is wanted.
-pub fn start<P: Platform>() -> bool {
-    if NOTED.lock().wanted.is_empty() {
-        return false;
+extern "C" fn probe_map_window(context: usize, physical: u64, bytes: u64) -> usize {
+    let context = context_of(context);
+    let Some(probe) = context.probe.as_deref_mut() else {
+        return 0;
+    };
+    let Some(end) = physical.checked_add(bytes) else {
+        return 0;
+    };
+    probe
+        .map_window(PhysicalRange {
+            start: physical,
+            end,
+        })
+        .unwrap_or(0)
+}
+
+/// A display engine a module drives, as the kernel's flipping scanout uses it.
+struct ModuleFlipEngine {
+    port: abi::FlipPort,
+}
+
+// SAFETY: the port's context is the module's engine, which the display's lock alone uses.
+unsafe impl Send for ModuleFlipEngine {}
+
+impl crate::display::flipping::FlipEngine for ModuleFlipEngine {
+    fn flip(&mut self, address: u64) {
+        (self.port.flip)(self.port.context, address);
+    }
+
+    fn flipped(&mut self) -> bool {
+        (self.port.flipped)(self.port.context)
+    }
+}
+
+extern "C" fn probe_install_flipping_display(
+    context: usize,
+    port: *const abi::FlipPort,
+) -> abi::Outcome {
+    let context = context_of(context);
+    let Some(probe) = context.probe.as_deref_mut() else {
+        return abi::Outcome::refused("a display is taken over only while the kernel boots");
+    };
+    if port.is_null() {
+        return abi::Outcome::refused("no display engine");
+    }
+    // SAFETY: the module passes a port valid for the call; it is copied.
+    let port = unsafe { *port };
+    let plane = (port.address, port.width, port.height, port.stride);
+    let engine = ModuleFlipEngine { port };
+    match crate::display::flipping::take_over(probe, engine, plane, port.below_4_gib) {
+        Ok(()) => abi::Outcome::bound(),
+        Err(super::ProbeError::Refused(reason)) => abi::Outcome::refused(reason),
+        Err(super::ProbeError::Absent) => abi::Outcome::refused("the display is not there"),
+    }
+}
+
+static HOST: SpinLock<Option<&'static Host>> = SpinLock::new(None);
+
+/// The kernel's services to modules, made once.
+fn host<P: Platform>() -> &'static Host {
+    let mut kept = HOST.lock();
+    if let Some(host) = *kept {
+        return host;
     }
     *SERVICES.lock() = Some(Services {
         write_log: crate::console::write::<P>,
@@ -437,6 +505,96 @@ pub fn start<P: Platform>() -> bool {
         install_network: host_install_network,
         install_sound: host_install_sound,
     }));
+    *kept = Some(host);
+    host
+}
+
+/// The modules linked so far.
+static LOADED: SpinLock<Vec<(&'static str, &'static abi::Module)>> = SpinLock::new(Vec::new());
+
+fn loaded(name: &str) -> Option<&'static abi::Module> {
+    LOADED
+        .lock()
+        .iter()
+        .find(|&&(module, _)| module == name)
+        .map(|&(_, module)| module)
+}
+
+/// The module's object at `/usr/lib/eggos/modules/<name>.o` in the initramfs embedded in the
+/// kernel, which can be read while the kernel boots.
+fn embedded_object(name: &str) -> Option<&'static [u8]> {
+    let wanted = alloc::format!("{}/{name}.o", &MODULE_FOLDER[1..]);
+    crate::vfs::cpio::Members::of(crate::vfs::initramfs::embedded())
+        .filter_map(Result::ok)
+        .find(|member| {
+            let path = member.name.strip_prefix(b"./").unwrap_or(member.name);
+            let path = path.strip_prefix(b"/").unwrap_or(path);
+            path == wanted.as_bytes()
+        })
+        .map(|member| member.data)
+}
+
+/// Links the modules whose objects are in the embedded initramfs and offers them the unbound
+/// devices they take, during boot probing with the boot probe at hand: such a module's driver
+/// maps windows and takes over a display as a built-in one does. The devices whose modules are
+/// not at hand are noted for the thread [`start`] runs once the file systems are mounted.
+pub(super) fn load_at_boot<P: Platform>(probe: &mut super::BootProbe<'_, P>) {
+    if modules().is_none_or(|index| index.is_empty()) {
+        return;
+    }
+    let candidates: Vec<(DeviceId, ModuleEntry<'static>)> = probe
+        .table
+        .iter()
+        .filter(|(_, node)| node.binding == Binding::Unbound)
+        .filter_map(|(id, node)| Some((id, module_for(&node.identity)?)))
+        .collect();
+    let host = host::<P>();
+    let ticks_per_second = P::clock_frequency();
+    for (id, entry) in candidates {
+        let at_hand = embedded_object(entry.name).and_then(|object| {
+            if let Some(module) = loaded(entry.name) {
+                return Some(module);
+            }
+            let pages = reserve_pages::<P>(probe.memory, &entry)?;
+            let linked = link(entry.name, object, host, (pages.run, pages.load, pages.bytes));
+            linked
+                .map_err(|reason| FAILED.lock().push((entry.name, reason)))
+                .ok()
+        });
+        let Some(module) = at_hand else {
+            note_one::<P>(probe.table, probe.memory, id, &entry);
+            continue;
+        };
+        let Some(node) = probe.table.get(id).copied() else {
+            continue;
+        };
+        let binding = {
+            let boot: &mut dyn super::Probe = &mut *probe;
+            offer_node(
+                module,
+                host,
+                &node,
+                [0; abi::MOST_REGIONS],
+                ticks_per_second,
+                Some(boot),
+            )
+        };
+        if matches!(binding, Binding::Bound(_)) {
+            SERVED.lock().push((id, entry.name));
+        }
+        if let Some(node) = probe.table.get_mut(id) {
+            node.binding = binding;
+        }
+    }
+}
+
+/// Starts the thread that loads the wanted modules once the file systems are mounted; whether
+/// any module is wanted.
+pub fn start<P: Platform>() -> bool {
+    if NOTED.lock().wanted.is_empty() {
+        return false;
+    }
+    let host = host::<P>();
     crate::thread::spawn::<P, _>(move || {
         let names: Vec<&'static str> = {
             let noted = NOTED.lock();
@@ -468,12 +626,14 @@ pub fn hash_matches(entry: &ModuleEntry<'_>, object: &[u8]) -> bool {
     eggos_crypto::constant_time::equal(digest.as_bytes(), entry.hash)
 }
 
-fn load(
+/// Checks `object` against the index, links it into its pages (the run alias, the load alias
+/// and their bytes) and calls its entry; the module's descriptor.
+fn link(
     name: &'static str,
     object: &[u8],
     host: &'static Host,
-    ticks_per_second: u64,
-) -> Result<(), &'static str> {
+    (run, load, bytes): (usize, usize, u64),
+) -> Result<&'static abi::Module, &'static str> {
     let entry = modules()
         .and_then(|index| index.find(name))
         .ok_or("the module is not in the index")?;
@@ -481,15 +641,6 @@ fn load(
         return Err("the module's hash is not the one this kernel was built with");
     }
     let plan = image::plan(object).map_err(|_| "the module is not a relocatable object")?;
-    let (run, load, bytes) = {
-        let noted = NOTED.lock();
-        let pages = noted
-            .pages
-            .iter()
-            .find(|pages| pages.module == name)
-            .ok_or("no pages were kept for the module")?;
-        (pages.run, pages.load, pages.bytes)
-    };
     if plan.total_bytes > bytes || plan.executed_bytes != u64::from(entry.executed_bytes) {
         return Err("the module's layout is not the index's");
     }
@@ -507,6 +658,29 @@ fn load(
     if module.version != abi::VERSION {
         return Err("the module is for another interface version");
     }
+    LOADED.lock().push((name, module));
+    Ok(module)
+}
+
+fn load(
+    name: &'static str,
+    object: &[u8],
+    host: &'static Host,
+    ticks_per_second: u64,
+) -> Result<(), &'static str> {
+    let pages = {
+        let noted = NOTED.lock();
+        let pages = noted
+            .pages
+            .iter()
+            .find(|pages| pages.module == name)
+            .ok_or("no pages were kept for the module")?;
+        (pages.run, pages.load, pages.bytes)
+    };
+    let module = match loaded(name) {
+        Some(module) => module,
+        None => link(name, object, host, pages)?,
+    };
     let wanted: Vec<(DeviceId, [usize; abi::MOST_REGIONS])> = NOTED
         .lock()
         .wanted
@@ -531,6 +705,16 @@ fn device_of(node: &DeviceNode, mapped: &[usize; abi::MOST_REGIONS]) -> abi::Dev
         };
         count += 1;
     }
+    let mut identifier = [0u8; abi::IDENTIFIER_BYTES];
+    let named: &[u8] = match node.identity {
+        Identity::DeviceTree { compatible, .. } => {
+            compatible.split(|&byte| byte == 0).next().unwrap_or(&[])
+        }
+        Identity::Acpi { ref hid, .. } => super::acpi_bus::text(hid),
+        _ => &[],
+    };
+    let kept = named.len().min(abi::IDENTIFIER_BYTES);
+    identifier[..kept].copy_from_slice(&named[..kept]);
     let (kind, vendor, device, class, subclass) = match node.identity {
         Identity::Pci(function) => (
             abi::DeviceKind::Pci,
@@ -551,7 +735,80 @@ fn device_of(node: &DeviceNode, mapped: &[usize; abi::MOST_REGIONS]) -> abi::Dev
         coherent: node.dma == DmaCoherence::Coherent,
         region_count: count,
         regions,
+        identifier,
     }
+}
+
+/// Offers `node` to each of `module`'s drivers until one takes it; the binding it ends with.
+/// `probe` is the boot probe while the kernel boots, for the drivers' window mappings and
+/// display take-over.
+fn offer_node(
+    module: &'static abi::Module,
+    host: &'static Host,
+    node: &DeviceNode,
+    mapped: [usize; abi::MOST_REGIONS],
+    ticks_per_second: u64,
+    probe: Option<&mut dyn super::Probe>,
+) -> Binding {
+    let mut mapped = mapped;
+    if let Some(probe) = probe {
+        for (slot, region) in mapped.iter_mut().zip(node.regions()) {
+            if *slot == 0 {
+                *slot = probe.map_window(region).unwrap_or(0);
+            }
+        }
+        return offer_with(module, host, node, mapped, ticks_per_second, Some(probe));
+    }
+    offer_with(module, host, node, mapped, ticks_per_second, None)
+}
+
+fn offer_with(
+    module: &'static abi::Module,
+    host: &'static Host,
+    node: &DeviceNode,
+    mapped: [usize; abi::MOST_REGIONS],
+    ticks_per_second: u64,
+    probe: Option<&mut dyn super::Probe>,
+) -> Binding {
+    let device = device_of(node, &mapped);
+    let address = match node.identity {
+        Identity::Pci(function) => Some(function.address),
+        _ => None,
+    };
+    let mut context = ProbeContext {
+        config: super::interrupts::kept_configuration(),
+        address,
+        started: host_ticks(),
+        ticks_per_millisecond: (ticks_per_second / 1000).max(1),
+        probe,
+    };
+    let calls = abi::ProbeCalls {
+        context: &mut context as *mut ProbeContext<'_> as usize,
+        config_read: probe_config_read,
+        config_write: probe_config_write,
+        within: probe_within,
+        map_window: probe_map_window,
+        install_flipping_display: probe_install_flipping_display,
+    };
+    let mut binding = Binding::Unbound;
+    *PROBING.lock() = address;
+    for driver in module.drivers() {
+        let outcome = (driver.probe)(host, &calls, &device);
+        let driver_name = abi::text(&driver.name);
+        match outcome.status {
+            abi::Outcome::BOUND => {
+                binding = Binding::Bound(driver_name);
+                break;
+            }
+            abi::Outcome::ABSENT => continue,
+            _ => {
+                let reason = Box::leak(String::from(outcome.reason()).into_boxed_str());
+                binding = Binding::Refused(driver_name, reason);
+            }
+        }
+    }
+    *PROBING.lock() = None;
+    binding
 }
 
 fn offer(
@@ -572,41 +829,7 @@ fn offer(
     if node.binding != Binding::Unbound {
         return;
     }
-    let device = device_of(&node, &mapped);
-    let address = match node.identity {
-        Identity::Pci(function) => Some(function.address),
-        _ => None,
-    };
-    let context = ProbeContext {
-        config: super::interrupts::kept_configuration(),
-        address,
-        started: host_ticks(),
-        ticks_per_millisecond: (ticks_per_second / 1000).max(1),
-    };
-    let calls = abi::ProbeCalls {
-        context: &context as *const ProbeContext as usize,
-        config_read: probe_config_read,
-        config_write: probe_config_write,
-        within: probe_within,
-    };
-    let mut binding = Binding::Unbound;
-    *PROBING.lock() = address;
-    for driver in module.drivers() {
-        let outcome = (driver.probe)(host, &calls, &device);
-        let driver_name = abi::text(&driver.name);
-        match outcome.status {
-            abi::Outcome::BOUND => {
-                binding = Binding::Bound(driver_name);
-                break;
-            }
-            abi::Outcome::ABSENT => continue,
-            _ => {
-                let reason = Box::leak(String::from(outcome.reason()).into_boxed_str());
-                binding = Binding::Refused(driver_name, reason);
-            }
-        }
-    }
-    *PROBING.lock() = None;
+    let binding = offer_node(module, host, &node, mapped, ticks_per_second, None);
     if matches!(binding, Binding::Bound(_)) {
         SERVED.lock().push((id, name));
     }

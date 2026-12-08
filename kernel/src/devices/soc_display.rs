@@ -4,15 +4,12 @@
 //! at its mode, and shows the desktop through two framebuffers in turn
 //! ([`crate::display::flipping`]): the firmware's and one of the kernel's own.
 
-use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Match, Probe, ProbeError, ProbePass};
-use crate::display::Mode;
-use crate::display::flipping::{Buffer, FlipEngine, FlippingScanout};
+use crate::display::flipping::FlipEngine;
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, Mdp5, Pipe};
 use eggos_drivers::gpu::rockchip_vop::{self, Vop};
 use eggos_drivers::io::Mmio;
-use eggos_hal::PhysicalRange;
 
 pub static ROCKCHIP_DISPLAY_DRIVER: DriverDescriptor = DriverDescriptor {
     name: "rockchip-vop",
@@ -42,7 +39,6 @@ pub static QUALCOMM_DISPLAY_DRIVER: DriverDescriptor = DriverDescriptor {
     probe: probe_qualcomm,
 };
 
-const FOUR_GIGABYTES: u64 = 1 << 32;
 
 struct VopEngine(Vop<Mmio>);
 
@@ -100,51 +96,13 @@ fn registers(probe: &mut dyn Probe, id: DeviceId) -> Result<Mmio, ProbeError> {
     Ok(unsafe { Mmio::new(virt, region.len() as usize) })
 }
 
-fn take_over<E: FlipEngine + 'static>(
-    probe: &mut dyn Probe,
-    engine: E,
-    (address, width, height, stride): (u64, u32, u32, u32),
-    below_4_gib: bool,
-) -> Result<(), ProbeError> {
-    let bytes = u64::from(stride) * u64::from(height);
-    if stride < width * 4 || bytes == 0 {
-        return Err(ProbeError::Refused(
-            "the lit plane's rows are shorter than its width",
-        ));
-    }
-    let firmware = probe.map_write_combining(PhysicalRange::from_start_length(address, bytes))?;
-    let second = DmaRegion::allocate(bytes as usize)
-        .map_err(|_| ProbeError::Refused("no memory for a second framebuffer"))?;
-    let physical = second.physical();
-    if below_4_gib && physical + bytes > FOUR_GIGABYTES {
-        return Err(ProbeError::Refused(
-            "the second framebuffer lies past 4 GiB",
-        ));
-    }
-    let own = probe.map_write_combining(PhysicalRange::from_start_length(physical, bytes))?;
-    let _ = second;
-    let buffers = [
-        Buffer {
-            address,
-            window: firmware,
-        },
-        Buffer {
-            address: physical,
-            window: own,
-        },
-    ];
-    let scanout = FlippingScanout::new(engine, Mode::new(width, height), stride as usize, buffers)
-        .ok_or(ProbeError::Refused("no memory for the frame"))?;
-    crate::display::install(scanout).map_err(|_| ProbeError::Refused("a display is already in use"))
-}
-
 fn probe_rockchip(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let vop = Vop::new(registers(probe, id)?);
     let lit = vop
         .lit_window()
         .ok_or(ProbeError::Refused("the firmware lit no 32-bit window"))?;
     let plane = (lit.address, lit.width, lit.height, lit.stride);
-    take_over(probe, VopEngine(vop), plane, true)
+    crate::display::flipping::take_over(probe, VopEngine(vop), plane, true)
 }
 
 fn probe_allwinner(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
@@ -157,7 +115,7 @@ fn probe_allwinner(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError
         mixer,
         channel: lit.channel,
     };
-    take_over(probe, engine, plane, false)
+    crate::display::flipping::take_over(probe, engine, plane, false)
 }
 
 fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
@@ -171,5 +129,5 @@ fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
         mdp,
         pipe: lit.pipe,
     };
-    take_over(probe, engine, plane, true)
+    crate::display::flipping::take_over(probe, engine, plane, true)
 }
