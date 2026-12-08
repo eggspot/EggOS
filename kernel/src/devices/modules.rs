@@ -300,6 +300,37 @@ extern "C" fn host_read_file(
     true
 }
 
+extern "C" fn host_hand_over_scanout(port: *const abi::ScanoutPort) -> bool {
+    if port.is_null() {
+        return false;
+    }
+    // SAFETY: the module passes a port valid for the call; it is copied.
+    let port = unsafe { *port };
+    let firmware = abi::text(&port.firmware);
+    if !firmware.is_empty() {
+        *DISPLAY_FIRMWARE.lock() = Some(String::from(firmware));
+    }
+    crate::display::hand_over(ModuleScanout {
+        port,
+        draws_pointer: !(port.pointer_image)(port.context).is_null(),
+        events: None,
+        rects: Vec::new(),
+    });
+    true
+}
+
+/// Lets every loaded module hand its devices back as the firmware left them, as the machine
+/// goes down. Polls only.
+pub fn shut_down() {
+    let loaded: Vec<&'static abi::Module> =
+        LOADED.lock().iter().map(|&(_, module)| module).collect();
+    for module in loaded {
+        if let Some(shutdown) = module.shutdown {
+            shutdown();
+        }
+    }
+}
+
 static SUMMARY: SpinLock<String> = SpinLock::new(String::new());
 
 extern "C" fn host_summary(text: *const u8, bytes: usize) {
@@ -926,6 +957,7 @@ fn host<P: Platform>() -> &'static Host {
         sleep: host_sleep,
         read_file: host_read_file,
         summary: host_summary,
+        hand_over_scanout: host_hand_over_scanout,
         direct_map_offset: FRAMES
             .lock()
             .as_ref()

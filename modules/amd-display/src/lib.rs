@@ -777,6 +777,7 @@ static MODULE: Module = Module {
     name: abi::name("amd-display"),
     drivers: DRIVERS.as_ptr(),
     driver_count: DRIVERS.len(),
+    shutdown: None,
 };
 
 /// The module's entry ([`abi::ENTRY`]): keeps the kernel's host table and lists the driver.

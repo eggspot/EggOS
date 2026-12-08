@@ -141,8 +141,8 @@ pub fn shut_down<P: Platform>(action: Action) {
     take_machine_down::<P>(action)
 }
 
-/// Puts every file system's changes on the disk ([`crate::vfs::sync_all`], D131), hands an
-/// NVIDIA GPU back from GSP-RM ([`crate::devices::vendor_gpus::unload_gsp`]), parks every
+/// Puts every file system's changes on the disk ([`crate::vfs::sync_all`], D131), hands the
+/// GPUs back from their firmware (NVIDIA's GSP-RM, built in or a driver module's), parks every
 /// other CPU, says `action`'s line on the console, then takes the machine down as `action`
 /// says: for `reboot(2)`, and for the desktop's power menu without an init. Call it as
 /// [`crate::thread::yield_now`] is called, with no spin lock held: syncing may sleep on a file
@@ -151,7 +151,9 @@ pub fn shut_down<P: Platform>(action: Action) {
 #[inline(never)]
 pub fn take_machine_down<P: Platform>(action: Action) -> ! {
     let _ = crate::vfs::sync_all();
+    #[cfg(feature = "vendor-gpus")]
     crate::devices::vendor_gpus::unload_gsp();
+    crate::devices::modules::shut_down();
     crate::cpu::stop_others::<P>();
     if let Some(line) = action.announcement() {
         let _ = writeln!(crate::console::PlatformConsole::<P>::new(), "{line}");

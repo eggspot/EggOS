@@ -62,6 +62,9 @@ pub struct Host {
     ) -> bool,
     /// Adds a line to what `/proc/driver/display` says about the GPUs.
     pub summary: extern "C" fn(text: *const u8, bytes: usize),
+    /// Hands the kernel's display over to `port` from a module's thread after boot (a GPU whose
+    /// firmware took time to start): the picture carries over when the modes match.
+    pub hand_over_scanout: extern "C" fn(port: *const ScanoutPort) -> bool,
 }
 
 /// A file's bytes the host read.
@@ -315,6 +318,8 @@ pub struct Module {
     pub name: [u8; NAME_BYTES],
     pub drivers: *const Driver,
     pub driver_count: usize,
+    /// Hands its devices back as the firmware left them, as the machine goes down.
+    pub shutdown: Option<extern "C" fn()>,
 }
 
 // SAFETY: a module's descriptor and its drivers are immutable statics of the module, kept loaded.
