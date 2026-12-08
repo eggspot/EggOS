@@ -1,9 +1,10 @@
 //! DisplayPort link training (VESA DisplayPort 1.4, 3.5.1.2; D446): the source sends training
 //! pattern 1 until every lane's clock recovers, raising each lane's voltage swing and
 //! pre-emphasis as the sink asks, then pattern 2 until every lane's channel equalises, symbols
-//! lock and the lanes align; then the link carries pixels. The sink's DPCD and the source's
-//! port are both reached through [`Link`], so the algorithm is tested on the host against a
-//! sink of its own.
+//! lock and the lanes align; then the link carries pixels. DisplayPort 2.0's 128b/132b links
+//! ([`train_128b132b`]) equalise on transmitter presets instead, then switch the clock to data.
+//! The sink's DPCD and the source's port are both reached through [`Link`], so the algorithm is
+//! tested on the host against a sink of its own.
 
 /// The DPCD registers training reads and writes.
 pub mod dpcd {
@@ -13,6 +14,9 @@ pub mod dpcd {
     pub const TRAINING_LANE0_SET: u32 = 0x103;
     pub const LANE0_1_STATUS: u32 = 0x202;
     pub const ADJUST_REQUEST_LANE0_1: u32 = 0x206;
+    pub const SINK_STATUS: u32 = 0x205;
+    pub const MAIN_LINK_CHANNEL_CODING_SET: u32 = 0x108;
+    pub const TRAINING_AUX_RD_INTERVAL_128B132B: u32 = 0x2216;
 }
 
 const PATTERN_1: u8 = 1;
@@ -42,6 +46,8 @@ pub trait Link {
     fn send_pattern(&mut self, pattern: u8);
     /// Drives every lane at `drive` (the levels the sink asked for, the highest of its lanes').
     fn set_drive(&mut self, drive: Drive);
+    /// Drives every lane at 128b/132b transmitter preset `preset` (0 to 15, DisplayPort 2.0).
+    fn set_preset(&mut self, _preset: u8) {}
     /// Waits the time the sink needs between a pattern's change and its status (100 µs for
     /// clock recovery, 400 µs for equalisation at the DPCD's default).
     fn pause(&mut self, microseconds: u32);
@@ -170,6 +176,135 @@ pub fn train(link: &mut dyn Link, lanes: usize, rate: u8) -> Result<Drive, Train
     Err(TrainingError::Equalization)
 }
 
+
+const CODING_128B132B: u8 = 1 << 1;
+const PATTERN_2_CDS: u8 = 3;
+const INTRA_HOP_PENDING: u8 = 1 << 3;
+const EQ_INTERLANE_ALIGNED: u8 = 1 << 2;
+const CDS_INTERLANE_ALIGNED: u8 = 1 << 3;
+const LINK_TRAINING_FAILED: u8 = 1 << 4;
+const PRESET_MASK: u8 = 0xf;
+const INTERVAL_IN_MILLISECONDS: u8 = 1 << 7;
+const INTERVAL_MASK: u8 = 0x7f;
+const INTRA_HOP_TRIES: usize = 500;
+const EQUALIZATION_TRIES_128B132B: usize = 20;
+const ALIGNMENT_TRIES: usize = 200;
+const CDS_TRIES: usize = 20;
+const ALIGNMENT_PAUSE_US: u32 = 2000;
+
+fn wait_intra_hop(link: &mut dyn Link) -> Result<(), TrainingError> {
+    for _ in 0..INTRA_HOP_TRIES {
+        let mut status = [0u8];
+        if !link.read(dpcd::SINK_STATUS, &mut status) {
+            return Err(TrainingError::NoAnswer);
+        }
+        if status[0] & INTRA_HOP_PENDING == 0 {
+            return Ok(());
+        }
+        link.pause(1000);
+    }
+    Err(TrainingError::NoAnswer)
+}
+
+fn aux_read_interval_us(link: &mut dyn Link) -> u32 {
+    let mut interval = [INTERVAL_MASK];
+    let _ = link.read(dpcd::TRAINING_AUX_RD_INTERVAL_128B132B, &mut interval);
+    let unit_ms = match interval[0] & INTERVAL_IN_MILLISECONDS != 0 {
+        true => 1,
+        false => 2,
+    };
+    (u32::from(interval[0] & INTERVAL_MASK) + 1) * unit_ms * 1000
+}
+
+fn asked_preset(adjust: &[u8; 2], lanes: usize) -> u8 {
+    (0..lanes)
+        .map(|lane| (adjust[lane / 2] >> (4 * (lane % 2))) & PRESET_MASK)
+        .max()
+        .unwrap_or(0)
+}
+
+fn write_preset(link: &mut dyn Link, preset: u8, lanes: usize) -> Result<(), TrainingError> {
+    link.set_preset(preset);
+    let set = [preset & PRESET_MASK; 4];
+    link.write(dpcd::TRAINING_LANE0_SET, &set[..lanes])
+        .then_some(())
+        .ok_or(TrainingError::NoAnswer)
+}
+
+fn set_pattern(link: &mut dyn Link, pattern: u8) -> Result<(), TrainingError> {
+    link.write(dpcd::TRAINING_PATTERN_SET, &[pattern])
+        .then_some(())
+        .ok_or(TrainingError::NoAnswer)
+}
+
+/// Trains a 128b/132b link (DisplayPort 2.0, 3.5.2.16) of `lanes` lanes at UHBR rate code
+/// `rate` (0x01 for 10 Gbps, 0x04 for 13.5, 0x02 for 20): the channel coding set, the
+/// equalisation phase on pattern 1 then 2 with the transmitter presets the sink asks for until
+/// every lane equalises and the lanes align, then the clock data switch until every lane's
+/// symbols lock; the preset it settled on.
+pub fn train_128b132b(link: &mut dyn Link, lanes: usize, rate: u8) -> Result<u8, TrainingError> {
+    let lanes = lanes.clamp(1, 4);
+    let answered = link.write(dpcd::MAIN_LINK_CHANNEL_CODING_SET, &[CODING_128B132B])
+        && link.write(dpcd::LINK_BW_SET, &[rate])
+        && link.write(dpcd::LANE_COUNT_SET, &[lanes as u8]);
+    if !answered {
+        return Err(TrainingError::NoAnswer);
+    }
+    wait_intra_hop(link)?;
+    link.send_pattern(PATTERN_1);
+    set_pattern(link, PATTERN_1)?;
+    let mut interval = aux_read_interval_us(link);
+    let (_, _, adjust) = status(link)?;
+    let mut preset = asked_preset(&adjust, lanes);
+    write_preset(link, preset, lanes)?;
+    link.send_pattern(PATTERN_2);
+    set_pattern(link, PATTERN_2)?;
+    let mut equalized = false;
+    for _ in 0..EQUALIZATION_TRIES_128B132B {
+        link.pause(interval);
+        interval = aux_read_interval_us(link);
+        let (lane_states, align, adjust) = status(link)?;
+        if align & LINK_TRAINING_FAILED != 0 {
+            break;
+        }
+        if (0..lanes).all(|lane| lane_status(&lane_states, lane) & CHANNEL_EQUALIZED != 0) {
+            equalized = true;
+            break;
+        }
+        preset = asked_preset(&adjust, lanes);
+        write_preset(link, preset, lanes)?;
+    }
+    let aligned = equalized
+        && (0..ALIGNMENT_TRIES).any(|_| {
+            link.pause(ALIGNMENT_PAUSE_US);
+            status(link).is_ok_and(|(_, align, _)| {
+                align & LINK_TRAINING_FAILED == 0 && align & EQ_INTERLANE_ALIGNED != 0
+            })
+        });
+    if !aligned {
+        link.send_pattern(PATTERN_OFF);
+        let _ = set_pattern(link, PATTERN_OFF);
+        return Err(TrainingError::Equalization);
+    }
+    set_pattern(link, PATTERN_2_CDS)?;
+    let switched = (0..CDS_TRIES).any(|_| {
+        link.pause(ALIGNMENT_PAUSE_US);
+        status(link).is_ok_and(|(lane_states, align, _)| {
+            let aligned = EQ_INTERLANE_ALIGNED | CDS_INTERLANE_ALIGNED;
+            align & LINK_TRAINING_FAILED == 0
+                && align & aligned == aligned
+                && (0..lanes).all(|lane| lane_status(&lane_states, lane) & SYMBOL_LOCKED != 0)
+        })
+    });
+    link.send_pattern(PATTERN_OFF);
+    set_pattern(link, PATTERN_OFF)?;
+    if !switched {
+        return Err(TrainingError::Equalization);
+    }
+    wait_intra_hop(link)?;
+    Ok(preset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +386,98 @@ mod tests {
             drive: Drive::default(),
         };
         assert_eq!(train(&mut sink, 2, 0x0a), Err(TrainingError::ClockRecovery));
+    }
+
+    struct Uhbr {
+        registers: Vec<u8>,
+        needs_preset: u8,
+        preset: u8,
+        patterns: Vec<u8>,
+    }
+
+    impl Link for Uhbr {
+        fn send_pattern(&mut self, pattern: u8) {
+            self.patterns.push(pattern);
+        }
+
+        fn set_drive(&mut self, _drive: Drive) {}
+
+        fn set_preset(&mut self, preset: u8) {
+            self.preset = preset;
+        }
+
+        fn pause(&mut self, _microseconds: u32) {}
+
+        fn read(&mut self, address: u32, out: &mut [u8]) -> bool {
+            let pattern = self.registers[dpcd::TRAINING_PATTERN_SET as usize];
+            let preset = self.registers[dpcd::TRAINING_LANE0_SET as usize];
+            let equalized = pattern >= PATTERN_2 && preset >= self.needs_preset;
+            let mut lane = 0u8;
+            if equalized {
+                lane |= CHANNEL_EQUALIZED;
+            }
+            if pattern == PATTERN_2_CDS {
+                lane |= SYMBOL_LOCKED;
+            }
+            self.registers[0x202] = lane | lane << 4;
+            self.registers[0x203] = lane | lane << 4;
+            let mut align = 0;
+            if equalized {
+                align |= EQ_INTERLANE_ALIGNED;
+            }
+            if pattern == PATTERN_2_CDS {
+                align |= CDS_INTERLANE_ALIGNED;
+            }
+            self.registers[0x204] = align;
+            let asked = self.needs_preset | self.needs_preset << 4;
+            self.registers[0x206] = asked;
+            self.registers[0x207] = asked;
+            let at = address as usize;
+            out.copy_from_slice(&self.registers[at..at + out.len()]);
+            true
+        }
+
+        fn write(&mut self, address: u32, bytes: &[u8]) -> bool {
+            let at = address as usize;
+            self.registers[at..at + bytes.len()].copy_from_slice(bytes);
+            true
+        }
+    }
+
+    #[test]
+    fn a_128b132b_link_equalizes_on_the_asked_preset_then_switches_to_data() {
+        let mut sink = Uhbr {
+            registers: vec![0; 0x2300],
+            needs_preset: 7,
+            preset: 0,
+            patterns: Vec::new(),
+        };
+        assert_eq!(train_128b132b(&mut sink, 4, 0x01), Ok(7));
+        assert_eq!(sink.preset, 7);
+        assert_eq!(
+            sink.registers[dpcd::MAIN_LINK_CHANNEL_CODING_SET as usize],
+            CODING_128B132B
+        );
+        assert_eq!(sink.registers[dpcd::LINK_BW_SET as usize], 0x01);
+        assert_eq!(sink.patterns, [PATTERN_1, PATTERN_2, PATTERN_OFF]);
+        assert_eq!(
+            sink.registers[dpcd::TRAINING_PATTERN_SET as usize],
+            PATTERN_OFF
+        );
+    }
+
+    #[test]
+    fn a_128b132b_sink_that_reports_failure_ends_training() {
+        let mut sink = Uhbr {
+            registers: vec![0; 0x2300],
+            needs_preset: 16,
+            preset: 0,
+            patterns: Vec::new(),
+        };
+        assert_eq!(
+            train_128b132b(&mut sink, 2, 0x02),
+            Err(TrainingError::Equalization)
+        );
+        assert_eq!(sink.patterns.last(), Some(&PATTERN_OFF));
     }
 }

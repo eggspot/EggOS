@@ -154,13 +154,16 @@ impl<'a, R: RegisterIo + ?Sized> MgPhy<'a, R> {
         }
     }
 
-    /// Sets both lanes for DisplayPort on `lanes` lanes (1, 2 or 4).
-    pub fn set_lane_mode(&self, lanes: usize) {
-        for lane in 0..2 {
+    /// Sets both lanes for a DisplayPort link of `lanes` lanes (1, 2 or 4) under pin assignment
+    /// `pin_assignment` ([`super::intel_type_c::lane_modes`]).
+    pub fn set_lane_mode(&self, pin_assignment: u8, lanes: usize) {
+        let modes = super::intel_type_c::lane_modes(pin_assignment, lanes);
+        for (lane, mode) in modes.into_iter().enumerate() {
             let at = self.base + lane * LANE_STRIDE + DP_MODE;
-            let mode = match lanes {
-                1 => DP_X1_MODE,
-                _ => DP_X2_MODE,
+            let mode = match mode {
+                super::intel_type_c::LaneMode::Off => 0,
+                super::intel_type_c::LaneMode::X1 => DP_X1_MODE,
+                super::intel_type_c::LaneMode::X2 => DP_X2_MODE,
             };
             let kept = self.regs.read32(at) & !(DP_X1_MODE | DP_X2_MODE);
             self.regs.write32(at, kept | mode);

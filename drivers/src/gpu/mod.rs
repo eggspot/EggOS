@@ -29,6 +29,7 @@ pub mod intel_hdmi;
 pub mod intel_mg_phy;
 pub mod intel_modeset;
 pub mod intel_type_c;
+pub mod intel_vbt;
 pub mod nvidia_bios;
 pub mod nvidia_display_mode;
 pub mod nvidia_falcon;

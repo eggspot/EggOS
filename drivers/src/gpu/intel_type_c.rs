@@ -47,6 +47,17 @@ const PCODE_ERROR_MASK: u32 = 0xff;
 const PCODE_TC_COLD: u32 = 0x26;
 const TC_COLD_BLOCK: u32 = 0;
 const TC_COLD_EXIT_FAILED: u32 = 1;
+const TC_COLD_UNBLOCK: u32 = 1;
+const SOUTH_HOTPLUG_LIVE: usize = 0xc_4000;
+const SOUTH_TYPE_C_FIRST_BIT: u32 = 24;
+const THUNDERBOLT_PLL_ENABLE: usize = 0x4_6020;
+const ICE_THUNDERBOLT_PLL_CONFIGURATION: usize = 0x16_4100;
+const THUNDERBOLT_PLL_CONFIGURATION: usize = 0x16_429c;
+const DCO_FRACTION_SHIFT: u32 = 10;
+const ICE_PDIV_5: u32 = 4 << 2;
+const ICE_KDIV_1: u32 = 1 << 6;
+const ICE_CENTRAL_FREQUENCY_8400: u32 = 3;
+const DDI_CLOCK_THUNDERBOLT: [u32; 4] = [0xc << 28, 0xd << 28, 0xe << 28, 0xf << 28];
 const AUX_POWER_WELLS: usize = 0x4_5444;
 const AUX_POWER_TYPE_C: usize = 3;
 const AUX_POWER_THUNDERBOLT: usize = 9;
@@ -104,6 +115,9 @@ pub enum Mode {
     DisplayPortAlternate,
     /// DisplayPort tunnelled through Thunderbolt, the PHY Thunderbolt's.
     Thunderbolt,
+    /// A legacy connector: a DisplayPort or HDMI socket the board wires straight to the PHY,
+    /// which the display owns while something is plugged in.
+    Legacy,
 }
 
 /// Why a Type-C port could not be used.
@@ -196,7 +210,7 @@ pub fn power_aux(
 ) -> Result<(), TypeCError> {
     let well = index
         + match mode {
-            Mode::DisplayPortAlternate => AUX_POWER_TYPE_C,
+            Mode::DisplayPortAlternate | Mode::Legacy => AUX_POWER_TYPE_C,
             Mode::Thunderbolt => AUX_POWER_THUNDERBOLT,
         };
     power_aux_well(regs, well, keep_waiting)
@@ -212,7 +226,7 @@ pub fn power_ice_aux(
 ) -> Result<(), TypeCError> {
     let well = index
         + match mode {
-            Mode::DisplayPortAlternate => ICE_AUX_POWER_TYPE_C,
+            Mode::DisplayPortAlternate | Mode::Legacy => ICE_AUX_POWER_TYPE_C,
             Mode::Thunderbolt => ICE_AUX_POWER_THUNDERBOLT,
         };
     power_aux_well(regs, well, keep_waiting)
@@ -249,18 +263,21 @@ pub fn fia_slot(
     ))
 }
 
-/// Tells the FIA that DisplayPort uses its first `lanes` lanes (1, 2 or 4) on Type-C port
-/// `index` (D526).
+/// Tells the FIA that DisplayPort uses `lanes` lanes (1, 2 or 4) on Type-C port `index`
+/// (D526): its first ones, or its last ones on a board that reverses the port's lanes.
 pub fn set_lane_count(
     regs: &(impl RegisterIo + ?Sized),
     flavour: Flavour,
     index: usize,
     lanes: usize,
+    reversed: bool,
 ) -> Result<(), TypeCError> {
     let (base, slot) = fia_slot(regs, flavour, index).ok_or(TypeCError::Cold)?;
-    let field = match lanes {
-        1 => 0x1,
-        2 => 0x3,
+    let field = match (lanes, reversed) {
+        (1, false) => 0x1,
+        (2, false) => 0x3,
+        (1, true) => 0x8,
+        (2, true) => 0xc,
         _ => 0xf,
     };
     let shift = 4 * slot;
@@ -318,12 +335,15 @@ fn fia(modular: bool, index: usize) -> (usize, u32) {
 
 /// Connects Type-C port `index` (0 for port D) of a `flavour` display engine: keeps its PHY
 /// out of TC-cold (Tiger Lake), finds what is live on it, and for DisplayPort alternate mode
-/// waits for the PHY to be handed over and takes it, then reads its lanes and pin
-/// assignment. The port's AUX power is the caller's to turn on for the mode.
+/// or a `legacy` connector (the VBT names it neither USB-C nor Thunderbolt; its sink is live
+/// in the south display's hot-plug status) waits for the PHY to be handed over and takes it,
+/// then reads its lanes and pin assignment (a legacy connector has all four lanes and none).
+/// The port's AUX power is the caller's to turn on for the mode.
 pub fn connect(
     regs: &(impl RegisterIo + ?Sized),
     flavour: Flavour,
     index: usize,
+    legacy: bool,
     keep_waiting: &mut dyn FnMut() -> bool,
 ) -> Result<Connected, TypeCError> {
     if flavour == Flavour::Tiger {
@@ -342,6 +362,10 @@ pub fn connect(
     let lane_state = regs.read32(base + LANE_STATE);
     let status_place = TCSS_STATUS + 4 * index;
     let mode = match flavour {
+        _ if legacy => match legacy_live(regs, index) {
+            true => Mode::Legacy,
+            false => return Err(TypeCError::NotConnected),
+        },
         Flavour::Ice | Flavour::Tiger => {
             let live = |bit: u32| lane_state & 1 << (slot * 8 + bit) != 0;
             match lane_state {
@@ -413,6 +437,14 @@ pub fn connect(
             regs.write32(meteor_buffer, regs.read32(meteor_buffer) | PHY_OWNERSHIP);
         }
     }
+    if mode == Mode::Legacy {
+        return Ok(Connected {
+            port,
+            mode,
+            lanes: 4,
+            pin_assignment: 0,
+        });
+    }
     let lanes = (regs.read32(base + LANE_STATE) >> (slot * 8) & LANES_MASK).count_ones() as u8;
     let pin_assignment = (regs.read32(base + PIN_ASSIGNMENT) >> (slot * 4) & PIN_MASK) as u8;
     Ok(Connected {
@@ -421,6 +453,181 @@ pub fn connect(
         lanes,
         pin_assignment,
     })
+}
+
+/// Asks PCODE to let Tiger Lake's Type-C PHYs back into TC-cold, once the display uses none.
+pub fn unblock_cold(
+    regs: &(impl RegisterIo + ?Sized),
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> Result<(), TypeCError> {
+    if !wait(regs, PCODE_MAILBOX, PCODE_READY, 0, keep_waiting) {
+        return Err(TypeCError::PcodeBusy);
+    }
+    regs.write32(PCODE_DATA_0, TC_COLD_UNBLOCK);
+    regs.write32(PCODE_DATA_1, 0);
+    regs.write32(PCODE_MAILBOX, PCODE_READY | PCODE_TC_COLD);
+    match wait(regs, PCODE_MAILBOX, PCODE_READY, 0, keep_waiting) {
+        true => Ok(()),
+        false => Err(TypeCError::PcodeBusy),
+    }
+}
+
+/// Whether the south display's hot-plug status says a sink is on legacy Type-C port `index`.
+fn legacy_live(regs: &(impl RegisterIo + ?Sized), index: usize) -> bool {
+    let live = regs.read32(SOUTH_HOTPLUG_LIVE);
+    live != COLD && live & 1 << (SOUTH_TYPE_C_FIRST_BIT + index as u32) != 0
+}
+
+/// Whether what `connected` found on its port is still plugged in: the FIA's, the TCSS's or
+/// the PICA's live state for DisplayPort alternate mode and Thunderbolt, the south display's
+/// hot-plug status for a legacy connector.
+pub fn still_live(
+    regs: &(impl RegisterIo + ?Sized),
+    flavour: Flavour,
+    connected: &Connected,
+) -> bool {
+    let index = connected.port - first_port(flavour);
+    if connected.mode == Mode::Legacy {
+        return legacy_live(regs, index);
+    }
+    let first = regs.read32(FIA_BASES[0] + LANE_STATE);
+    if first == COLD {
+        return false;
+    }
+    let wanted = |alternate: bool, thunderbolt: bool| match connected.mode {
+        Mode::DisplayPortAlternate => alternate,
+        _ => thunderbolt,
+    };
+    match flavour {
+        Flavour::Ice | Flavour::Tiger => {
+            let modular = flavour == Flavour::Tiger && first & MODULAR_FIA != 0;
+            let (base, slot) = fia(modular, index);
+            let state = regs.read32(base + LANE_STATE);
+            let live = |bit: u32| state != COLD && state & 1 << (slot * 8 + bit) != 0;
+            wanted(live(LIVE_ALTERNATE_BIT), live(LIVE_THUNDERBOLT_BIT))
+        }
+        Flavour::Alder => {
+            let status = regs.read32(TCSS_STATUS + 4 * index);
+            status != COLD
+                && wanted(
+                    status & TCSS_LIVE_ALTERNATE != 0,
+                    status & TCSS_LIVE_THUNDERBOLT != 0,
+                )
+        }
+        Flavour::Meteor => {
+            let status = regs.read32(PICA_STATUS);
+            wanted(
+                status & 1 << (PICA_ALTERNATE_SHIFT + index) != 0,
+                status & 1 << index != 0,
+            )
+        }
+    }
+}
+
+/// Gives the PHY of the port `connected` names back once the display is done with it (D526):
+/// ownership handed back to the IOM through the FIA, `DDI_BUF_CTL` or `PORT_BUF_CTL1`, the
+/// TCSS power request dropped on Meteor Lake, and Tiger Lake's PHYs let back into TC-cold. A
+/// Thunderbolt port's PHY was never the display's. Tiger Lake's PHYs go back into TC-cold only
+/// when `let_cold`: TC-cold is one state for every Type-C port, so the last one given back lets it.
+pub fn disconnect(
+    regs: &(impl RegisterIo + ?Sized),
+    flavour: Flavour,
+    connected: &Connected,
+    let_cold: bool,
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> Result<(), TypeCError> {
+    let index = connected.port - first_port(flavour);
+    if connected.mode != Mode::Thunderbolt {
+        match flavour {
+            Flavour::Ice | Flavour::Tiger => {
+                let first = regs.read32(FIA_BASES[0] + LANE_STATE);
+                let modular = flavour == Flavour::Tiger && first & MODULAR_FIA != 0;
+                let (base, slot) = fia(modular, index);
+                let taken = regs.read32(base + PHY_TAKEN);
+                if taken != COLD {
+                    regs.write32(base + PHY_TAKEN, taken & !(1 << slot));
+                }
+            }
+            Flavour::Alder => {
+                let buffer = DDI_BUF_CTL + connected.port * PORT_STRIDE;
+                regs.write32(buffer, regs.read32(buffer) & !PHY_OWNERSHIP);
+            }
+            Flavour::Meteor => {
+                let buffer = METEOR_BUFFERS + index * METEOR_BUFFER_STRIDE;
+                let kept = regs.read32(buffer) & !(PHY_OWNERSHIP | TCSS_POWER_REQUEST);
+                regs.write32(buffer, kept);
+            }
+        }
+    }
+    match flavour == Flavour::Tiger && let_cold {
+        true => unblock_cold(regs, keep_waiting),
+        false => Ok(()),
+    }
+}
+
+/// How one of the MG or Dekel PHY's two lane pairs carries DisplayPort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneMode {
+    /// The pair carries none of DisplayPort's lanes: they are USB's under this pin assignment.
+    Off,
+    /// One DisplayPort lane.
+    X1,
+    /// Two DisplayPort lanes.
+    X2,
+}
+
+/// The modes of the MG or Dekel PHY's two lane pairs for a `lanes`-lane DisplayPort link
+/// under pin assignment `pin_assignment` (0 for a legacy connector, 1 for A to 6 for F): pin
+/// assignments A and B give DisplayPort lanes only at their own widths, and a legacy
+/// connector's single lane rides the second pair.
+pub fn lane_modes(pin_assignment: u8, lanes: usize) -> [LaneMode; 2] {
+    let both = |mode| [mode, mode];
+    match (pin_assignment, lanes) {
+        (0, 1) => [LaneMode::Off, LaneMode::X1],
+        (0, _) => both(LaneMode::X2),
+        (1, 4) | (2, 2) => both(LaneMode::X2),
+        (1 | 2, _) => both(LaneMode::Off),
+        (_, 1) => both(LaneMode::X1),
+        _ => both(LaneMode::X2),
+    }
+}
+
+/// The Thunderbolt PLL's configuration on a `flavour` engine whose reference clock is
+/// `reference_khz`: its `CFGCR0` and `CFGCR1`, each at a fixed rate (the PLL is shared by every
+/// port tunnelled through Thunderbolt and runs whatever the link rate).
+pub fn thunderbolt_pll(flavour: Flavour, reference_khz: u32) -> (u32, u32) {
+    let (integer, fraction, dividers) = match (flavour, reference_khz) {
+        (Flavour::Ice, 24_000) => (0x151, 0x4000, ICE_PDIV_5 | ICE_KDIV_1),
+        (Flavour::Ice, _) => (0x1a5, 0x7000, ICE_PDIV_5 | ICE_KDIV_1),
+        (_, 24_000) => (0x43, 0x4000, 0),
+        _ => (0x54, 0x3000, 0),
+    };
+    let central = match flavour {
+        Flavour::Ice => ICE_CENTRAL_FREQUENCY_8400,
+        _ => 0,
+    };
+    (integer | fraction << DCO_FRACTION_SHIFT, dividers | central)
+}
+
+/// The Thunderbolt PLL's enable register and the place of its `CFGCR0` (`CFGCR1` follows).
+pub fn thunderbolt_pll_registers(flavour: Flavour) -> (usize, usize) {
+    match flavour {
+        Flavour::Ice => (THUNDERBOLT_PLL_ENABLE, ICE_THUNDERBOLT_PLL_CONFIGURATION),
+        _ => (THUNDERBOLT_PLL_ENABLE, THUNDERBOLT_PLL_CONFIGURATION),
+    }
+}
+
+/// The `DDI_CLK_SEL` value clocking a port from the Thunderbolt PLL at port clock `link_khz`
+/// (162,000 to 810,000).
+pub fn thunderbolt_clock_select(link_khz: u32) -> Option<u32> {
+    let index = match link_khz {
+        162_000 => 0,
+        270_000 => 1,
+        540_000 => 2,
+        810_000 => 3,
+        _ => return None,
+    };
+    Some(DDI_CLOCK_THUNDERBOLT[index])
 }
 
 #[cfg(test)]
@@ -480,7 +687,7 @@ mod tests {
         regs.set(modular_fia2 + PHY_READY, 1 << 1);
         regs.set(modular_fia2 + PIN_ASSIGNMENT, 4 << 4);
         let mut requests = alloc::vec::Vec::new();
-        let connected = connect(&regs, Flavour::Tiger, 3, &mut || {
+        let connected = connect(&regs, Flavour::Tiger, 3, false, &mut || {
             let mailbox = regs.read32(PCODE_MAILBOX);
             if mailbox & PCODE_READY != 0 {
                 requests.push(mailbox);
@@ -508,19 +715,105 @@ mod tests {
         regs.set(FIA_BASES[0] + LANE_STATE, 0xf);
         regs.set(TCSS_STATUS, TCSS_LIVE_ALTERNATE | TCSS_READY);
         regs.set(FIA_BASES[0] + PIN_ASSIGNMENT, 3);
-        let connected = connect(&regs, Flavour::Alder, 0, &mut || true).unwrap();
+        let connected = connect(&regs, Flavour::Alder, 0, false, &mut || true).unwrap();
         assert_eq!(connected.lanes, 4);
         assert_eq!(
             regs.read32(DDI_BUF_CTL + 3 * PORT_STRIDE) & PHY_OWNERSHIP,
             PHY_OWNERSHIP
         );
         regs.set(TCSS_STATUS + 4, 0);
-        let unplugged = connect(&regs, Flavour::Alder, 1, &mut || true);
+        let unplugged = connect(&regs, Flavour::Alder, 1, false, &mut || true);
         assert_eq!(unplugged, Err(TypeCError::NotConnected));
         regs.set(FIA_BASES[0] + LANE_STATE, COLD);
         assert_eq!(
-            connect(&regs, Flavour::Alder, 0, &mut || true),
+            connect(&regs, Flavour::Alder, 0, false, &mut || true),
             Err(TypeCError::Cold)
+        );
+    }
+
+    #[test]
+    fn a_legacy_connector_is_live_in_the_south_display_and_takes_four_lanes() {
+        let regs = Registers::default();
+        regs.set(FIA_BASES[0] + LANE_STATE, 0);
+        regs.set(TCSS_STATUS + 4, TCSS_READY);
+        assert_eq!(
+            connect(&regs, Flavour::Alder, 1, true, &mut || true),
+            Err(TypeCError::NotConnected)
+        );
+        regs.set(SOUTH_HOTPLUG_LIVE, 1 << (SOUTH_TYPE_C_FIRST_BIT + 1));
+        let connected = connect(&regs, Flavour::Alder, 1, true, &mut || true).unwrap();
+        assert_eq!(
+            connected,
+            Connected {
+                port: 4,
+                mode: Mode::Legacy,
+                lanes: 4,
+                pin_assignment: 0,
+            }
+        );
+        assert!(still_live(&regs, Flavour::Alder, &connected));
+        regs.set(SOUTH_HOTPLUG_LIVE, 0);
+        assert!(!still_live(&regs, Flavour::Alder, &connected));
+        let buffer = DDI_BUF_CTL + 4 * PORT_STRIDE;
+        assert_eq!(regs.read32(buffer) & PHY_OWNERSHIP, PHY_OWNERSHIP);
+        disconnect(&regs, Flavour::Alder, &connected, true, &mut || true).unwrap();
+        assert_eq!(regs.read32(buffer) & PHY_OWNERSHIP, 0);
+    }
+
+    #[test]
+    fn a_tiger_lake_phy_goes_back_to_the_fia_and_into_tc_cold() {
+        let regs = Registers::default();
+        regs.set(FIA_BASES[0] + LANE_STATE, 1 << LIVE_ALTERNATE_BIT | 0xf);
+        regs.set(FIA_BASES[0] + PHY_TAKEN, 0x3);
+        let connected = Connected {
+            port: 3,
+            mode: Mode::DisplayPortAlternate,
+            lanes: 4,
+            pin_assignment: 3,
+        };
+        assert!(still_live(&regs, Flavour::Tiger, &connected));
+        let mut requests = alloc::vec::Vec::new();
+        disconnect(&regs, Flavour::Tiger, &connected, true, &mut || {
+            let mailbox = regs.read32(PCODE_MAILBOX);
+            if mailbox & PCODE_READY != 0 {
+                requests.push(regs.read32(PCODE_DATA_0));
+                regs.set(PCODE_MAILBOX, 0);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(regs.read32(FIA_BASES[0] + PHY_TAKEN), 0x2);
+        assert_eq!(requests, alloc::vec![TC_COLD_UNBLOCK]);
+    }
+
+    #[test]
+    fn lane_pairs_follow_the_pin_assignment_and_width() {
+        use LaneMode::{Off, X1, X2};
+        assert_eq!(lane_modes(0, 1), [Off, X1]);
+        assert_eq!(lane_modes(0, 4), [X2, X2]);
+        assert_eq!(lane_modes(1, 4), [X2, X2]);
+        assert_eq!(lane_modes(1, 2), [Off, Off]);
+        assert_eq!(lane_modes(2, 2), [X2, X2]);
+        assert_eq!(lane_modes(3, 1), [X1, X1]);
+        assert_eq!(lane_modes(4, 2), [X2, X2]);
+        assert_eq!(lane_modes(6, 1), [X1, X1]);
+    }
+
+    #[test]
+    fn the_thunderbolt_pll_runs_fixed_and_ports_pick_their_rate_from_it() {
+        assert_eq!(
+            thunderbolt_pll(Flavour::Tiger, 38_400),
+            (0x54 | 0x3000 << 10, 0)
+        );
+        assert_eq!(
+            thunderbolt_pll(Flavour::Ice, 24_000),
+            (0x151 | 0x4000 << 10, ICE_PDIV_5 | ICE_KDIV_1 | 3)
+        );
+        assert_eq!(thunderbolt_clock_select(540_000), Some(0xe << 28));
+        assert_eq!(thunderbolt_clock_select(1_000_000), None);
+        assert_eq!(
+            thunderbolt_pll_registers(Flavour::Alder),
+            (0x4_6020, 0x16_429c)
         );
     }
 }

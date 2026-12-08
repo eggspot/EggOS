@@ -8,8 +8,15 @@ MIT licence below, separately from the rest of that tree. No code from them or f
 kernel is used; EggOS's code is its own, written from them. Ice Lake's MG PHY
 (`intel_mg_phy.rs`, D788) and the combo PHY's DisplayPort drive table (`intel_combo_phy.rs`,
 D788) take their values from i915's `display/intel_ddi_buf_trans.c` and
-`display/intel_dpll_mgr.c` the same way. Earlier Intel work used Intel's
-public graphics programmer's reference manuals. The notice is reproduced as the licence
+`display/intel_dpll_mgr.c` the same way. The Video BIOS Table reader (`intel_vbt.rs`) follows
+the layouts of `display/intel_vbt_defs.h`, `display/intel_bios.c` and `display/intel_opregion.c`;
+Thunderbolt alternate mode, lane reversal, legacy Type-C connectors and giving the PHY back on
+unplug follow `display/intel_tc.c`, `display/intel_ddi.c`, `display/intel_dp_aux.c` and
+`display/intel_dpll_mgr.c`; the C20 PHY's UHBR tables and transmitter presets come from
+`display/intel_cx0_phy.c` and `display/intel_ddi_buf_trans.c`; 128b/132b link training follows
+`display/intel_dp_link_training.c` and the DisplayPort 2.0 registers named in
+`include/drm/display/drm_dp.h`. Earlier Intel work used Intel's public graphics programmer's
+reference manuals. The notice is reproduced as the licence
 requires.
 
 ## Intel i915 display files

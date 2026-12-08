@@ -57,22 +57,68 @@ pub fn m_n(
     (data, link)
 }
 
-/// The symbol clock in kHz of a lane at link rate code `rate` (DPCD `LINK_BW_SET`).
+/// The symbol clock in kHz of a lane at link rate code `rate` (DPCD `LINK_BW_SET`): the rate
+/// over 10 bits for 8b/10b, over 32 bits for 128b/132b's UHBR rates.
 pub fn symbol_clock_khz(rate: u8) -> Option<u32> {
     match rate {
         0x06 => Some(162_000),
         0x0a => Some(270_000),
         0x14 => Some(540_000),
         0x1e => Some(810_000),
+        UHBR10 => Some(312_500),
+        UHBR13_5 => Some(421_875),
+        UHBR20 => Some(625_000),
         _ => None,
     }
 }
 
+const UHBR10: u8 = 0x01;
+const UHBR13_5: u8 = 0x04;
+const UHBR20: u8 = 0x02;
+
+/// Whether link rate code `rate` is one of DisplayPort 2.0's 128b/132b rates.
+pub fn is_uhbr(rate: u8) -> bool {
+    matches!(rate, UHBR10 | UHBR13_5 | UHBR20)
+}
+
+/// The port clock in kHz the PHY's tables name a link at rate code `rate` by: the bit rate
+/// over 10 (2.7 Gbps is 270,000, 10 Gbps is 1,000,000).
+pub fn port_clock_khz(rate: u8) -> Option<u32> {
+    match rate {
+        UHBR10 => Some(1_000_000),
+        UHBR13_5 => Some(1_350_000),
+        UHBR20 => Some(2_000_000),
+        rate => symbol_clock_khz(rate),
+    }
+}
+
+/// The data and link M/N of a 128b/132b link at rate code `rate`: data M/N the payload's share
+/// of the lanes' bits (128 in every 132 carry data), link M/N the pixel clock over the 32-bit
+/// symbol clock.
+pub fn m_n_128b132b(
+    pixel_khz: u32,
+    bits_per_pixel: u32,
+    rate: u8,
+    lanes: u32,
+) -> Option<((u32, u32), (u32, u32))> {
+    let symbol_khz = symbol_clock_khz(rate).filter(|_| is_uhbr(rate))?;
+    let data = reduced(
+        u64::from(pixel_khz) * u64::from(bits_per_pixel) * 132,
+        u64::from(symbol_khz) * u64::from(lanes.max(1)) * 32 * 128,
+    );
+    let link = reduced(u64::from(pixel_khz), u64::from(symbol_khz));
+    Some((data, link))
+}
+
 /// Whether `pixel_khz` pixels at `bits_per_pixel` fit a link of `lanes` lanes at
-/// `rate_centigbps` (2.70 Gbps is 270), whose 8b/10b coding carries 8 bits in 10 (D464).
+/// `rate_centigbps` (2.70 Gbps is 270), whose 8b/10b coding carries 8 bits in 10 (D464), and
+/// whose 128b/132b coding from 10 Gbps carries 128 in 132.
 pub fn fits_link(pixel_khz: u32, bits_per_pixel: u32, rate_centigbps: u32, lanes: u32) -> bool {
     let needed = u64::from(pixel_khz) * u64::from(bits_per_pixel);
-    let carried = u64::from(lanes) * u64::from(rate_centigbps) * 8_000;
+    let carried = match rate_centigbps >= 1000 {
+        true => u64::from(lanes) * u64::from(rate_centigbps) * 10_000 * 128 / 132,
+        false => u64::from(lanes) * u64::from(rate_centigbps) * 8_000,
+    };
     needed <= carried
 }
 
@@ -156,5 +202,21 @@ mod tests {
         assert!(data_m <= MN_LIMIT && data_n <= MN_LIMIT);
         assert_eq!(symbol_clock_khz(0x0a), Some(270_000));
         assert_eq!(skylake_link_rate(0x14), Some(0));
+    }
+
+    #[test]
+    fn uhbr_rates_run_32_bit_symbols_and_carry_128_bits_in_132() {
+        assert!(is_uhbr(0x01) && is_uhbr(0x04) && is_uhbr(0x02) && !is_uhbr(0x14));
+        assert_eq!(symbol_clock_khz(0x01), Some(312_500));
+        assert_eq!(port_clock_khz(0x02), Some(2_000_000));
+        assert_eq!(port_clock_khz(0x14), Some(540_000));
+        let ((data_m, data_n), (link_m, link_n)) =
+            m_n_128b132b(533_250, 24, 0x01, 4).unwrap();
+        let share = f64::from(data_m) / f64::from(data_n);
+        assert!((share - 533_250.0 * 24.0 * 132.0 / (312_500.0 * 4.0 * 32.0 * 128.0)).abs() < 1e-6);
+        assert_eq!((link_m, link_n), (533_250, 312_500));
+        assert_eq!(m_n_128b132b(148_500, 24, 0x14, 4), None);
+        assert!(fits_link(1_066_500, 30, 1000, 4));
+        assert!(!fits_link(1_066_500, 30, 810, 4));
     }
 }

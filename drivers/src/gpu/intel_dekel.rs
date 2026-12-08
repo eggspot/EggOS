@@ -186,12 +186,17 @@ impl<'a, R: RegisterIo + ?Sized> Dekel<'a, R> {
         self.modify(PLL_COLD_START, setting.cold_start);
     }
 
-    /// Sets both lane pairs up for `lanes` DisplayPort lanes under pin assignment C, D or E
-    /// (display 12's): one lane each, or two.
-    pub fn set_lane_mode(&self, lanes: usize) {
-        let mode = if lanes == 1 { DP_X1_MODE } else { DP_X2_MODE };
-        for pair in 0..2 {
-            let offset = DP_MODE + pair * LANE_STRIDE;
+    /// Sets both lane pairs up for a DisplayPort link of `lanes` lanes under pin assignment
+    /// `pin_assignment` ([`super::intel_type_c::lane_modes`]).
+    pub fn set_lane_mode(&self, pin_assignment: u8, lanes: usize) {
+        let modes = super::intel_type_c::lane_modes(pin_assignment, lanes);
+        for (pair, mode) in modes.into_iter().enumerate() {
+            let mode = match mode {
+                super::intel_type_c::LaneMode::Off => 0,
+                super::intel_type_c::LaneMode::X1 => DP_X1_MODE,
+                super::intel_type_c::LaneMode::X2 => DP_X2_MODE,
+            };
+            let offset = DP_MODE + pair as u32 * LANE_STRIDE;
             let value = self.read(offset) & !(DP_X1_MODE | DP_X2_MODE) | mode;
             self.write(offset, value);
             if self.read(offset) != value {
@@ -285,7 +290,7 @@ mod tests {
         assert_eq!(regs.read32(HIP_INDEX[1]), 1 << 8);
         let window = WINDOWS + 5 * WINDOW_BYTES;
         assert_eq!(regs.read32(window + 0x2c0), 0x05 << 8 | 0x5);
-        dekel.set_lane_mode(2);
+        dekel.set_lane_mode(4, 2);
         assert_eq!(regs.read32(window + 0x0a0), DP_X2_MODE);
     }
 }

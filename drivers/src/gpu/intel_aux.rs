@@ -20,6 +20,7 @@ const METEOR_TYPE_C_CONTROL: usize = 0x16_f210;
 const METEOR_TYPE_C_STRIDE: usize = 0x200;
 const POWER_STATUS: u32 = 1 << 18;
 const POWER_REQUEST: u32 = 1 << 19;
+const THUNDERBOLT_IO: u32 = 1 << 11;
 const PORT_STRIDE: usize = 0x100;
 const SEND_BUSY: u32 = 1 << 31;
 const DONE: u32 = 1 << 30;
@@ -99,6 +100,10 @@ pub fn transfer<R: RegisterIo + ?Sized>(
     }
     let size = (message.len().min(MOST_BYTES) as u32) << SIZE_SHIFT;
     let powered = regs.read32(control) & POWER_REQUEST;
+    let io = match channel.1 {
+        true => THUNDERBOLT_IO,
+        false => 0,
+    };
     regs.write32(
         control,
         SEND_BUSY
@@ -109,7 +114,8 @@ pub fn transfer<R: RegisterIo + ?Sized>(
             | size
             | SYNC_PULSES
             | FAST_WAKE_PULSES
-            | powered,
+            | powered
+            | io,
     );
     let status = loop {
         let status = regs.read32(control);
@@ -136,20 +142,27 @@ pub fn transfer<R: RegisterIo + ?Sized>(
     Ok(length.min(MOST_BYTES))
 }
 
-/// An AUX channel: the place of its control register, its data registers right after it.
+/// An AUX channel: the place of its control register, its data registers right after it, and
+/// whether its messages go through Thunderbolt's I/O rather than the Type-C PHY's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Channel(usize);
+pub struct Channel(usize, bool);
 
 impl Channel {
     /// The channel of digital port `port` (0 for port A).
     pub fn of_port(port: usize) -> Self {
-        Self(CONTROL + port * PORT_STRIDE)
+        Self(CONTROL + port * PORT_STRIDE, false)
     }
 
     /// Display 14's channel of Type-C port `index` (0 for the first), in the Type-C block
     /// (D528).
     pub fn meteor_type_c(index: usize) -> Self {
-        Self(METEOR_TYPE_C_CONTROL + index * METEOR_TYPE_C_STRIDE)
+        Self(METEOR_TYPE_C_CONTROL + index * METEOR_TYPE_C_STRIDE, false)
+    }
+
+    /// The same channel, its messages going through Thunderbolt's I/O: a Type-C port whose
+    /// sink is tunnelled through Thunderbolt.
+    pub fn through_thunderbolt(self) -> Self {
+        Self(self.0, true)
     }
 
     /// Asks for display 14's channel power and waits for it (D528); whether it came.
@@ -269,7 +282,8 @@ pub fn read_edid<R: RegisterIo + ?Sized>(
 }
 
 /// What a sink's receiver capabilities say: its DPCD revision, the highest link rate in
-/// gigabits per second times 100 per lane (162, 270, 540, 810), and its lane count.
+/// gigabits per second times 100 per lane (162, 270, 540, 810, or 1000, 1350 and 2000 for
+/// DisplayPort 2.0's 128b/132b rates), and its lane count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkCapabilities {
     pub revision: u8,
@@ -284,7 +298,43 @@ impl LinkCapabilities {
             162 => 0x06,
             270 => 0x0a,
             540 => 0x14,
+            1000 => UHBR10,
+            1350 => UHBR13_5,
+            2000 => UHBR20,
             _ => 0x1e,
+        }
+    }
+}
+
+/// The DPCD register saying which channel codings the sink takes.
+pub const MAIN_LINK_CHANNEL_CODING: u32 = 0x006;
+/// The DPCD register listing the sink's 128b/132b link rates.
+pub const UHBR_RATES: u32 = 0x2215;
+const CODING_128B132B: u8 = 1 << 1;
+const UHBR10: u8 = 0x01;
+const UHBR13_5: u8 = 0x04;
+const UHBR20: u8 = 0x02;
+const SINK_UHBR10: u8 = 1;
+const SINK_UHBR20: u8 = 1 << 1;
+const SINK_UHBR13_5: u8 = 1 << 2;
+
+impl LinkCapabilities {
+    /// The capabilities with the sink's fastest 128b/132b rate, when it takes that coding
+    /// (`channel_coding`, DPCD `0x006`) and the rates it lists (`uhbr_rates`, `0x2215`) and the
+    /// source drives UHBR up to `source_centigbps`.
+    pub fn with_uhbr(self, channel_coding: u8, uhbr_rates: u8, source_centigbps: u32) -> Self {
+        if channel_coding & CODING_128B132B == 0 {
+            return self;
+        }
+        let fastest = [(SINK_UHBR20, 2000), (SINK_UHBR13_5, 1350), (SINK_UHBR10, 1000)]
+            .into_iter()
+            .find(|&(bit, rate)| uhbr_rates & bit != 0 && rate <= source_centigbps);
+        match fastest {
+            Some((_, rate)) => Self {
+                rate_centigbps: rate,
+                ..self
+            },
+            None => self,
         }
     }
 }
@@ -337,5 +387,17 @@ mod tests {
             })
         );
         assert_eq!(link_capabilities(&[0x12, 0x07, 4]), None);
+    }
+
+    #[test]
+    fn a_dp_2_sink_offers_its_fastest_uhbr_rate_the_source_drives() {
+        let base = link_capabilities(&[0x14, 0x1e, 4]).unwrap();
+        let both = SINK_UHBR10 | SINK_UHBR20;
+        let fastest = base.with_uhbr(CODING_128B132B, both, 2000);
+        assert_eq!((fastest.rate_centigbps, fastest.rate_code()), (2000, UHBR20));
+        let capped = base.with_uhbr(CODING_128B132B, both | SINK_UHBR13_5, 1350);
+        assert_eq!(capped.rate_code(), UHBR13_5);
+        assert_eq!(base.with_uhbr(0, both, 2000), base);
+        assert_eq!(base.with_uhbr(CODING_128B132B, both, 0), base);
     }
 }

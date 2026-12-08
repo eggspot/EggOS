@@ -30,6 +30,8 @@ const MAX_PENDING: usize = 16;
 const DIGITAL_PORTS: usize = 4;
 const SINK_ANSWER_MS: u64 = 50;
 const MODE_SET_MS: u64 = 500;
+const UNPLUG_CHECK_FLUSHES: u32 = 64;
+const RELEASE_SPINS: u32 = 100_000;
 const BITS_PER_PIXEL: u32 = 24;
 const FIRMWARE_FOLDER: &str = "/usr/lib/firmware/i915";
 const PCI_COMMAND: u16 = 0x04;
@@ -153,9 +155,22 @@ struct IntelDisplay {
     hotspot: (u32, u32),
     posted_rects: usize,
     sinks: String,
+    flushes: u32,
 }
 
 impl IntelDisplay {
+    fn check_unplugged(&mut self) {
+        self.flushes = self.flushes.wrapping_add(1);
+        if self.flushes % UNPLUG_CHECK_FLUSHES != 0 {
+            return;
+        }
+        let mut spins = RELEASE_SPINS;
+        self.engine.release_unplugged_type_c(&mut || {
+            spins = spins.saturating_sub(1);
+            spins > 0
+        });
+    }
+
     fn copy(&self, buffer: usize, rect: Rect) {
         let rect = rect.clipped(self.width, self.height);
         let mut row = vec![0u8; rect.width as usize * 4];
@@ -258,6 +273,7 @@ extern "C" fn port_flush(
         }
         core::hint::spin_loop();
     }
+    display.check_unplugged();
     display.post(&rects(given, count)) as i64
 }
 
@@ -273,6 +289,7 @@ extern "C" fn port_start_flush(context: usize, given: *const abi::Rect, count: u
 extern "C" fn port_finish_flush(context: usize) -> i64 {
     let display = display(context);
     display.engine.acknowledge_vblank();
+    display.check_unplugged();
     match display.showing_front() {
         true => display.posted_rects as i64,
         false => abi::FLUSH_PENDING,
@@ -404,12 +421,19 @@ fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outc
     }
     let length = region.bytes as usize;
     let graphics_control = (calls.config_read)(calls.context, intel::GRAPHICS_CONTROL) as u16;
+    let opregion = (calls.config_read)(
+        calls.context,
+        eggos_drivers::gpu::intel_vbt::OPREGION_ADDRESS_REGISTER,
+    );
     let command = (calls.config_read)(calls.context, PCI_COMMAND);
     (calls.config_write)(calls.context, PCI_COMMAND, command | MEMORY_AND_BUS_MASTER);
     // SAFETY: the kernel mapped BAR 0 (registers and global GTT) as device memory for good.
     let regs = unsafe { Mmio::new(region.mapped, length) };
-    let (engine, plane) = DisplayEngine::take(regs, length, device.device)
+    let (mut engine, plane) = DisplayEngine::take(regs, length, device.device)
         .map_err(Refusal::description)?;
+    if let Some(wiring) = board_wiring(calls, u64::from(opregion), engine.port_names()) {
+        engine.use_wiring(wiring);
+    }
     let LitPlane {
         width,
         height,
@@ -457,8 +481,12 @@ fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outc
         hotspot: (0, 0),
         posted_rects: 0,
         sinks: String::new(),
+        flushes: 0,
     };
     find_screens(host, &mut display, device.device);
+    display
+        .engine
+        .release_unused_type_c(&mut waiting(host, SINK_ANSWER_MS));
     if (calls.connect_display_interrupt)(calls.context) {
         display.engine.interrupt_on_vblank(device.device);
     }
@@ -490,6 +518,31 @@ fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outc
         preferred_mode: port_preferred_mode,
     };
     Ok((calls.install_scanout)(calls.context, &port))
+}
+
+/// How the board wires its ports, from the VBT in the OpRegion at `opregion` (`ASLS`).
+fn board_wiring(
+    calls: &ProbeCalls,
+    opregion: u64,
+    names: eggos_drivers::gpu::intel_vbt::PortNames,
+) -> Option<eggos_drivers::gpu::intel_vbt::Wiring> {
+    use eggos_drivers::gpu::intel_vbt::{self, OPREGION_BYTES, VbtPlace};
+    if opregion == 0 {
+        return None;
+    }
+    let mapped = |start: u64, bytes: u64| -> Option<&'static [u8]> {
+        match (calls.map_window)(calls.context, start, bytes) {
+            0 => None,
+            // SAFETY: the window maps `bytes` of firmware tables for good; nothing writes them.
+            at => Some(unsafe { core::slice::from_raw_parts(at as *const u8, bytes as usize) }),
+        }
+    };
+    let region = mapped(opregion, OPREGION_BYTES)?;
+    let vbt = match intel_vbt::vbt_place(region, opregion)? {
+        VbtPlace::Inside { offset, bytes } => region.get(offset..offset + bytes)?,
+        VbtPlace::Outside { physical, bytes } => mapped(physical, bytes)?,
+    };
+    intel_vbt::wiring(vbt, names)
 }
 
 fn find_screens(host: &'static Host, display: &mut IntelDisplay, device: u16) {
@@ -543,8 +596,10 @@ fn find_screens(host: &'static Host, display: &mut IntelDisplay, device: u16) {
         let _ = write!(display.sinks, "port {port_name} type-c");
         match connected.mode {
             eggos_drivers::gpu::intel_type_c::Mode::Thunderbolt => {
-                display.sinks.push_str(" thunderbolt\n");
-                continue;
+                display.sinks.push_str(" thunderbolt");
+            }
+            eggos_drivers::gpu::intel_type_c::Mode::Legacy => {
+                display.sinks.push_str(" legacy");
             }
             eggos_drivers::gpu::intel_type_c::Mode::DisplayPortAlternate => {
                 let pin = match connected.pin_assignment {

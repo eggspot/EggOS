@@ -101,12 +101,15 @@ struct IntelDisplay {
     events: Option<&'static DeviceEvents>,
     posted_rects: usize,
     sinks: alloc::string::String,
+    flushes: u32,
 }
 
 const DIGITAL_PORTS: usize = 4;
 const SINK_ANSWER_MS: u64 = 50;
 const MODE_SET_MS: u64 = 500;
 const BITS_PER_PIXEL: u32 = 24;
+const UNPLUG_CHECK_FLUSHES: u32 = 64;
+const RELEASE_SPINS: u32 = 100_000;
 
 static FOUND_DEVICE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const FIRMWARE_FOLDER: &str = "/usr/lib/firmware/i915";
@@ -182,6 +185,18 @@ impl IntelDisplay {
         rects.len()
     }
 
+    fn check_unplugged(&mut self) {
+        self.flushes = self.flushes.wrapping_add(1);
+        if self.flushes % UNPLUG_CHECK_FLUSHES != 0 {
+            return;
+        }
+        let mut spins = RELEASE_SPINS;
+        self.engine.release_unplugged_type_c(&mut || {
+            spins = spins.saturating_sub(1);
+            spins > 0
+        });
+    }
+
     fn cursor_corner(&self, at: (u32, u32)) -> (i32, i32) {
         (
             at.0 as i32 - self.hotspot.0 as i32,
@@ -208,6 +223,7 @@ impl Scanout for IntelDisplay {
                 core::hint::spin_loop();
             }
         }
+        self.check_unplugged();
         Ok(self.post(rects))
     }
 
@@ -227,6 +243,7 @@ impl Scanout for IntelDisplay {
 
     fn finish_flush(&mut self) -> Result<Option<usize>, &'static str> {
         self.engine.acknowledge_vblank();
+        self.check_unplugged();
         Ok(match self.front {
             Some(front) if !self.engine.showing(self.buffers[front].surface) => None,
             _ => Some(self.posted_rects),
@@ -308,6 +325,31 @@ pub fn surfaces(span: u64, buffer_bytes: u64, firmware_end: u64) -> Option<(u32,
     Some((cursor as u32, [first as u32, second as u32]))
 }
 
+/// How the board wires its ports, from the VBT in the OpRegion at `opregion` (`ASLS`).
+fn board_wiring(
+    probe: &mut dyn Probe,
+    opregion: u64,
+    names: eggos_drivers::gpu::intel_vbt::PortNames,
+) -> Option<eggos_drivers::gpu::intel_vbt::Wiring> {
+    use eggos_drivers::gpu::intel_vbt::{self, OPREGION_BYTES, VbtPlace};
+    if opregion == 0 {
+        return None;
+    }
+    let mut mapped = |start: u64, bytes: u64| -> Option<&'static [u8]> {
+        let at = probe
+            .map_window(eggos_hal::PhysicalRange::from_start_length(start, bytes))
+            .ok()?;
+        // SAFETY: the window maps `bytes` of firmware tables for good; nothing writes them.
+        Some(unsafe { core::slice::from_raw_parts(at as *const u8, bytes as usize) })
+    };
+    let region = mapped(opregion, OPREGION_BYTES)?;
+    let vbt = match intel_vbt::vbt_place(region, opregion)? {
+        VbtPlace::Inside { offset, bytes } => region.get(offset..offset + bytes)?,
+        VbtPlace::Outside { physical, bytes } => mapped(physical, bytes)?,
+    };
+    intel_vbt::wiring(vbt, names)
+}
+
 fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let node = *probe
         .table()
@@ -337,14 +379,21 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         .pci_config()
         .ok_or(ProbeError::Refused("no PCI configuration space"))?;
     let graphics_control = config.read32(function.address, intel::GRAPHICS_CONTROL) as u16;
+    let opregion = config.read32(
+        function.address,
+        eggos_drivers::gpu::intel_vbt::OPREGION_ADDRESS_REGISTER,
+    );
     pci::enable_memory_and_bus_master(config, function.address);
     let base = probe.map_window(region)?;
     // SAFETY: BAR 0 of Intel's integrated graphics is its registers and, in its second half, its
     // global GTT, mapped as device memory by `map_window` for as long as the kernel runs; only
     // this driver drives the display engine.
     let regs = unsafe { Mmio::new(base, length) };
-    let (engine, plane) = DisplayEngine::take(regs, length, function.device_id)
+    let (mut engine, plane) = DisplayEngine::take(regs, length, function.device_id)
         .map_err(|refusal| ProbeError::Refused(refusal.description()))?;
+    if let Some(wiring) = board_wiring(probe, u64::from(opregion), engine.port_names()) {
+        engine.use_wiring(wiring);
+    }
     let LitPlane {
         width,
         height,
@@ -394,6 +443,7 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         events: None,
         posted_rects: 0,
         sinks: alloc::string::String::new(),
+        flushes: 0,
     };
     FOUND_DEVICE.store(
         u32::from(function.device_id),
@@ -488,8 +538,10 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         );
         match connected.mode {
             eggos_drivers::gpu::intel_type_c::Mode::Thunderbolt => {
-                scanout.sinks.push_str(" thunderbolt\n");
-                continue;
+                scanout.sinks.push_str(" thunderbolt");
+            }
+            eggos_drivers::gpu::intel_type_c::Mode::Legacy => {
+                scanout.sinks.push_str(" legacy");
             }
             eggos_drivers::gpu::intel_type_c::Mode::DisplayPortAlternate => {
                 let pin = match connected.pin_assignment {
@@ -586,6 +638,10 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
             );
         }
     }
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    scanout
+        .engine
+        .release_unused_type_c(&mut || deadline.keep_waiting());
     if super::message_interrupts::connect(probe, id, &VBLANK_EVENTS).is_ok() {
         scanout.engine.interrupt_on_vblank(function.device_id);
         scanout.events = Some(&VBLANK_EVENTS);

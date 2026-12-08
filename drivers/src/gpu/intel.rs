@@ -68,6 +68,13 @@ impl Generation {
         }
     }
 
+    fn port_select_mask(self) -> u32 {
+        match self {
+            Self::Display12 | Self::Display14 => 0xf << DDI_PORT_SHIFT_12,
+            _ => 0x7 << DDI_PORT_SHIFT,
+        }
+    }
+
     fn combo_pll_configuration(self) -> usize {
         match self {
             Self::Display12 => COMBO_PLL_CONFIGURATION_12,
@@ -150,6 +157,13 @@ const DDI_FUNC_CTL: usize = 0x60400;
 const DDI_FUNC_ENABLE: u32 = 1 << 31;
 const DDI_PORT_SHIFT: u32 = 28;
 const DDI_MODE_DP_SST: u32 = 2 << 24;
+const DDI_MODE_128B132B: u32 = 4 << 24;
+const TRANS_DP2_CTL: usize = 0x600a0;
+const DP2_128B132B_CODING: u32 = 1 << 31;
+const DDI_BUF_PORT_REVERSAL: u32 = 1 << 16;
+const MOST_DIGITAL_PORTS: usize = 9;
+const PIN_ASSIGNMENT_C: u8 = 3;
+const UHBR20_CENTIGBPS: u32 = 2000;
 const DDI_SYNC_VERTICAL_HIGH: u32 = 1 << 17;
 const DDI_SYNC_HORIZONTAL_HIGH: u32 = 1 << 16;
 const DDI_BPC_10: u32 = 1 << 20;
@@ -328,6 +342,8 @@ pub struct DisplayEngine<R: RegisterIo> {
     mirrors: u8,
     generation: Generation,
     type_c: Option<super::intel_type_c::Flavour>,
+    wiring: super::intel_vbt::Wiring,
+    connected: [Option<super::intel_type_c::Connected>; MOST_DIGITAL_PORTS],
 }
 
 impl<R: RegisterIo> DisplayEngine<R> {
@@ -341,6 +357,8 @@ impl<R: RegisterIo> DisplayEngine<R> {
             mirrors: 0,
             generation: Generation::of(device),
             type_c: super::intel_type_c::flavour(device),
+            wiring: super::intel_vbt::Wiring::default(),
+            connected: [None; MOST_DIGITAL_PORTS],
         };
         let lit = (0..MAX_PIPES)
             .find(|&pipe| engine.plane(PLANE_CTL, pipe) & PLANE_ENABLE != 0)
@@ -410,7 +428,8 @@ impl<R: RegisterIo> DisplayEngine<R> {
     }
 
     /// What the sink on digital port `port` (0 is port A) says over its AUX channel (D445): its
-    /// link capabilities and its EDID, each when it answers.
+    /// link capabilities and its EDID, each when it answers. A display 14 Type-C port
+    /// the display's own PHY drives also offers the sink's 128b/132b rates up to 20 Gbps.
     pub fn probe_sink(
         &self,
         port: usize,
@@ -430,6 +449,24 @@ impl<R: RegisterIo> DisplayEngine<R> {
         )
         .ok()
         .and_then(|()| super::intel_aux::link_capabilities(&dpcd));
+        let uhbr_centigbps = self.uhbr_centigbps(port);
+        let link = link.map(|link| {
+            let mut rates = [0u8];
+            let listed = uhbr_centigbps > 0
+                && super::intel_aux::read_dpcd(
+                    &self.regs,
+                    channel,
+                    super::intel_aux::UHBR_RATES,
+                    &mut rates,
+                    keep_waiting,
+                )
+                .is_ok();
+            let coding = dpcd[super::intel_aux::MAIN_LINK_CHANNEL_CODING as usize];
+            match listed {
+                true => link.with_uhbr(coding, rates[0], uhbr_centigbps),
+                false => link,
+            }
+        });
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         let edid = super::intel_aux::read_edid(&self.regs, channel, &mut block, keep_waiting)
             .ok()
@@ -437,14 +474,66 @@ impl<R: RegisterIo> DisplayEngine<R> {
         (link, edid)
     }
 
+    fn uhbr_centigbps(&self, port: usize) -> u32 {
+        let own_phy = self.is_type_c(port) && !self.through_thunderbolt(port);
+        match self.generation == Generation::Display14 && own_phy {
+            true => UHBR20_CENTIGBPS,
+            false => 0,
+        }
+    }
+
     fn aux_channel(&self, port: usize) -> super::intel_aux::Channel {
         use super::intel_aux::Channel;
-        match self.generation {
+        let channel = match self.generation {
             Generation::Display14 if self.is_type_c(port) => {
                 Channel::meteor_type_c(port - super::intel_type_c::FIRST_PORT)
             }
             _ => Channel::of_port(port),
+        };
+        match self.through_thunderbolt(port) {
+            true => channel.through_thunderbolt(),
+            false => channel,
         }
+    }
+
+    /// How the board's VBT names its ports for this engine: display 13 and later put the
+    /// Type-C ports first.
+    pub fn port_names(&self) -> super::intel_vbt::PortNames {
+        use super::intel_type_c::Flavour;
+        match (self.generation, self.type_c) {
+            (Generation::Display14, _) | (_, Some(Flavour::Alder)) => {
+                super::intel_vbt::PortNames::TypeCFirst
+            }
+            _ => super::intel_vbt::PortNames::Direct,
+        }
+    }
+
+    /// Takes the board's wiring from its VBT: which ports have their lanes reversed and which
+    /// Type-C ports are legacy connectors.
+    pub fn use_wiring(&mut self, wiring: super::intel_vbt::Wiring) {
+        self.wiring = wiring;
+    }
+
+    fn wiring_of(&self, port: usize) -> Option<super::intel_vbt::PortWiring> {
+        self.wiring.ports.get(port).copied().flatten()
+    }
+
+    fn reversed(&self, port: usize) -> bool {
+        self.wiring_of(port).is_some_and(|wiring| wiring.lane_reversal)
+    }
+
+    fn through_thunderbolt(&self, port: usize) -> bool {
+        self.connected_on(port)
+            .is_some_and(|connected| connected.mode == super::intel_type_c::Mode::Thunderbolt)
+    }
+
+    fn connected_on(&self, port: usize) -> Option<super::intel_type_c::Connected> {
+        self.connected.get(port).copied().flatten()
+    }
+
+    fn pin_assignment(&self, port: usize) -> u8 {
+        self.connected_on(port)
+            .map_or(PIN_ASSIGNMENT_C, |connected| connected.pin_assignment)
     }
 
     /// Whether digital port `port` is one of the engine's Type-C ports (D525).
@@ -465,32 +554,119 @@ impl<R: RegisterIo> DisplayEngine<R> {
     }
 
     /// Connects Type-C port `index` (0 for port D) and turns its AUX power on for what it
-    /// carries (D525).
+    /// carries (D525): DisplayPort alternate mode, Thunderbolt, or a legacy connector when the
+    /// board's VBT names the port neither USB-C nor Thunderbolt.
     pub fn connect_type_c(
-        &self,
+        &mut self,
         index: usize,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<super::intel_type_c::Connected, super::intel_type_c::TypeCError> {
-        use super::intel_type_c::{Flavour, TypeCError, connect, power_aux};
+        use super::intel_type_c::{Flavour, TypeCError, connect, first_port, power_aux};
         let flavour = self.type_c.ok_or(TypeCError::NotConnected)?;
-        if flavour == Flavour::Meteor {
-            let channel = super::intel_aux::Channel::meteor_type_c(index);
-            if !channel.power_up(&self.regs, keep_waiting) {
-                return Err(TypeCError::NoAuxPower);
+        let port = first_port(flavour) + index;
+        let legacy = self
+            .wiring_of(port)
+            .is_some_and(|wiring| wiring.legacy_type_c());
+        let connected = match flavour {
+            Flavour::Meteor => {
+                let channel = super::intel_aux::Channel::meteor_type_c(index);
+                if !channel.power_up(&self.regs, keep_waiting) {
+                    return Err(TypeCError::NoAuxPower);
+                }
+                connect(&self.regs, flavour, index, legacy, keep_waiting)?
             }
-            return connect(&self.regs, flavour, index, keep_waiting);
-        }
-        let connected = connect(&self.regs, flavour, index, keep_waiting)?;
-        match flavour {
-            Flavour::Ice => super::intel_type_c::power_ice_aux(
-                &self.regs,
-                index,
-                connected.mode,
-                keep_waiting,
-            )?,
-            _ => power_aux(&self.regs, index, connected.mode, keep_waiting)?,
+            _ => {
+                let connected = connect(&self.regs, flavour, index, legacy, keep_waiting)?;
+                match flavour {
+                    Flavour::Ice => super::intel_type_c::power_ice_aux(
+                        &self.regs,
+                        index,
+                        connected.mode,
+                        keep_waiting,
+                    )?,
+                    _ => power_aux(&self.regs, index, connected.mode, keep_waiting)?,
+                }
+                connected
+            }
+        };
+        if let Some(slot) = self.connected.get_mut(connected.port) {
+            *slot = Some(connected);
         }
         Ok(connected)
+    }
+
+    /// Gives Type-C port `port`'s PHY back (D526), once nothing the display shows goes through
+    /// it; Tiger Lake's PHYs go back into TC-cold with the last one.
+    pub fn disconnect_type_c(
+        &mut self,
+        port: usize,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), super::intel_type_c::TypeCError> {
+        let (Some(flavour), Some(connected)) = (self.type_c, self.connected_on(port)) else {
+            return Ok(());
+        };
+        self.connected[port] = None;
+        let last = self.connected.iter().all(Option::is_none);
+        super::intel_type_c::disconnect(&self.regs, flavour, &connected, last, keep_waiting)
+    }
+
+    /// Gives back the PHY of every connected Type-C port whose buffer is off: ports probed for
+    /// a sink that nothing was lit on.
+    pub fn release_unused_type_c(&mut self, keep_waiting: &mut dyn FnMut() -> bool) {
+        for port in 0..MOST_DIGITAL_PORTS {
+            let buffer = DDI_BUF_CTL + port * PORT_REGISTER_STRIDE;
+            if self.connected_on(port).is_some() && self.regs.read32(buffer) & DDI_BUF_ENABLE == 0 {
+                let _ = self.disconnect_type_c(port, keep_waiting);
+            }
+        }
+    }
+
+    /// Turns off the pipe showing on digital port `port`, if one does, and the port's buffer:
+    /// its plane, pipe and transcoder function off, and it no longer mirrors the first screen.
+    /// The first screen's own port stays on; whether the port is off.
+    fn turn_off_port(&mut self, port: usize) -> bool {
+        let select = self.generation.port_select(port);
+        let mask = self.generation.port_select_mask();
+        let first = self.regs.read32(DDI_FUNC_CTL + self.pipe * TRANSCODER_STRIDE);
+        if first & DDI_FUNC_ENABLE != 0 && first & mask == select {
+            return false;
+        }
+        for pipe in (0..MAX_PIPES).filter(|&pipe| pipe != self.pipe) {
+            let function = DDI_FUNC_CTL + pipe * TRANSCODER_STRIDE;
+            let value = self.regs.read32(function);
+            if value & DDI_FUNC_ENABLE == 0 || value & mask != select {
+                continue;
+            }
+            self.regs.write32(PLANE_CTL + pipe * PIPE_STRIDE, 0);
+            self.regs.write32(PIPE_CONF + pipe * PIPE_STRIDE, 0);
+            self.regs.write32(function, 0);
+            self.mirrors &= !(1 << pipe);
+        }
+        let buffer = DDI_BUF_CTL + port * PORT_REGISTER_STRIDE;
+        let value = self.regs.read32(buffer);
+        self.regs.write32(buffer, value & !DDI_BUF_ENABLE);
+        true
+    }
+
+    /// Gives back the PHY of every connected Type-C port whose sink was unplugged, the output
+    /// on it turned off first; the ports it gave back, a bit each (port A is bit 0).
+    pub fn release_unplugged_type_c(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> u16 {
+        let Some(flavour) = self.type_c else {
+            return 0;
+        };
+        let mut released = 0;
+        for port in 0..MOST_DIGITAL_PORTS {
+            let Some(connected) = self.connected_on(port) else {
+                continue;
+            };
+            if super::intel_type_c::still_live(&self.regs, flavour, &connected) {
+                continue;
+            }
+            if self.turn_off_port(port) && self.disconnect_type_c(port, keep_waiting).is_ok() {
+                released |= 1 << port;
+            }
+        }
+        released
     }
 
     /// Trains the DisplayPort link on digital port `port`, driven by pipe `pipe`'s transcoder
@@ -509,7 +685,9 @@ impl<R: RegisterIo> DisplayEngine<R> {
         let buffer = DDI_BUF_CTL + port * PORT_REGISTER_STRIDE;
         use super::intel_type_c::{Flavour, first_port};
         let alder = self.type_c == Some(Flavour::Alder);
-        let dekel = self.is_type_c(port) && self.generation != Generation::Display14;
+        let thunderbolt = self.through_thunderbolt(port);
+        let dekel =
+            self.is_type_c(port) && self.generation != Generation::Display14 && !thunderbolt;
         let type_c = self.type_c.filter(|_| dekel).map(|flavour| TypeCDrive {
             index: port - first_port(flavour),
             high_rate: rate >= HBR2,
@@ -519,12 +697,15 @@ impl<R: RegisterIo> DisplayEngine<R> {
         let combo = matches!(self.generation, Generation::Display11 | Generation::Display12)
             && !self.is_type_c(port)
             && port < COMBO_PORTS;
-        let kept = match type_c {
+        let mut kept = match type_c {
             Some(_) => self.regs.read32(buffer) & TYPE_C_PHY_OWNERSHIP,
             None => 0,
         };
+        if self.reversed(port) && self.generation != Generation::Display14 {
+            kept |= DDI_BUF_PORT_REVERSAL;
+        }
         let c10 = match self.generation {
-            Generation::Display14 => super::intel_modeset::symbol_clock_khz(rate),
+            Generation::Display14 if !thunderbolt => super::intel_modeset::port_clock_khz(rate),
             _ => None,
         };
         let mut link = PortLink {
@@ -536,12 +717,18 @@ impl<R: RegisterIo> DisplayEngine<R> {
             type_c,
             combo: combo.then_some(port),
             c10,
+            reversed: self.reversed(port),
+            thunderbolt,
             kept,
             keep_waiting,
         };
         let width = (lanes.clamp(1, 4) as u32 - 1) << DDI_PORT_WIDTH_SHIFT;
         self.regs.write32(buffer, DDI_BUF_ENABLE | width | kept);
-        crate::display_port::train(&mut link, lanes, rate)
+        match super::intel_modeset::is_uhbr(rate) {
+            true => crate::display_port::train_128b132b(&mut link, lanes, rate)
+                .map(|_| crate::display_port::Drive::default()),
+            false => crate::display_port::train(&mut link, lanes, rate),
+        }
     }
 
     /// Lights pipe `pipe` on DisplayPort port `port` with `timing` over `lanes` lanes at link
@@ -562,13 +749,26 @@ impl<R: RegisterIo> DisplayEngine<R> {
         stride_bytes: u32,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), ModeError> {
-        use super::intel_modeset::{TRANSFER_UNIT, m_n, symbol_clock_khz, timing_registers};
+        use super::intel_modeset::{
+            TRANSFER_UNIT, is_uhbr, m_n, m_n_128b132b, port_clock_khz, symbol_clock_khz,
+            timing_registers,
+        };
         if pipe >= MAX_PIPES - 1 {
             return Err(ModeError::Unsupported);
         }
         let symbol_khz = symbol_clock_khz(rate).ok_or(ModeError::Unsupported)?;
+        let link_khz = port_clock_khz(rate).ok_or(ModeError::Unsupported)?;
+        let uhbr = is_uhbr(rate);
+        let thunderbolt = self.through_thunderbolt(port);
+        if uhbr && (self.generation != Generation::Display14 || thunderbolt) {
+            return Err(ModeError::Unsupported);
+        }
         match self.generation {
-            Generation::Display14 => self.clock_cx0_port(port, symbol_khz, lanes, keep_waiting)?,
+            Generation::Display14 if thunderbolt => {
+                self.clock_cx0_thunderbolt(port, link_khz, keep_waiting)?
+            }
+            Generation::Display14 => self.clock_cx0_port(port, link_khz, lanes, keep_waiting)?,
+            _ if thunderbolt => self.clock_thunderbolt_port(port, link_khz, keep_waiting)?,
             _ if self.is_type_c(port) => {
                 self.clock_type_c_port(port, symbol_khz, lanes, keep_waiting)?
             }
@@ -585,8 +785,11 @@ impl<R: RegisterIo> DisplayEngine<R> {
             };
             self.regs.write32(transcoder + at, *value);
         }
-        let ((data_m, data_n), (link_m, link_n)) =
-            m_n(timing.clock_khz, BITS_PER_PIXEL, symbol_khz, lanes as u32);
+        let ((data_m, data_n), (link_m, link_n)) = match uhbr {
+            true => m_n_128b132b(timing.clock_khz, BITS_PER_PIXEL, rate, lanes as u32)
+                .ok_or(ModeError::Unsupported)?,
+            false => m_n(timing.clock_khz, BITS_PER_PIXEL, symbol_khz, lanes as u32),
+        };
         self.regs.write32(
             transcoder + DATA_M,
             (TRANSFER_UNIT - 1) << TU_SHIFT | data_m,
@@ -597,9 +800,21 @@ impl<R: RegisterIo> DisplayEngine<R> {
         let clock_shift = self.generation.transcoder_clock_shift();
         self.regs
             .write32(TRANS_CLK_SEL + 4 * pipe, (port as u32 + 1) << clock_shift);
+        let coding = match uhbr {
+            true => DDI_MODE_128B132B,
+            false => DDI_MODE_DP_SST,
+        };
+        if self.generation == Generation::Display14 {
+            let channel_coding = match uhbr {
+                true => DP2_128B132B_CODING,
+                false => 0,
+            };
+            self.regs
+                .write32(TRANS_DP2_CTL + pipe * TRANSCODER_STRIDE, channel_coding);
+        }
         let mut function = DDI_FUNC_ENABLE
             | self.generation.port_select(port)
-            | DDI_MODE_DP_SST
+            | coding
             | ((lanes.clamp(1, 4) as u32 - 1) << DDI_PORT_WIDTH_SHIFT);
         if timing.vertical_sync_positive {
             function |= DDI_SYNC_VERTICAL_HIGH;
@@ -745,8 +960,14 @@ impl<R: RegisterIo> DisplayEngine<R> {
             islands |= VIDEO_DIP_GCP_ENABLE;
         }
         self.regs.write32(island, islands);
-        self.regs
-            .write32(DDI_BUF_CTL + port * PORT_REGISTER_STRIDE, DDI_BUF_ENABLE);
+        let reversal = match self.reversed(port) {
+            true => DDI_BUF_PORT_REVERSAL,
+            false => 0,
+        };
+        self.regs.write32(
+            DDI_BUF_CTL + port * PORT_REGISTER_STRIDE,
+            DDI_BUF_ENABLE | reversal,
+        );
         self.regs
             .write32(PIPE_CONF + pipe * PIPE_STRIDE, PIPE_CONF_ENABLE | depth.1);
         let at = |register: usize| register + pipe * PIPE_STRIDE;
@@ -839,13 +1060,73 @@ impl<R: RegisterIo> DisplayEngine<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), ModeError> {
         use super::intel_cx0::{Cx0, Cx0Error};
+        let reversed = self.reversed(port);
         let mut phy = Cx0::new(&self.regs, port, lanes > 2, keep_waiting)
-            .map_err(|_| ModeError::Unsupported)?;
+            .map_err(|_| ModeError::Unsupported)?
+            .reversed(reversed);
         phy.enable(link_khz, lanes).map_err(|error| match error {
             Cx0Error::Unsupported => ModeError::Unsupported,
             Cx0Error::Bus | Cx0Error::Timeout => ModeError::PllUnlocked,
         })?;
-        phy.set_width(lanes);
+        phy.set_width(lanes, link_khz);
+        Ok(())
+    }
+
+    fn clock_cx0_thunderbolt(
+        &self,
+        port: usize,
+        link_khz: u32,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), ModeError> {
+        use super::intel_cx0::{Cx0, Cx0Error};
+        let mut phy =
+            Cx0::new(&self.regs, port, true, keep_waiting).map_err(|_| ModeError::Unsupported)?;
+        phy.enable_thunderbolt(link_khz)
+            .map_err(|error| match error {
+                Cx0Error::Unsupported => ModeError::Unsupported,
+                Cx0Error::Bus | Cx0Error::Timeout => ModeError::PllUnlocked,
+            })
+    }
+
+    fn clock_thunderbolt_port(
+        &self,
+        port: usize,
+        link_khz: u32,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), ModeError> {
+        use super::intel_combo_phy::reference_khz;
+        use super::intel_type_c::{
+            Flavour, first_port, thunderbolt_clock_select, thunderbolt_pll,
+            thunderbolt_pll_registers, ungate_clock, ungate_ice_clock,
+        };
+        let flavour = self.type_c.ok_or(ModeError::Unsupported)?;
+        let select = thunderbolt_clock_select(link_khz).ok_or(ModeError::Unsupported)?;
+        let (enable, configuration) = thunderbolt_pll_registers(flavour);
+        if self.regs.read32(enable) & PLL_ENABLE == 0 {
+            let reference = reference_khz(self.regs.read32(STRAPS) >> REFERENCE_SHIFT & 0x7)
+                .ok_or(ModeError::Unsupported)?;
+            let wait_for = |bit: u32, keep_waiting: &mut dyn FnMut() -> bool| {
+                while self.regs.read32(enable) & bit == 0 {
+                    if !keep_waiting() {
+                        return Err(ModeError::PllUnlocked);
+                    }
+                }
+                Ok(())
+            };
+            self.regs.write32(enable, PLL_POWER_ENABLE);
+            wait_for(PLL_POWER_STATE, keep_waiting)?;
+            let (first, second) = thunderbolt_pll(flavour, reference);
+            self.regs.write32(configuration, first);
+            self.regs.write32(configuration + 4, second);
+            self.regs.write32(enable, PLL_POWER_ENABLE | PLL_ENABLE);
+            wait_for(PLL_LOCKED, keep_waiting)?;
+        }
+        self.regs.write32(DDI_CLOCK_SELECT + 4 * port, select);
+        let index = port - first_port(flavour);
+        match flavour {
+            Flavour::Ice => ungate_ice_clock(&self.regs, index),
+            _ => ungate_clock(&self.regs, index),
+        }
         Ok(())
     }
 
@@ -885,9 +1166,9 @@ impl<R: RegisterIo> DisplayEngine<R> {
             self.regs
                 .write32(DDI_CLOCK_SELECT + 4 * port, DDI_CLOCK_TYPE_C_PLL);
             ungate_ice_clock(&self.regs, index);
-            set_lane_count(&self.regs, flavour, index, lanes)
+            set_lane_count(&self.regs, flavour, index, lanes, self.reversed(port))
                 .map_err(|_| ModeError::Unsupported)?;
-            phy.set_lane_mode(lanes);
+            phy.set_lane_mode(self.pin_assignment(port), lanes);
             return Ok(());
         }
         let setting =
@@ -901,8 +1182,9 @@ impl<R: RegisterIo> DisplayEngine<R> {
         self.regs
             .write32(DDI_CLOCK_SELECT + 4 * port, DDI_CLOCK_TYPE_C_PLL);
         ungate_clock(&self.regs, index);
-        set_lane_count(&self.regs, flavour, index, lanes).map_err(|_| ModeError::Unsupported)?;
-        dekel.set_lane_mode(lanes);
+        set_lane_count(&self.regs, flavour, index, lanes, self.reversed(port))
+            .map_err(|_| ModeError::Unsupported)?;
+        dekel.set_lane_mode(self.pin_assignment(port), lanes);
         Ok(())
     }
 
@@ -1181,8 +1463,28 @@ struct PortLink<'a, R: RegisterIo> {
     type_c: Option<TypeCDrive>,
     combo: Option<usize>,
     c10: Option<u32>,
+    reversed: bool,
+    thunderbolt: bool,
     kept: u32,
     keep_waiting: &'a mut dyn FnMut() -> bool,
+}
+
+impl<R: RegisterIo> PortLink<'_, R> {
+    fn drive_cx0(&mut self, level: usize) {
+        let Some(link_khz) = self.c10 else {
+            return;
+        };
+        let width = (self.lanes.clamp(1, 4) as u32 - 1) << DDI_PORT_WIDTH_SHIFT;
+        let buffer = DDI_BUF_CTL + self.port * PORT_REGISTER_STRIDE;
+        let lanes = self.lanes;
+        let reversed = self.reversed;
+        let waiting = &mut *self.keep_waiting;
+        let phy = super::intel_cx0::Cx0::new(self.regs, self.port, lanes > 2, waiting);
+        if let Ok(phy) = phy {
+            let _ = phy.reversed(reversed).set_drive(level, link_khz, lanes);
+        }
+        self.regs.write32(buffer, DDI_BUF_ENABLE | width);
+    }
 }
 
 impl<R: RegisterIo> crate::display_port::Link for PortLink<'_, R> {
@@ -1211,6 +1513,11 @@ impl<R: RegisterIo> crate::display_port::Link for PortLink<'_, R> {
     fn set_drive(&mut self, drive: crate::display_port::Drive) {
         let width = (self.lanes.clamp(1, 4) as u32 - 1) << DDI_PORT_WIDTH_SHIFT;
         let buffer = DDI_BUF_CTL + self.port * PORT_REGISTER_STRIDE;
+        if self.thunderbolt {
+            self.regs
+                .write32(buffer, DDI_BUF_ENABLE | width | self.kept);
+            return;
+        }
         if let Some(type_c) = self.type_c {
             let level = super::intel_dekel::drive_level(drive.swing, drive.pre_emphasis);
             match type_c.mg {
@@ -1225,29 +1532,29 @@ impl<R: RegisterIo> crate::display_port::Link for PortLink<'_, R> {
                 .write32(buffer, DDI_BUF_ENABLE | width | self.kept);
             return;
         }
-        if let Some(link_khz) = self.c10 {
+        if self.c10.is_some() {
             let level = super::intel_dekel::drive_level(drive.swing, drive.pre_emphasis);
-            let lanes = self.lanes;
-            let waiting = &mut *self.keep_waiting;
-            let both_lanes = lanes > 2;
-            let phy = super::intel_cx0::Cx0::new(self.regs, self.port, both_lanes, waiting);
-            if let Ok(mut phy) = phy {
-                let _ = phy.set_drive(level, link_khz, lanes);
-            }
-            self.regs.write32(buffer, DDI_BUF_ENABLE | width);
+            self.drive_cx0(level);
             return;
         }
         if let Some(phy) = self.combo {
             let level = super::intel_dekel::drive_level(drive.swing, drive.pre_emphasis);
             super::intel_combo_phy::set_drive(self.regs, phy, level);
-            self.regs.write32(buffer, DDI_BUF_ENABLE | width);
+            self.regs
+                .write32(buffer, DDI_BUF_ENABLE | width | self.kept);
             return;
         }
         let level = u32::from(drive.swing) * 4 + u32::from(drive.pre_emphasis);
         self.regs.write32(
             buffer,
-            DDI_BUF_ENABLE | width | level << DDI_BUF_SWING_SHIFT,
+            DDI_BUF_ENABLE | width | self.kept | level << DDI_BUF_SWING_SHIFT,
         );
+    }
+
+    fn set_preset(&mut self, preset: u8) {
+        if self.c10.is_some() {
+            self.drive_cx0(usize::from(preset));
+        }
     }
 
     fn pause(&mut self, microseconds: u32) {

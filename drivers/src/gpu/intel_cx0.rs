@@ -8,9 +8,14 @@
 //! 38.4 MHz reference, spread spectrum off), the unused transmitters disabled, the DDI's
 //! valid frequency set and the PLL requested and acknowledged. Drive levels are presets of
 //! swing, pre-cursor and post-cursor overriding each transmitter's. The C20 PHY takes its
-//! transmit, common and MPLLB configuration words through an SRAM address and data window,
-//! into whichever of its two contexts is not in use, then switches context. Places and values
-//! are from Intel's MIT-licensed i915 driver (`INTEL-NOTICE.md`).
+//! transmit, common and PLL configuration words through an SRAM address and data window,
+//! into whichever of its two contexts is not in use, then switches context: MPLLB's for the
+//! 8b/10b rates and 13.5 Gbps, MPLLA's for 10 and 20 Gbps, whose 128b/132b symbols are 40 bits
+//! wide at the port and whose drive is one of sixteen transmitter presets. A board that
+//! reverses a port's lanes has the PHY clocked, reset and requested from its second lane and
+//! the transmitters enabled from the top; a Type-C port carrying Thunderbolt is clocked from
+//! Thunderbolt's own fixed clocks. Places and values are from Intel's MIT-licensed i915
+//! driver (`INTEL-NOTICE.md`).
 
 use crate::io::RegisterIo;
 
@@ -103,37 +108,82 @@ const IS_DISPLAY_PORT: u8 = 1 << 6;
 const SERDES_RATE_MASK: u8 = 1 << 7 | 1 << 6 | 0xf << 1;
 const DISPLAY_PORT_RATE_SHIFT: u8 = 1;
 const CONTEXTS: [(u16, u16, u16); 2] = [(0xcf2a, 0xcda5, 0xcb4e), (0xcf2e, 0xcdaa, 0xcb5a)];
+const MPLLA_CONTEXTS: [u16; 2] = [0xcce5, 0xccf0];
+const UHBR_CUSTOM_WIDTH: u8 = 2;
+const UHBR_LOWEST_KHZ: u32 = 1_000_000;
+const PORT_DATA_40_BITS: u32 = 2 << 18;
+const LANE_1_CLOCK_SELECT: u32 = 1 << 8;
+const PLL_REQUEST_LANE_1: u32 = 1 << 27;
+const PLL_ACK_LANE_1: u32 = 1 << 26;
+const REFERENCE_REQUEST_LANE_1: u32 = 1 << 25;
+const REFERENCE_ACK_LANE_1: u32 = 1 << 24;
+const THUNDERBOLT_CLOCK_REQUEST: u32 = 1 << 19;
+const THUNDERBOLT_CLOCK_ACK: u32 = 1 << 18;
+const DDI_CLOCK_SELECT_MASK: u32 = 0xf << 12;
+const DDI_CLOCK_THUNDERBOLT_162: u32 = 0xc << 12;
+const DDI_CLOCK_THUNDERBOLT_270: u32 = 0xd << 12;
+const DDI_CLOCK_THUNDERBOLT_540: u32 = 0xe << 12;
+const DDI_CLOCK_THUNDERBOLT_810: u32 = 0xf << 12;
 
-type C20Table = ([u16; 3], [u16; 4], [u16; 11]);
+/// The C20's PLL words for one link rate: MPLLB's eleven for the 8b/10b rates and 13.5 Gbps,
+/// MPLLA's ten for 10 and 20 Gbps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum C20Pll {
+    B([u16; 11]),
+    A([u16; 10]),
+}
+
+type C20Table = ([u16; 3], [u16; 4], C20Pll);
 
 const C20_COMMON: [u16; 4] = [0x0500, 0x0005, 0x0000, 0x0000];
 const C20_RBR: C20Table = (
     [0xbe88, 0x5800, 0x0000],
     C20_COMMON,
-    [
+    C20Pll::B([
         0x50a8, 0x2120, 0xcd9a, 0xbfc1, 0x5ab8, 0x4c34, 0x2000, 0x0001, 0x6000, 0, 0,
-    ],
+    ]),
 );
 const C20_HBR: C20Table = (
     [0xbe88, 0x4800, 0x0000],
     C20_COMMON,
-    [
+    C20Pll::B([
         0x308c, 0x2110, 0xcc9c, 0xbfc1, 0x4b9a, 0x3f81, 0x2000, 0x0001, 0x5000, 0, 0,
-    ],
+    ]),
 );
 const C20_HBR2: C20Table = (
     [0xbe88, 0x4800, 0x0000],
     C20_COMMON,
-    [
+    C20Pll::B([
         0x108c, 0x2108, 0xcc9c, 0xbfc1, 0x4b9a, 0x3f81, 0x2000, 0x0001, 0x5000, 0, 0,
-    ],
+    ]),
 );
 const C20_HBR3: C20Table = (
     [0xbe88, 0x4800, 0x0000],
     C20_COMMON,
-    [
+    C20Pll::B([
         0x10d2, 0x2108, 0x8d98, 0xbfc1, 0x7166, 0x5f42, 0x2000, 0x0001, 0x7800, 0, 0,
-    ],
+    ]),
+);
+const C20_UHBR10: C20Table = (
+    [0xbe21, 0xe800, 0x0000],
+    [0x0700, 0x0005, 0x0000, 0x0000],
+    C20Pll::A([
+        0x3104, 0xd105, 0xc025, 0xc025, 0x8c00, 0x759a, 0x4000, 0x0003, 0x3555, 0x0001,
+    ]),
+);
+const C20_UHBR13_5: C20Table = (
+    [0xbea0, 0x4800, 0x0000],
+    C20_COMMON,
+    C20Pll::B([
+        0x015f, 0x2205, 0x1b17, 0xffc1, 0xe100, 0xbd00, 0x2000, 0x0001, 0x4800, 0, 0,
+    ]),
+);
+const C20_UHBR20: C20Table = (
+    [0xbe20, 0x4800, 0x0000],
+    C20_COMMON,
+    C20Pll::A([
+        0x3104, 0xd105, 0xc025, 0xc025, 0xa6ab, 0x8c00, 0x4000, 0x0003, 0x3555, 0x0001,
+    ]),
 );
 
 const C20_DRIVE_TABLE: [(u8, u8, u8); 10] = [
@@ -149,6 +199,25 @@ const C20_DRIVE_TABLE: [(u8, u8, u8); 10] = [
     (48, 0, 0),
 ];
 
+const C20_UHBR_PRESETS: [(u8, u8, u8); 16] = [
+    (48, 0, 0),
+    (43, 0, 5),
+    (40, 0, 8),
+    (37, 0, 11),
+    (33, 0, 15),
+    (46, 2, 0),
+    (42, 2, 4),
+    (38, 2, 8),
+    (35, 2, 11),
+    (33, 2, 13),
+    (44, 4, 0),
+    (40, 4, 4),
+    (37, 4, 7),
+    (33, 4, 11),
+    (40, 8, 0),
+    (30, 2, 2),
+];
+
 /// The C20 configuration for a DisplayPort link at `link_khz`, and the rate's index in the
 /// PHY's serdes rate field.
 pub fn c20_table(link_khz: u32) -> Option<(C20Table, u8)> {
@@ -157,6 +226,9 @@ pub fn c20_table(link_khz: u32) -> Option<(C20Table, u8)> {
         270_000 => (C20_HBR, 1),
         540_000 => (C20_HBR2, 2),
         810_000 => (C20_HBR3, 3),
+        1_000_000 => (C20_UHBR10, 8),
+        1_350_000 => (C20_UHBR13_5, 9),
+        2_000_000 => (C20_UHBR20, 10),
         _ => return None,
     })
 }
@@ -243,6 +315,7 @@ pub struct Cx0<'a, R: RegisterIo + ?Sized> {
     port: usize,
     c20: bool,
     both_lanes: bool,
+    reversed: bool,
     keep_waiting: &'a mut dyn FnMut() -> bool,
 }
 
@@ -272,8 +345,28 @@ impl<'a, R: RegisterIo + ?Sized> Cx0<'a, R> {
             port,
             c20: port >= PORTS,
             both_lanes: both_lanes || port < PORTS,
+            reversed: false,
             keep_waiting,
         })
+    }
+
+    /// The same PHY, its lanes in reverse order on the board (the VBT's lane reversal).
+    pub fn reversed(self, reversed: bool) -> Self {
+        Self { reversed, ..self }
+    }
+
+    fn reference_lane(&self) -> (u32, u32) {
+        match self.reversed {
+            true => (REFERENCE_REQUEST_LANE_1, REFERENCE_ACK_LANE_1),
+            false => (REFERENCE_REQUEST_LANE_0, REFERENCE_ACK_LANE_0),
+        }
+    }
+
+    fn pll_lane(&self) -> (u32, u32) {
+        match self.reversed {
+            true => (PLL_REQUEST_LANE_1, PLL_ACK_LANE_1),
+            false => (PLL_REQUEST_LANE_0, PLL_ACK_LANE_0),
+        }
     }
 
     fn block(&self, places: [usize; 2]) -> usize {
@@ -443,8 +536,9 @@ impl<'a, R: RegisterIo + ?Sized> Cx0<'a, R> {
         self.modify_register(control, resets, resets);
         self.wait(control, statuses, statuses)?;
         let clock = self.block(CLOCK_CONTROLS);
-        self.modify_register(clock, REFERENCE_REQUESTS, REFERENCE_REQUEST_LANE_0);
-        self.wait(clock, REFERENCE_ACKS, REFERENCE_ACK_LANE_0)?;
+        let (request, acknowledged) = self.reference_lane();
+        self.modify_register(clock, REFERENCE_REQUESTS, request);
+        self.wait(clock, REFERENCE_ACKS, acknowledged)?;
         self.change_power_state(STATE_RESET)?;
         self.modify_register(control, READY_STATE_MASK, STATE_READY << READY_STATE_SHIFT);
         self.modify_register(self.buffer(BUFFER_CONTROL_3), ACTIVE_AND_STAGGER_MASK, 0);
@@ -474,31 +568,48 @@ impl<'a, R: RegisterIo + ?Sized> Cx0<'a, R> {
     fn program_c20(&mut self, link_khz: u32) -> Result<(), Cx0Error> {
         let ((transmit, common, pll), rate) = c20_table(link_khz).ok_or(Cx0Error::Unsupported)?;
         let in_use = self.read(0, SERDES_RATE)? & CONTEXT_TOGGLE;
-        let (transmit_at, common_at, pll_at) = CONTEXTS[usize::from(in_use)];
+        let context = usize::from(in_use);
+        let (transmit_at, common_at, mpllb_at) = CONTEXTS[context];
         for (index, word) in transmit.iter().enumerate() {
             self.write_sram(transmit_at - index as u16, *word)?;
         }
         for (index, word) in common.iter().enumerate() {
             self.write_sram(common_at - index as u16, *word)?;
         }
-        for (index, word) in pll.iter().enumerate() {
+        let (pll_at, words): (u16, &[u16]) = match &pll {
+            C20Pll::B(words) => (mpllb_at, words),
+            C20Pll::A(words) => (MPLLA_CONTEXTS[context], words),
+        };
+        for (index, word) in words.iter().enumerate() {
             self.write_sram(pll_at - index as u16, *word)?;
         }
         let owned = self.owned();
-        self.modify(owned, CUSTOM_WIDTH, CUSTOM_WIDTH_MASK, 0)?;
+        let width = match link_khz >= UHBR_LOWEST_KHZ {
+            true => UHBR_CUSTOM_WIDTH,
+            false => 0,
+        };
+        self.modify(owned, CUSTOM_WIDTH, CUSTOM_WIDTH_MASK, width)?;
         let serdes = IS_DISPLAY_PORT | rate << DISPLAY_PORT_RATE_SHIFT;
         self.modify(owned, SERDES_RATE, SERDES_RATE_MASK, serdes)?;
         self.modify(owned, SERDES_RATE, CONTEXT_TOGGLE, CONTEXT_TOGGLE ^ in_use)
     }
 
-    /// Brings the PHY up for a DisplayPort link at `link_khz` over `lanes` lanes (1, 2 or 4),
-    /// its PLL locked.
+    /// Brings the PHY up for a DisplayPort link at `link_khz` (the port clock: 270,000 for
+    /// 2.7 Gbps, 1,000,000 for 10 Gbps) over `lanes` lanes (1, 2 or 4), its PLL locked.
     pub fn enable(&mut self, link_khz: u32, lanes: usize) -> Result<(), Cx0Error> {
-        self.modify_register(self.buffer(0), PORT_REVERSAL, 0);
+        let reversal = match self.reversed {
+            true => PORT_REVERSAL,
+            false => 0,
+        };
+        self.modify_register(self.buffer(0), PORT_REVERSAL, reversal);
+        let lane_clock = match self.reversed {
+            true => LANE_1_CLOCK_SELECT,
+            false => 0,
+        };
         self.modify_register(
             self.block(CLOCK_CONTROLS),
             CLOCK_MUX_MASK,
-            FORWARD_CLOCK_UNGATE | DDI_CLOCK_MAXIMUM_PIXEL_CLOCK,
+            FORWARD_CLOCK_UNGATE | DDI_CLOCK_MAXIMUM_PIXEL_CLOCK | lane_clock,
         );
         self.reset_lanes()?;
         self.change_power_state(STATE_READY)?;
@@ -514,7 +625,10 @@ impl<'a, R: RegisterIo + ?Sized> Cx0<'a, R> {
         if !self.c20 {
             self.modify(owned, VENDOR_CONTROL, 0, BUS_ACCESS)?;
         }
-        let mut disabled = (0xf << lanes) & 0xf;
+        let mut disabled = match self.reversed {
+            true => 0xf >> lanes,
+            false => (0xf << lanes) & 0xf,
+        };
         if self.c20 && lanes == 1 {
             disabled = disabled & !0x3 | 0x1;
         }
@@ -537,30 +651,60 @@ impl<'a, R: RegisterIo + ?Sized> Cx0<'a, R> {
         self.regs
             .write32(VALID_FREQUENCY + self.port * PORT_STRIDE, link_khz);
         let clock = self.block(CLOCK_CONTROLS);
-        self.modify_register(clock, PLL_REQUESTS, PLL_REQUEST_LANE_0);
-        self.wait(clock, PLL_ACKS, PLL_ACK_LANE_0).map(|_| ())
+        let (request, acknowledged) = self.pll_lane();
+        self.modify_register(clock, PLL_REQUESTS, request);
+        self.wait(clock, PLL_ACKS, acknowledged).map(|_| ())
     }
 
-    /// Sets the port's width for `lanes` lanes at 10 bits a symbol, before link training.
-    pub fn set_width(&self, lanes: usize) {
+    /// Clocks a Type-C port whose DisplayPort sink is tunnelled through Thunderbolt from
+    /// Thunderbolt's own clock at `link_khz` (162,000 to 810,000): the PHY stays Thunderbolt's.
+    pub fn enable_thunderbolt(&mut self, link_khz: u32) -> Result<(), Cx0Error> {
+        let select = match link_khz {
+            162_000 => DDI_CLOCK_THUNDERBOLT_162,
+            270_000 => DDI_CLOCK_THUNDERBOLT_270,
+            540_000 => DDI_CLOCK_THUNDERBOLT_540,
+            810_000 => DDI_CLOCK_THUNDERBOLT_810,
+            _ => return Err(Cx0Error::Unsupported),
+        };
+        let clock = self.block(CLOCK_CONTROLS);
+        self.modify_register(
+            clock,
+            DDI_CLOCK_SELECT_MASK | FORWARD_CLOCK_UNGATE,
+            select | FORWARD_CLOCK_UNGATE,
+        );
+        self.modify_register(clock, THUNDERBOLT_CLOCK_REQUEST, THUNDERBOLT_CLOCK_REQUEST);
+        self.wait(clock, THUNDERBOLT_CLOCK_ACK, THUNDERBOLT_CLOCK_ACK)?;
+        self.regs
+            .write32(VALID_FREQUENCY + self.port * PORT_STRIDE, link_khz);
+        Ok(())
+    }
+
+    /// Sets the port's width for `lanes` lanes before link training: 10 bits a symbol for
+    /// 8b/10b, 40 for 128b/132b's port clocks from 1,000,000 kHz.
+    pub fn set_width(&self, lanes: usize, link_khz: u32) {
         let width = match lanes {
             3 => 4,
             lanes => lanes.clamp(1, 4) as u32 - 1,
         };
+        let data = match link_khz >= UHBR_LOWEST_KHZ {
+            true => PORT_DATA_40_BITS,
+            false => 0,
+        };
         self.modify_register(
             self.buffer(0),
             PORT_WIDTH_MASK | PORT_DATA_WIDTH_MASK,
-            width << PORT_WIDTH_SHIFT,
+            width << PORT_WIDTH_SHIFT | data,
         );
     }
 
-    /// Drives the first `lanes` transmitters at drive level `level` (the Dekel order:
-    /// [`super::intel_dekel::drive_level`]) for a link at `link_khz`.
+    /// Drives the first `lanes` transmitters for a link at `link_khz`: at drive level `level`
+    /// (the Dekel order: [`super::intel_dekel::drive_level`]) for 8b/10b, at transmitter preset
+    /// `level` (0 to 15) for 128b/132b.
     pub fn set_drive(&mut self, level: usize, link_khz: u32, lanes: usize) -> Result<(), Cx0Error> {
-        let table = if self.c20 {
-            &C20_DRIVE_TABLE
-        } else {
-            &DRIVE_TABLE
+        let table: &[(u8, u8, u8)] = match (self.c20, link_khz >= UHBR_LOWEST_KHZ) {
+            (true, true) => &C20_UHBR_PRESETS,
+            (true, false) => &C20_DRIVE_TABLE,
+            (false, _) => &DRIVE_TABLE,
         };
         let (swing, pre_cursor, post_cursor) = table[level.min(table.len() - 1)];
         let owned = self.owned();
@@ -577,7 +721,11 @@ impl<'a, R: RegisterIo + ?Sized> Cx0<'a, R> {
                 termination << 5,
             )?;
         }
-        for transmitter in 0..lanes.min(4) {
+        let first = match self.reversed {
+            true => 4 - lanes.min(4),
+            false => 0,
+        };
+        for transmitter in first..first + lanes.min(4) {
             let lane = transmitter / 2;
             if !owned.contains(&lane) {
                 continue;
@@ -620,7 +768,11 @@ mod tests {
         let ((transmit, _, pll), rate) = c20_table(540_000).unwrap();
         assert_eq!(rate, 2);
         assert_eq!(transmit[0] & 1 << 7, 1 << 7);
-        assert_eq!(pll[0], 0x108c);
-        assert_eq!(c20_table(1_000_000), None);
+        assert!(matches!(pll, C20Pll::B(words) if words[0] == 0x108c));
+        let ((_, common, uhbr10), rate) = c20_table(1_000_000).unwrap();
+        assert_eq!((rate, common[0]), (8, 0x0700));
+        assert!(matches!(uhbr10, C20Pll::A(words) if words[4] == 0x8c00));
+        assert!(matches!(c20_table(1_350_000), Some(((_, _, C20Pll::B(_)), 9))));
+        assert_eq!(c20_table(1_620_000), None);
     }
 }
