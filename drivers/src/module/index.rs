@@ -23,6 +23,7 @@ const KIND_PCI_CLASS: u8 = 3;
 const KIND_ACPI: u8 = 4;
 const KIND_COMPATIBLE: u8 = 5;
 const KIND_VIRTIO: u8 = 6;
+const KIND_PCI_VENDOR_CLASS: u8 = 7;
 
 /// A device a module's drivers take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub enum ModuleMatch<'a> {
     PciId { vendor: u16, device: u16 },
     PciIdRange { vendor: u16, first: u16, last: u16 },
     PciClass { class: u8, subclass: u8 },
+    PciVendorClass { vendor: u16, class: u8, subclass: u8 },
     AcpiHid(&'a [u8]),
     Compatible(&'a [u8]),
     VirtioId(u32),
@@ -94,6 +96,11 @@ impl<'a> Reader<'a> {
                 last: self.half()?,
             },
             KIND_PCI_CLASS => ModuleMatch::PciClass {
+                class: self.byte()?,
+                subclass: self.byte()?,
+            },
+            KIND_PCI_VENDOR_CLASS => ModuleMatch::PciVendorClass {
+                vendor: self.half()?,
                 class: self.byte()?,
                 subclass: self.byte()?,
             },
@@ -243,6 +250,15 @@ pub fn encode(modules: &[ModuleRecord<'_>]) -> Vec<u8> {
                 }
                 ModuleMatch::PciClass { class, subclass } => {
                     out.extend_from_slice(&[KIND_PCI_CLASS, class, subclass]);
+                }
+                ModuleMatch::PciVendorClass {
+                    vendor,
+                    class,
+                    subclass,
+                } => {
+                    out.push(KIND_PCI_VENDOR_CLASS);
+                    out.extend_from_slice(&vendor.to_le_bytes());
+                    out.extend_from_slice(&[class, subclass]);
                 }
                 ModuleMatch::AcpiHid(hid) => {
                     out.push(KIND_ACPI);

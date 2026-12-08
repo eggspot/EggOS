@@ -30,6 +30,21 @@
 use crate::edid::Timing;
 use crate::io::RegisterIo;
 
+/// The devices the `amd-display` driver module takes (#221): AMD's display controllers (PCI
+/// class 03h, subclasses 00h and 80h).
+pub const MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] = &[
+    crate::module::index::ModuleMatch::PciVendorClass {
+        vendor: 0x1002,
+        class: 0x03,
+        subclass: 0x00,
+    },
+    crate::module::index::ModuleMatch::PciVendorClass {
+        vendor: 0x1002,
+        class: 0x03,
+        subclass: 0x80,
+    },
+];
+
 /// The register segment these places count from.
 pub const SEGMENT: usize = 2;
 /// The register segment the display clocks (DCCG) count from.

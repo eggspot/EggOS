@@ -94,10 +94,11 @@ pub const CURSOR_SIDE: u32 = 64;
 /// The bytes of the cursor's image.
 pub const CURSOR_BYTES: usize = (CURSOR_SIDE * CURSOR_SIDE * 4) as usize;
 
-/// The devices the `intel-display` driver module takes (#221): display controllers (PCI class
-/// 03h, subclass 00h); the module takes Intel's and refuses the others.
+/// The devices the `intel-display` driver module takes (#221): Intel's display controllers
+/// (PCI class 03h, subclass 00h).
 pub const MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] =
-    &[crate::module::index::ModuleMatch::PciClass {
+    &[crate::module::index::ModuleMatch::PciVendorClass {
+        vendor: VENDOR_INTEL,
         class: 0x03,
         subclass: 0x00,
     }];

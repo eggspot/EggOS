@@ -36,6 +36,11 @@ const MODULES: &[Module] = &[
         matches: eggos_drivers::sound::hda::MODULE_MATCHES,
     },
     Module {
+        name: "amd-display",
+        package: "eggos-module-amd-display",
+        matches: eggos_drivers::gpu::amd_dcn::MODULE_MATCHES,
+    },
+    Module {
         name: "apple-display",
         package: "eggos-module-apple-display",
         matches: eggos_drivers::apple::DISPLAY_MODULE_MATCHES,

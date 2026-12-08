@@ -112,6 +112,8 @@ pub enum Match {
     PciIdRange { vendor: u16, first: u16, last: u16 },
     /// A PCI function's class and subclass.
     PciClass { class: u8, subclass: u8 },
+    /// A PCI function of a vendor, of a class and subclass (#221).
+    PciVendorClass { vendor: u16, class: u8, subclass: u8 },
     /// An ACPI `_HID` or `_CID` (D252).
     AcpiHid(&'static [u8]),
     /// A virtio device type, behind any transport.
@@ -124,7 +126,7 @@ impl Match {
     /// How well this entry matches `identity`: `None` if it does not, else a rank, lower being
     /// more specific. A device-tree match ranks by the position of the matching string in the
     /// device's `compatible` list (its most specific string is first); a PCI id ranks 0, an
-    /// id range 1, a class 2; a virtio type 0.
+    /// id range or a vendor's class 1, a class 2; a virtio type 0.
     pub fn rank(&self, identity: &Identity) -> Option<u32> {
         match (*self, identity) {
             (Match::Compatible(wanted), Identity::DeviceTree { compatible, .. }) => compatible
@@ -148,6 +150,17 @@ impl Match {
             }
             (Match::PciClass { class, subclass }, Identity::Pci(function)) => {
                 (function.class == class && function.subclass == subclass).then_some(2)
+            }
+            (
+                Match::PciVendorClass {
+                    vendor,
+                    class,
+                    subclass,
+                },
+                Identity::Pci(function),
+            ) => {
+                let of_class = function.class == class && function.subclass == subclass;
+                (function.vendor_id == vendor && of_class).then_some(1)
             }
             (Match::VirtioId(wanted), Identity::Virtio { device_type, .. }) => {
                 (*device_type == wanted).then_some(0)
@@ -346,7 +359,7 @@ pub const BUILTIN: &[&DriverDescriptor] = &[
     &ethernet::ETHERNET_DRIVER,
     #[cfg(any(test, feature = "hd-audio"))]
     &sound::HD_AUDIO_DRIVER,
-    #[cfg(any(test, feature = "vendor-gpus"))]
+    #[cfg(any(test, all(feature = "vendor-gpus", feature = "amd-display")))]
     &vendor_gpus::AMD_DISPLAY_DRIVER,
     #[cfg(any(test, feature = "apple-display"))]
     &apple_display::APPLE_DISPLAY_DRIVER,

@@ -80,6 +80,15 @@ fn as_match(one: &ModuleMatch<'static>) -> Match {
             last,
         },
         ModuleMatch::PciClass { class, subclass } => Match::PciClass { class, subclass },
+        ModuleMatch::PciVendorClass {
+            vendor,
+            class,
+            subclass,
+        } => Match::PciVendorClass {
+            vendor,
+            class,
+            subclass,
+        },
         ModuleMatch::AcpiHid(hid) => Match::AcpiHid(hid),
         ModuleMatch::Compatible(text) => Match::Compatible(text),
         ModuleMatch::VirtioId(id) => Match::VirtioId(id),
