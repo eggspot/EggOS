@@ -8,3 +8,7 @@ pub mod epic;
 pub mod mailbox;
 pub mod properties;
 pub mod rtkit;
+
+/// The devices the `apple-display` driver module takes (#221): Apple's display coprocessor.
+pub const DISPLAY_MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] =
+    &[crate::module::index::ModuleMatch::Compatible(b"apple,dcp")];

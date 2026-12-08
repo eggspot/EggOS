@@ -11,6 +11,7 @@
 //! so in `/proc/driver/devices`.
 
 use super::{Binding, DeviceId, DeviceNode, DmaCoherence, Identity, Match, DEVICES};
+use crate::display::Mode;
 use crate::memory::{FRAMES, Memory};
 use crate::sync::SpinLock;
 use alloc::boxed::Box;
@@ -219,6 +220,7 @@ extern "C" fn host_dma_allocate(bytes: usize, block: *mut abi::DmaBlock) -> bool
         cpu: DmaMemory::as_mut_ptr(&region),
         device: DmaMemory::dma_addr(&region).get(),
         bytes: DmaMemory::len(&region),
+        physical: region.physical(),
     };
     core::mem::forget(region);
     // SAFETY: the module passed a writable `DmaBlock` for the answer.
@@ -481,6 +483,89 @@ extern "C" fn probe_install_flipping_display(
     }
 }
 
+extern "C" fn probe_map_write_combining(context: usize, physical: u64, bytes: u64) -> usize {
+    let context = context_of(context);
+    let Some(probe) = context.probe.as_deref_mut() else {
+        return 0;
+    };
+    let Some(end) = physical.checked_add(bytes) else {
+        return 0;
+    };
+    probe
+        .map_write_combining(PhysicalRange {
+            start: physical,
+            end,
+        })
+        .unwrap_or(0)
+}
+
+extern "C" fn probe_device_tree(context: usize, bytes: *mut usize) -> *const u8 {
+    let context = context_of(context);
+    let tree = context.probe.as_deref().and_then(|probe| probe.device_tree());
+    let Some(tree) = tree else {
+        return core::ptr::null();
+    };
+    if !bytes.is_null() {
+        // SAFETY: the module passed a writable `usize` for the length.
+        unsafe { bytes.write(tree.len()) };
+    }
+    tree.as_ptr()
+}
+
+/// A framebuffer a module's device shows as it is written, as the kernel's display.
+struct ModuleFramebuffer {
+    pixels: *mut u32,
+    mode: Mode,
+}
+
+// SAFETY: the pixels are mapped for good for this scanout alone; the display's lock serializes.
+unsafe impl Send for ModuleFramebuffer {}
+
+impl crate::display::Scanout for ModuleFramebuffer {
+    fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    fn pixels(&mut self) -> &mut [u32] {
+        let count = self.mode.width as usize * self.mode.height as usize;
+        // SAFETY: `pixels` maps `count` pixels for good, and `&mut self` makes the borrow unique.
+        unsafe { core::slice::from_raw_parts_mut(self.pixels, count) }
+    }
+
+    fn flush(
+        &mut self,
+        rects: &[crate::display::Rect],
+        _deadline: &mut super::Deadline,
+    ) -> Result<usize, &'static str> {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        Ok(rects.len())
+    }
+}
+
+extern "C" fn probe_install_framebuffer_display(
+    context: usize,
+    pixels: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> abi::Outcome {
+    let context = context_of(context);
+    if context.probe.is_none() {
+        return abi::Outcome::refused("a display is taken over only while the kernel boots");
+    }
+    if pixels == 0 || width == 0 || height == 0 || stride != width * 4 {
+        return abi::Outcome::refused("the framebuffer's rows are not its width's");
+    }
+    let scanout = ModuleFramebuffer {
+        pixels: pixels as *mut u32,
+        mode: Mode::new(width, height),
+    };
+    match crate::display::install(scanout) {
+        Ok(()) => abi::Outcome::bound(),
+        Err(_) => abi::Outcome::refused("a display is already in use"),
+    }
+}
+
 static HOST: SpinLock<Option<&'static Host>> = SpinLock::new(None);
 
 /// The kernel's services to modules, made once.
@@ -504,6 +589,10 @@ fn host<P: Platform>() -> &'static Host {
         ticks_per_second: P::clock_frequency(),
         install_network: host_install_network,
         install_sound: host_install_sound,
+        direct_map_offset: FRAMES
+            .lock()
+            .as_ref()
+            .map_or(0, |frames| frames.physical_memory_offset()),
     }));
     *kept = Some(host);
     host
@@ -789,6 +878,9 @@ fn offer_with(
         within: probe_within,
         map_window: probe_map_window,
         install_flipping_display: probe_install_flipping_display,
+        map_write_combining: probe_map_write_combining,
+        device_tree: probe_device_tree,
+        install_framebuffer_display: probe_install_framebuffer_display,
     };
     let mut binding = Binding::Unbound;
     *PROBING.lock() = address;

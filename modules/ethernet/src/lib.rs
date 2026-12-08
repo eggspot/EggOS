@@ -143,6 +143,7 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
         cpu: core::ptr::null_mut(),
         device: 0,
         bytes: 0,
+        physical: 0,
     };
     if !(host.dma_allocate)(MEMORY_BYTES, &mut block) {
         return Outcome::refused("no memory for the adapter's rings");

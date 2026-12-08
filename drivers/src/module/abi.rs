@@ -43,6 +43,8 @@ pub struct Host {
     pub install_network: extern "C" fn(port: *const NetworkPort) -> bool,
     /// Installs a sound output as the machine's; false when one is in use.
     pub install_sound: extern "C" fn(port: *const SoundPort) -> bool,
+    /// What the kernel adds to a physical address to reach RAM through its direct map.
+    pub direct_map_offset: usize,
 }
 
 /// DMA memory: where the CPU reaches it, the device's address of it, and its bytes.
@@ -52,6 +54,8 @@ pub struct DmaBlock {
     pub cpu: *mut u8,
     pub device: u64,
     pub bytes: usize,
+    /// Its physical address, for devices behind an IOMMU the driver programs itself.
+    pub physical: u64,
 }
 
 /// One register region of a device: its physical place and bytes, and where the kernel mapped
@@ -119,7 +123,19 @@ pub struct ProbeCalls {
     /// Takes over the plane the firmware lit with the engine `port` flips: a second
     /// framebuffer, both mapped write-combining, the kernel's display flipping between them.
     pub install_flipping_display: extern "C" fn(context: usize, port: *const FlipPort) -> Outcome,
+    /// Maps `bytes` at `physical` write-combining (a framebuffer); where, or 0.
+    pub map_write_combining: extern "C" fn(context: usize, physical: u64, bytes: u64) -> usize,
+    /// The device tree the firmware gave, its bytes into `bytes`; null without one.
+    pub device_tree: extern "C" fn(context: usize, bytes: *mut usize) -> *const u8,
+    /// Installs as the kernel's display a framebuffer the device shows as it is written:
+    /// `width` by `height` pixels of 4 bytes, rows `stride` bytes apart, at `pixels`.
+    pub install_framebuffer_display: FramebufferInstall,
 }
+
+/// The call installing a framebuffer display: the context, where the pixels are mapped, the
+/// width and height, and the row bytes.
+pub type FramebufferInstall =
+    extern "C" fn(context: usize, pixels: usize, width: u32, height: u32, stride: u32) -> Outcome;
 
 /// A display engine that shows one of two framebuffers, and the plane the firmware lit on it:
 /// its physical address, size and row bytes; `context` goes back with each call.

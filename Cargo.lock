@@ -386,6 +386,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "eggos-module-apple-display"
+version = "0.4.0"
+dependencies = [
+ "eggos-drivers",
+ "eggos-hal",
+]
+
+[[package]]
 name = "eggos-module-ethernet"
 version = "0.4.0"
 dependencies = [

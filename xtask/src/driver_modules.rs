@@ -15,7 +15,7 @@ use std::process::Command;
 pub const FOLDER: &str = "usr/lib/eggos/modules";
 
 const ENTRY: &str = "eggos_module_entry";
-const RUSTFLAGS: &str = "--cfg eggos_kernel -C relocation-model=pic";
+const RUSTFLAGS: &str = "-C relocation-model=pic";
 
 /// A module: its name, its crate, and the devices its drivers take.
 struct Module {
@@ -34,6 +34,11 @@ const MODULES: &[Module] = &[
         name: "hd-audio",
         package: "eggos-module-hd-audio",
         matches: eggos_drivers::sound::hda::MODULE_MATCHES,
+    },
+    Module {
+        name: "apple-display",
+        package: "eggos-module-apple-display",
+        matches: eggos_drivers::apple::DISPLAY_MODULE_MATCHES,
     },
     Module {
         name: "soc-display",
