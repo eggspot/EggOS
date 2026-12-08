@@ -14,6 +14,14 @@ use crate::io::RegisterIo;
 pub const PERIODS: usize = 4;
 /// The bytes of one period: 1024 stereo 16-bit frames.
 pub const PERIOD_BYTES: usize = 1024 * FRAME_BYTES;
+/// The devices the `hd-audio` driver module takes: audio devices (PCI class 04h, subclass
+/// 03h, #221).
+pub const MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] =
+    &[crate::module::index::ModuleMatch::PciClass {
+        class: 0x04,
+        subclass: 0x03,
+    }];
+
 /// The DMA memory the driver needs.
 pub const MEMORY_BYTES: usize = BUFFER_OFFSET + PERIODS * PERIOD_BYTES;
 /// The format the driver plays.

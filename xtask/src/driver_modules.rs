@@ -24,11 +24,18 @@ struct Module {
     matches: &'static [ModuleMatch<'static>],
 }
 
-const MODULES: &[Module] = &[Module {
-    name: "ethernet",
-    package: "eggos-module-ethernet",
-    matches: eggos_drivers::ethernet::adapter::MODULE_MATCHES,
-}];
+const MODULES: &[Module] = &[
+    Module {
+        name: "ethernet",
+        package: "eggos-module-ethernet",
+        matches: eggos_drivers::ethernet::adapter::MODULE_MATCHES,
+    },
+    Module {
+        name: "hd-audio",
+        package: "eggos-module-hd-audio",
+        matches: eggos_drivers::sound::hda::MODULE_MATCHES,
+    },
+];
 
 /// What [`build`] made: the index, and each object with its path in the image.
 #[derive(Debug)]

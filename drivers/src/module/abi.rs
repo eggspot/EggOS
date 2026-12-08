@@ -39,6 +39,8 @@ pub struct Host {
     pub ticks_per_second: u64,
     /// Installs a network adapter as the network stack's; false when one is in use.
     pub install_network: extern "C" fn(port: *const NetworkPort) -> bool,
+    /// Installs a sound output as the machine's; false when one is in use.
+    pub install_sound: extern "C" fn(port: *const SoundPort) -> bool,
 }
 
 /// DMA memory: where the CPU reaches it, the device's address of it, and its bytes.
@@ -185,6 +187,30 @@ pub struct NetworkPort {
     pub set_mtu: extern "C" fn(context: usize, mtu: u32) -> bool,
     /// Wakes the machine on a magic packet, or not; false when it cannot.
     pub set_wake: extern "C" fn(context: usize, on: bool) -> bool,
+}
+
+/// What a sound output plugs into, as the person calls it.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Jack {
+    LineOut = 0,
+    Speaker = 1,
+    Headphone = 2,
+}
+
+/// A sound output a module drives; `context` goes back with each call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SoundPort {
+    pub context: usize,
+    /// Its id, `<driver><index>-out`, zero-padded.
+    pub id: [u8; NAME_BYTES],
+    pub jack: Jack,
+    /// The format it plays: frames a second and channels of 16-bit samples.
+    pub rate: u32,
+    pub channels: u8,
+    /// Queues the start of `bytes` of samples at `samples`; how many it took.
+    pub write: extern "C" fn(context: usize, samples: *const u8, bytes: usize) -> usize,
 }
 
 /// A name or reason's text, up to its first zero byte (empty when not UTF-8).

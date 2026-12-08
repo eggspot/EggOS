@@ -340,6 +340,50 @@ impl crate::net::NetDevice for ModuleNetwork {
     }
 }
 
+extern "C" fn host_install_sound(port: *const abi::SoundPort) -> bool {
+    if port.is_null() {
+        return false;
+    }
+    // SAFETY: the module passes a port valid for the call; it is copied.
+    let port = unsafe { *port };
+    let id: &'static str = Box::leak(String::from(abi::text(&port.id)).into_boxed_str());
+    crate::sound::install(Box::new(ModuleSound { port, id })).is_ok()
+}
+
+/// A sound output a module drives, as the kernel's sound layer sees it.
+struct ModuleSound {
+    port: abi::SoundPort,
+    id: &'static str,
+}
+
+// SAFETY: the port's context is the module's controller, which the sound output's lock alone uses.
+unsafe impl Send for ModuleSound {}
+
+impl crate::sound::SoundOutput for ModuleSound {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn name(&self) -> &'static str {
+        match self.port.jack {
+            abi::Jack::Headphone => "Headphones",
+            abi::Jack::LineOut => "Line out",
+            abi::Jack::Speaker => "Built-in speakers",
+        }
+    }
+
+    fn format(&self) -> eggos_drivers::sound::PcmFormat {
+        eggos_drivers::sound::PcmFormat {
+            rate: self.port.rate,
+            channels: self.port.channels,
+        }
+    }
+
+    fn write(&mut self, samples: &[u8]) -> usize {
+        (self.port.write)(self.port.context, samples.as_ptr(), samples.len()).min(samples.len())
+    }
+}
+
 struct ProbeContext {
     config: Option<&'static dyn ConfigSpace>,
     address: Option<eggos_drivers::pci::Address>,
@@ -391,6 +435,7 @@ pub fn start<P: Platform>() -> bool {
         ticks: host_ticks,
         ticks_per_second: P::clock_frequency(),
         install_network: host_install_network,
+        install_sound: host_install_sound,
     }));
     crate::thread::spawn::<P, _>(move || {
         let names: Vec<&'static str> = {
