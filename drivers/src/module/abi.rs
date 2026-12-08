@@ -180,6 +180,11 @@ pub struct NetworkPort {
     pub receive: extern "C" fn(context: usize, buffer: *mut u8, capacity: usize) -> usize,
     /// Sends `bytes` at `frame`; false when the adapter could not.
     pub transmit: extern "C" fn(context: usize, frame: *const u8, bytes: usize) -> bool,
+    /// The largest MTU it takes, and a new MTU (false when refused).
+    pub max_mtu: u32,
+    pub set_mtu: extern "C" fn(context: usize, mtu: u32) -> bool,
+    /// Wakes the machine on a magic packet, or not; false when it cannot.
+    pub set_wake: extern "C" fn(context: usize, on: bool) -> bool,
 }
 
 /// A name or reason's text, up to its first zero byte (empty when not UTF-8).

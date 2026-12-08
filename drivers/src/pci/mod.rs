@@ -240,6 +240,23 @@ pub fn enumerate<C: ConfigSpace + ?Sized>(
 
 /// Lets the function at `address` decode its memory BARs and master the bus (DMA), keeping its
 /// other command bits; status bits, which a written one would clear, are written as zeros.
+/// Lets function `address` signal a wake from the bus: its power management capability's PME
+/// enable set and its old PME status cleared (D708, #192). Nothing without that capability.
+pub fn arm_wake<C: ConfigSpace + ?Sized>(config: &C, address: Address) {
+    const POWER_MANAGEMENT: u8 = 0x01;
+    const CONTROL_OFFSET: u16 = 4;
+    const PME_ENABLE: u32 = 1 << 8;
+    const PME_STATUS: u32 = 1 << 15;
+    let Some(capability) = capabilities(config, address)
+        .find(|capability| capability.id == POWER_MANAGEMENT)
+    else {
+        return;
+    };
+    let offset = (u16::from(capability.offset) + CONTROL_OFFSET) & !3;
+    let word = config.read32(address, offset);
+    config.write32(address, offset, word | PME_ENABLE | PME_STATUS);
+}
+
 pub fn enable_memory_and_bus_master<C: ConfigSpace + ?Sized>(config: &C, address: Address) {
     let command = config.read16(address, COMMAND);
     config.write32(

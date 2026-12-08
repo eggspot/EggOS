@@ -12,6 +12,7 @@ mod bench;
 mod ci_artifact;
 mod cocoa_app;
 mod components;
+mod driver_modules;
 mod dynamic_linking;
 mod elf;
 mod ext4;
@@ -1960,6 +1961,12 @@ fn initramfs_with(
     let wayland_server = build_runtime_program(arch, "eggos-eggway")?;
     let session_bus = build_runtime_program(arch, "eggos-dbus")?;
     let sound_server = build_runtime_program(arch, "eggos-soundd")?;
+    let modules = driver_modules::build(arch)?;
+    let module_files: Vec<(String, String)> = modules
+        .objects
+        .iter()
+        .map(|(path, host)| (path.clone(), host.to_string_lossy().to_string()))
+        .collect();
     let mut embedded = Vec::new();
     if layers == Layers::Embedded {
         embedded.push((
@@ -2045,6 +2052,11 @@ fn initramfs_with(
         members.push((WINDOWS_COMMAND_PATH, command));
     }
     members.push((IWX_NOTICE_PATH, initramfs::Content::Text(IWX_NOTICE)));
+    members.extend(
+        module_files
+            .iter()
+            .map(|(path, host)| (path.as_str(), initramfs::Content::Program(host.as_str()))),
+    );
     members.extend_from_slice(extra);
     initramfs::build(&members, file_name)
 }
@@ -2135,9 +2147,10 @@ fn build_release_kernel(
     initramfs: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
     let variable = initramfs.to_string_lossy();
+    let index = driver_modules::build(arch)?.index.to_string_lossy().to_string();
     let built = build_executable(
         &["build", "-p", "eggos-kernel", "--target", arch.target],
-        &[("EGGOS_INITRAMFS", &variable)],
+        &[("EGGOS_INITRAMFS", &variable), ("EGGOS_MODULE_INDEX", &index)],
         &format!("kernel executable for {}", arch.target),
     )?;
     let initramfs_name = initramfs.file_stem().ok_or_else(|| {

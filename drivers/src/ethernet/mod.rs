@@ -6,6 +6,7 @@
 //! no adapter needs more DMA memory for them; every adapter wakes the machine on a magic packet
 //! when asked.
 
+pub mod adapter;
 pub mod e1000;
 pub mod igc;
 pub mod ixgbe;

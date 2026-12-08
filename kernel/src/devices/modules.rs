@@ -242,12 +242,43 @@ extern "C" fn host_install_network(port: *const abi::NetworkPort) -> bool {
     }
     // SAFETY: the module passes a port valid for the call; it is copied.
     let port = unsafe { *port };
-    crate::net::install(Box::new(ModuleNetwork { port })).is_ok()
+    let function = *PROBING.lock();
+    let mtu = (port.mtu as usize).max(SMALLEST_MTU);
+    crate::net::install(Box::new(ModuleNetwork {
+        port,
+        function,
+        mtu,
+        wake: false,
+    }))
+    .is_ok()
 }
 
-/// A network adapter a module drives, as the network stack sees it.
+/// A network adapter a module drives, as the network stack sees it, with the PCI function it
+/// is and the MTU and wake setting the stack gave it.
 struct ModuleNetwork {
     port: abi::NetworkPort,
+    function: Option<eggos_drivers::pci::Address>,
+    mtu: usize,
+    wake: bool,
+}
+
+const SMALLEST_MTU: usize = 68;
+
+/// The PCI function being offered to a module now, for the network port it may install.
+static PROBING: SpinLock<Option<eggos_drivers::pci::Address>> = SpinLock::new(None);
+
+/// The PCI function of a module's adapter whose Wake-on-LAN is on.
+static WAKE_FUNCTION: SpinLock<Option<eggos_drivers::pci::Address>> = SpinLock::new(None);
+
+/// Lets a module's adapter whose Wake-on-LAN is on signal a wake from the bus, as the machine
+/// goes to sleep or powers off.
+pub fn arm_wake() {
+    let Some(address) = *WAKE_FUNCTION.lock() else {
+        return;
+    };
+    if let Some(config) = super::interrupts::kept_configuration() {
+        eggos_drivers::pci::arm_wake(config, address);
+    }
 }
 
 // SAFETY: the port's context is the module's adapter, which the network stack's lock alone uses.
@@ -259,7 +290,35 @@ impl crate::net::NetDevice for ModuleNetwork {
     }
 
     fn mtu(&self) -> usize {
-        self.port.mtu as usize
+        self.mtu
+    }
+
+    fn max_mtu(&self) -> usize {
+        self.port.max_mtu as usize
+    }
+
+    fn set_mtu(&mut self, mtu: usize) -> Result<(), &'static str> {
+        if !(SMALLEST_MTU..=self.max_mtu()).contains(&mtu) {
+            return Err("the MTU is outside what the adapter takes");
+        }
+        if !(self.port.set_mtu)(self.port.context, mtu as u32) {
+            return Err("the adapter refused the MTU");
+        }
+        self.mtu = mtu;
+        Ok(())
+    }
+
+    fn wake_on_lan(&self) -> Option<bool> {
+        Some(self.wake)
+    }
+
+    fn set_wake_on_lan(&mut self, on: bool) -> Result<(), &'static str> {
+        if !(self.port.set_wake)(self.port.context, on) {
+            return Err("the adapter cannot wake the machine");
+        }
+        self.wake = on;
+        *WAKE_FUNCTION.lock() = self.function.filter(|_| on);
+        Ok(())
     }
 
     fn is_link_up(&self) -> bool {
@@ -486,6 +545,7 @@ fn offer(
         within: probe_within,
     };
     let mut binding = Binding::Unbound;
+    *PROBING.lock() = address;
     for driver in module.drivers() {
         let outcome = (driver.probe)(host, &calls, &device);
         let driver_name = abi::text(&driver.name);
@@ -501,6 +561,7 @@ fn offer(
             }
         }
     }
+    *PROBING.lock() = None;
     if matches!(binding, Binding::Bound(_)) {
         SERVED.lock().push((id, name));
     }

@@ -368,6 +368,14 @@ pub const BUILTIN: &[&DriverDescriptor] = &[
     &i2c::I2C_HID_DRIVER,
 ];
 
+/// Lets the network adapter whose Wake-on-LAN is on signal a wake from the bus, whether a
+/// built-in driver or a module drives it (D708, #192).
+pub fn arm_network_wake() {
+    #[cfg(any(test, feature = "ethernet"))]
+    ethernet::arm_wake();
+    modules::arm_wake();
+}
+
 /// What the Wi-Fi adapter reached, for `/proc/driver/wifi` (D274, D275).
 pub fn wifi_status() -> alloc::string::String {
     #[cfg(any(test, feature = "intel-wifi"))]
