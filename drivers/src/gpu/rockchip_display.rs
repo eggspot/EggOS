@@ -6,14 +6,18 @@
 //! PHY. The GRF's register takes a write mask in its upper half, as the CRU's do. The RK3568
 //! lights its VOP2's video port 0 on HDMI the same way, from its HDMI PLL. A built-in panel the
 //! firmware left dark is powered from its device tree description and lit over the eDP
-//! transmitter (its timing from its EDID) or the first DSI host (its `panel-timing`, #222).
+//! transmitter (its timing from its EDID) or the first DSI host (its `panel-timing`, #222). The
+//! RK3588 lights its first HDMI output from its QP transmitter and HDPTX PHY, whose PLL clocks
+//! the VOP2's port 0 (#223).
 
 use super::analogix_dp::{self, AnalogixDp};
 use super::dw_hdmi::{self, DwHdmi};
+use super::dw_hdmi_qp::DwHdmiQp;
+use super::rockchip_hdptx::{self, HdptxPhy, HdptxReset};
 use super::dw_mipi_dsi::{DwMipiDsi, LaneClock, lane_clock};
 use super::rockchip_panel::{PanelHardware, PanelPower};
 use crate::device_tree::{self, Tree};
-use super::rockchip_cru::{self, Cru, Rk3568Clocks};
+use super::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks, Rk3588PhyReset};
 use super::rockchip_vop::{Output, Vop};
 use super::rockchip_vop2::Vop2;
 use crate::io::RegisterIo;
@@ -369,6 +373,104 @@ impl<R: RegisterIo> RockchipPanel<R> {
         if let Some(backlight) = self.power.backlight.as_ref() {
             hardware.light_backlight(backlight);
         }
+        Ok(())
+    }
+}
+
+/// The device tree `compatible` string of the RK3588's system GRF.
+pub const RK3588_SYS_GRF_COMPATIBLE: &[u8] = b"rockchip,rk3588-sys-grf";
+
+/// The device tree `compatible` string of the RK3588's video output GRF.
+pub const RK3588_VO1_GRF_COMPATIBLE: &[u8] = b"rockchip,rk3588-vo1-grf";
+
+/// The device tree `compatible` string of the RK3588's VOP GRF.
+pub const RK3588_VOP_GRF_COMPATIBLE: &[u8] = b"rockchip,rk3588-vop-grf";
+
+const RK3588_HDMI0_HOTPLUG_MASK: (usize, u32) = (0x0308, 1 << 13);
+const RK3588_HOTPLUG_PATH: (usize, u32) = (0x031c, 0x3 << 12);
+const RK3588_HDMI0_INPUTS: (usize, u32) = (0x000c, 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13);
+const RK3588_HDMI0_GRANT: (usize, u32) = (0x0024, 1 << 10);
+const RK3588_HDMI0_FROM_VOP: (usize, u32) = (0x0008, 1 << 1);
+const RK3588_HDMI0_POLARITY: usize = 0x0000;
+const RK3588_HDMI0_POLARITY_SHIFT: u32 = 5;
+const RK3588_LARGEST_HEIGHT: u32 = 2304;
+const FASTEST_WITHOUT_SCRAMBLING_KHZ: u32 = 340_000;
+
+fn set_bits_of(regs: &impl RegisterIo, (register, bits): (usize, u32)) {
+    regs.write32(register, bits << 16 | bits);
+}
+
+/// The pieces the RK3588's first HDMI output needs: the QP transmitter, its HDPTX PHY, the CRU
+/// and the system, video output and VOP GRFs.
+#[derive(Debug)]
+pub struct Rk3588Hdmi<R: RegisterIo> {
+    pub hdmi: DwHdmiQp<R>,
+    pub phy: HdptxPhy<R>,
+    pub clocks: Rk3588Clocks<R>,
+    pub sys_grf: R,
+    pub vo1_grf: R,
+    pub vop_grf: R,
+}
+
+impl<R: RegisterIo> Rk3588Hdmi<R> {
+    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it
+    /// without HDMI 2.0 scrambling: the transmitter's clocks, DDC lines and hot-plug path set
+    /// up first.
+    pub fn preferred_timing(
+        &self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<crate::edid::Timing> {
+        self.clocks.ungate_hdmi0();
+        set_bits_of(&self.vo1_grf, RK3588_HDMI0_INPUTS);
+        set_bits_of(&self.sys_grf, RK3588_HOTPLUG_PATH);
+        set_bits_of(&self.vo1_grf, RK3588_HDMI0_GRANT);
+        set_bits_of(&self.sys_grf, RK3588_HDMI0_HOTPLUG_MASK);
+        self.hdmi.initialize();
+        let mut block = [0u8; crate::edid::BLOCK_BYTES];
+        self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
+        let timing = crate::edid::Edid::parse(&block)?.preferred?;
+        let fits = timing.width <= LARGEST_WIDTH
+            && timing.height <= RK3588_LARGEST_HEIGHT
+            && timing.clock_khz <= FASTEST_WITHOUT_SCRAMBLING_KHZ
+            && rockchip_hdptx::ropll_for(timing.clock_khz).is_some();
+        fits.then_some(timing)
+    }
+
+    /// Shows the frame at `address` (rows `stride` bytes apart) on HDMI at `timing` through
+    /// video port 0 of `vop`. `pause` waits the microseconds it is given.
+    pub fn light<V: RegisterIo>(
+        &self,
+        vop: &mut Vop2<V>,
+        timing: &crate::edid::Timing,
+        (address, stride): (u64, u32),
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<(), &'static str> {
+        let mut reset = |line: HdptxReset, held: bool| {
+            let line = match line {
+                HdptxReset::Apb => Rk3588PhyReset::Apb,
+                HdptxReset::Init => Rk3588PhyReset::Init,
+                HdptxReset::Common => Rk3588PhyReset::Common,
+                HdptxReset::Lanes => Rk3588PhyReset::Lanes,
+            };
+            self.clocks.reset_hdmi_phy0(line, held);
+        };
+        if !self
+            .phy
+            .power_up(timing.clock_khz, &mut reset, keep_waiting, pause)
+        {
+            return Err("the HDMI PHY did not lock");
+        }
+        self.clocks.take_display_clock_from_hdmi_phy0();
+        set_bits_of(&self.vop_grf, RK3588_HDMI0_FROM_VOP);
+        let polarity = u32::from(!timing.horizontal_sync_positive)
+            | u32::from(!timing.vertical_sync_positive) << 1;
+        self.vo1_grf.write32(
+            RK3588_HDMI0_POLARITY,
+            0x3 << (RK3588_HDMI0_POLARITY_SHIFT + 16) | polarity << RK3588_HDMI0_POLARITY_SHIFT,
+        );
+        vop.set_mode(timing, address, stride);
+        self.hdmi.enable_dvi();
         Ok(())
     }
 }

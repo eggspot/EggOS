@@ -6,10 +6,11 @@
 //! HDMI, is lit on HDMI at the screen's own mode instead, from two framebuffers of the
 //! kernel's (#197); the VOP's cursor window shows the pointer. An RK3568's or RK3588's VOP2
 //! is taken over the same way, and an RK3568's VOP2 left dark, or feeding HDMI, is lit on HDMI
-//! at the screen's own mode. The DE2 mixer that feeds HDMI (the H3's and H5's first, the A64's
-//! second) is lit on HDMI at the screen's own mode when a screen answers; every mixer shows the
-//! pointer on its video channel. An MSM8996's MDP5 whose other interfaces are idle is lit on
-//! HDMI at the screen's own mode, split across two layer mixers when one does not reach. The
+//! at the screen's own mode, as is an RK3588's through its QP transmitter and HDPTX PHY. The
+//! DE2 mixer that feeds HDMI (the H3's and H5's first, the A64's second) is lit on HDMI at the
+//! screen's own mode when a screen answers; every mixer shows the pointer on its video channel.
+//! An MSM8996's MDP5 whose other interfaces are idle is lit on HDMI at the screen's own mode,
+//! split across two layer mixers when one does not reach. The
 //! DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over the same way, and
 //! a later DPU the firmware left dark lights its eDP panel at the panel's own mode (#199). An
 //! RK3399 VOP left dark with no HDMI screen lights the board's built-in panel over eDP or DSI,
@@ -36,11 +37,15 @@ use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
-use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
+use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::gpu::analogix_dp;
 use eggos_drivers::gpu::dw_mipi_dsi;
-use eggos_drivers::gpu::rockchip_display::{self, Rk3568Hdmi, RockchipHdmi, RockchipPanel};
+use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
+use eggos_drivers::gpu::rockchip_display::{
+    self, Rk3568Hdmi, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
+};
+use eggos_drivers::gpu::rockchip_hdptx::{self, HdptxPhy};
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::gpu::rockchip_vop2::{self, Chip, Vop2};
@@ -229,8 +234,6 @@ fn rockchip_hdmi(probe: &mut dyn Probe) -> Option<RockchipHdmi<Mmio>> {
 
 static HDMI_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Lights the VOP on HDMI at the screen's own mode (#197): when the firmware left it dark or
-/// lit HDMI itself, the HDMI encoder is still free and a screen answers on it.
 fn light_rockchip_hdmi(
     probe: &mut dyn Probe,
     vop: &Vop<Mmio>,
@@ -282,8 +285,6 @@ fn map_node(probe: &mut dyn Probe, tree: &fdt::Fdt<'_>, node: usize) -> Option<M
     Some(unsafe { Mmio::new(virt, length as usize) })
 }
 
-/// Lights the board's built-in panel through `vop` (#222) when the firmware left the VOP
-/// dark: powered from its device tree description, then over eDP or DSI.
 fn light_rockchip_panel(
     probe: &mut dyn Probe,
     vop: &Vop<Mmio>,
@@ -431,7 +432,6 @@ fn pause_on(probe: &dyn Probe, microseconds: u32) {
     }
 }
 
-/// Lights the mixer that feeds HDMI at the screen's own mode (#197), when a screen answers.
 fn light_allwinner_hdmi(
     probe: &mut dyn Probe,
     mixer: &Mixer<Mmio>,
@@ -531,8 +531,6 @@ fn msm8996_hdmi(probe: &mut dyn Probe, mmcc: Mmcc<Mmio>) -> Option<Msm8996Hdmi<M
     })
 }
 
-/// Lights an MSM8996's MDP5 on HDMI at the screen's own mode (#198): when no other interface's
-/// timing generator runs and a screen answers.
 fn light_qualcomm_hdmi(
     probe: &mut dyn Probe,
     mdp: &Mdp5<Mmio>,
@@ -691,7 +689,6 @@ fn edp_output(probe: &mut dyn Probe) -> Option<EdpOutput<Mmio>> {
     })
 }
 
-/// Lights a later DPU's eDP panel at its own mode (#199) when the firmware left the DPU dark.
 fn light_qualcomm_edp(
     probe: &mut dyn Probe,
     dpu: &Dpu<Mmio>,
@@ -808,8 +805,6 @@ fn rk3568_hdmi(probe: &mut dyn Probe) -> Option<Rk3568Hdmi<Mmio>> {
     })
 }
 
-/// Lights an RK3568's VOP2 on HDMI at the screen's own mode (#197): when the firmware left it
-/// dark or fed HDMI itself, and a screen answers.
 fn light_rk3568_hdmi(
     probe: &mut dyn Probe,
     vop: &mut Vop2<Mmio>,
@@ -840,6 +835,54 @@ fn light_rk3568_hdmi(
     })())
 }
 
+fn rk3588_hdmi(probe: &mut dyn Probe) -> Option<Rk3588Hdmi<Mmio>> {
+    let tree = probe.device_tree()?;
+    Some(Rk3588Hdmi {
+        hdmi: DwHdmiQp::new(mapped_node(probe, tree, dw_hdmi_qp::COMPATIBLE)?),
+        phy: HdptxPhy {
+            regs: mapped_node(probe, tree, rockchip_hdptx::COMPATIBLE)?,
+            grf: mapped_node(probe, tree, rockchip_hdptx::GRF_COMPATIBLE)?,
+        },
+        clocks: Rk3588Clocks {
+            regs: mapped_node(probe, tree, rockchip_cru::RK3588_COMPATIBLE)?,
+        },
+        sys_grf: mapped_node(probe, tree, rockchip_display::RK3588_SYS_GRF_COMPATIBLE)?,
+        vo1_grf: mapped_node(probe, tree, rockchip_display::RK3588_VO1_GRF_COMPATIBLE)?,
+        vop_grf: mapped_node(probe, tree, rockchip_display::RK3588_VOP_GRF_COMPATIBLE)?,
+    })
+}
+
+fn light_rk3588_hdmi(
+    probe: &mut dyn Probe,
+    vop: &mut Vop2<Mmio>,
+    firmware_lit: bool,
+) -> Option<Result<(u32, u32, u32, [Buffer; 2]), ProbeError>> {
+    if firmware_lit && !vop.hdmi_enabled() {
+        return None;
+    }
+    let hdmi = rk3588_hdmi(probe)?;
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    let timing = hdmi.preferred_timing(&mut || deadline.keep_waiting())?;
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    Some((|| -> Result<(u32, u32, u32, [Buffer; 2]), ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, true)?,
+            own_buffer(probe, bytes, true)?,
+        ];
+        let mut deadline = probe.deadline(MODE_SET_MS);
+        hdmi.light(
+            vop,
+            &timing,
+            (buffers[0].address, stride),
+            &mut || deadline.keep_waiting(),
+            &mut |microseconds| pause_on(&*probe, microseconds),
+        )
+        .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers))
+    })())
+}
+
 fn probe_rockchip_vop2(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let chip = Chip::of_compatible(first_compatible(probe, id))
         .ok_or(ProbeError::Refused("not a VOP2 this driver knows"))?;
@@ -848,9 +891,11 @@ fn probe_rockchip_vop2(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         .ok()
         .filter(|region| region.physical() + CURSOR_BYTES as u64 <= FOUR_GIGABYTES);
     let lit = vop.take_lit_window();
-    if chip == Chip::Rk3568
-        && let Some(lighted) = light_rk3568_hdmi(probe, &mut vop, lit.is_some())
-    {
+    let lighted = match chip {
+        Chip::Rk3568 => light_rk3568_hdmi(probe, &mut vop, lit.is_some()),
+        Chip::Rk3588 => light_rk3588_hdmi(probe, &mut vop, lit.is_some()),
+    };
+    if let Some(lighted) = lighted {
         let (width, height, stride, buffers) = lighted?;
         return install_flipping(Vop2Engine { vop, cursor }, (width, height, stride), buffers);
     }

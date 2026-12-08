@@ -5,7 +5,7 @@
 //! port: the kernel adds a second framebuffer and flips the plane between the two. An RK3399
 //! VOP the firmware left dark, or lit on HDMI, is lit on HDMI at the screen's own mode from two
 //! framebuffers the kernel gives it, and its cursor window shows the pointer (#197); an RK3568's
-//! or RK3588's VOP2 is taken over the same way, the RK3568's lit on HDMI when it is dark. The
+//! or RK3588's VOP2 is taken over the same way, either lit on HDMI when it is dark. The
 //! DE2 mixer that feeds HDMI is lit on HDMI at the screen's own mode when a screen answers, and
 //! every mixer shows the pointer on its video channel. An MSM8996's MDP5 whose other interfaces
 //! are idle is lit on HDMI at the screen's own mode, split across two layer mixers when one does
@@ -38,14 +38,16 @@ use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
-use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
+use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
 use alloc::vec::Vec;
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::gpu::analogix_dp;
 use eggos_drivers::gpu::dw_mipi_dsi;
+use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::rockchip_display::{
-    self, PanelLink, Rk3568Hdmi, RockchipHdmi, RockchipPanel,
+    self, PanelLink, Rk3568Hdmi, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
 };
+use eggos_drivers::gpu::rockchip_hdptx::{self, HdptxPhy};
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::gpu::rockchip_vop2::{Chip, Vop2};
@@ -96,15 +98,12 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     }
 }
 
-/// An HDMI screen the module lights a VOP on: the pieces, the timing and which VOP.
 struct HdmiScreen {
     hdmi: RockchipHdmi<Mmio>,
     timing: Timing,
     little: bool,
 }
 
-/// A built-in panel the module lights a VOP on: the panel, its registers already mapped, the
-/// device tree, the timing and link it was prepared for, and which VOP.
 struct PanelScreen {
     panel: RockchipPanel<Mmio>,
     mapped: Vec<(usize, Mmio)>,
@@ -114,7 +113,19 @@ struct PanelScreen {
     little: bool,
 }
 
-/// What a VOP the module lights shows on: an HDMI screen or the built-in panel.
+enum Vop2Screen {
+    Rk3568(Rk3568Hdmi<Mmio>, Timing),
+    Rk3588(Rk3588Hdmi<Mmio>, Timing),
+}
+
+impl Vop2Screen {
+    fn timing(&self) -> Timing {
+        match self {
+            Self::Rk3568(_, timing) | Self::Rk3588(_, timing) => *timing,
+        }
+    }
+}
+
 enum VopScreen {
     Hdmi(HdmiScreen),
     Panel(PanelScreen),
@@ -224,7 +235,6 @@ fn panel_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<Pan
     })
 }
 
-/// An HDMI screen the module lights a DE2 mixer on: the pieces, the timing and which mixer.
 struct MixerScreen {
     hdmi: AllwinnerHdmi<Mmio>,
     timing: Timing,
@@ -240,7 +250,7 @@ enum Engine {
     Vop2 {
         vop: Vop2<Mmio>,
         cursor: Option<abi::DmaBlock>,
-        screen: Option<(Rk3568Hdmi<Mmio>, Timing)>,
+        screen: Option<Vop2Screen>,
     },
     Mixer {
         mixer: Mixer<Mmio>,
@@ -332,12 +342,27 @@ extern "C" fn light(context: usize, address: u64) -> bool {
         }
         Engine::Vop2 {
             vop,
-            screen: Some((hdmi, timing)),
+            screen: Some(Vop2Screen::Rk3568(hdmi, timing)),
             ..
         } => {
             let stride = timing.width * 4;
             hdmi.light(vop, timing, (address, stride), &mut waiting(MODE_SET_MS))
                 .is_ok()
+        }
+        Engine::Vop2 {
+            vop,
+            screen: Some(Vop2Screen::Rk3588(hdmi, timing)),
+            ..
+        } => {
+            let stride = timing.width * 4;
+            let lit = hdmi.light(
+                vop,
+                timing,
+                (address, stride),
+                &mut waiting(MODE_SET_MS),
+                &mut pause,
+            );
+            lit.is_ok()
         }
         Engine::Mixer {
             mixer,
@@ -512,16 +537,33 @@ fn hdmi_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<Hdmi
     })
 }
 
-fn rk3568_screen(
+fn vop2_screen(
     calls: &ProbeCalls,
     vop: &Vop2<Mmio>,
     chip: Chip,
     firmware_lit: bool,
-) -> Option<(Rk3568Hdmi<Mmio>, Timing)> {
-    if chip != Chip::Rk3568 || (firmware_lit && !vop.hdmi_enabled()) {
+) -> Option<Vop2Screen> {
+    if firmware_lit && !vop.hdmi_enabled() {
         return None;
     }
     let tree = device_tree(calls)?;
+    if chip == Chip::Rk3588 {
+        let hdmi = Rk3588Hdmi {
+            hdmi: DwHdmiQp::new(mapped_node(calls, tree, dw_hdmi_qp::COMPATIBLE)?),
+            phy: HdptxPhy {
+                regs: mapped_node(calls, tree, rockchip_hdptx::COMPATIBLE)?,
+                grf: mapped_node(calls, tree, rockchip_hdptx::GRF_COMPATIBLE)?,
+            },
+            clocks: Rk3588Clocks {
+                regs: mapped_node(calls, tree, rockchip_cru::RK3588_COMPATIBLE)?,
+            },
+            sys_grf: mapped_node(calls, tree, rockchip_display::RK3588_SYS_GRF_COMPATIBLE)?,
+            vo1_grf: mapped_node(calls, tree, rockchip_display::RK3588_VO1_GRF_COMPATIBLE)?,
+            vop_grf: mapped_node(calls, tree, rockchip_display::RK3588_VOP_GRF_COMPATIBLE)?,
+        };
+        let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
+        return Some(Vop2Screen::Rk3588(hdmi, timing));
+    }
     let hdmi = Rk3568Hdmi {
         hdmi: DwHdmi::new(mapped_node(calls, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[1])?, 4),
         clocks: Rk3568Clocks {
@@ -531,7 +573,7 @@ fn rk3568_screen(
         grf: mapped_node(calls, tree, rockchip_display::RK3568_GRF_COMPATIBLE)?,
     };
     let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
-    Some((hdmi, timing))
+    Some(Vop2Screen::Rk3568(hdmi, timing))
 }
 
 fn first_mapped(
@@ -707,9 +749,6 @@ fn cursor_block(host: &Host) -> Option<abi::DmaBlock> {
 
 type Plane = (u64, u32, u32, u32);
 
-/// What the module drives: the engine, the plane it shows (the firmware's, or one the kernel
-/// gives two framebuffers for), whether it reaches only the first 4 GiB, and whether it wants
-/// the kernel's framebuffers.
 type Found = (Engine, Plane, bool, bool);
 
 fn found(
@@ -722,9 +761,10 @@ fn found(
         let mut vop = Vop2::new(regs, chip);
         let cursor = cursor_block(host);
         let lit = vop.take_lit_window();
-        if let Some((hdmi, timing)) = rk3568_screen(calls, &vop, chip, lit.is_some()) {
+        if let Some(screen) = vop2_screen(calls, &vop, chip, lit.is_some()) {
+            let timing = screen.timing();
             let plane = (0, timing.width, timing.height, timing.width * 4);
-            let screen = Some((hdmi, timing));
+            let screen = Some(screen);
             return Ok((Engine::Vop2 { vop, cursor, screen }, plane, true, true));
         }
         let lit = lit.ok_or("the firmware lit no 32-bit window")?;

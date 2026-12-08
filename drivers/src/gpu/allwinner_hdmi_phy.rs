@@ -80,7 +80,6 @@ const PLL_SETTLE_MICROSECONDS: u32 = 10_000;
 const BAND_SETTLE_MICROSECONDS: u32 = 100_000;
 const LARGEST_PREDIVIDER: u32 = 16;
 
-/// What one band of pixel clocks needs from the PHY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Band {
     up_to_khz: u32,

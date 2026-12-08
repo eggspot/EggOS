@@ -38,6 +38,13 @@ Linux's `drivers/gpu/drm/bridge/analogix/` (`analogix_dp_core.c`, `analogix_dp_r
 `rockchip_panel.rs`, `rockchip_display.rs`, `../i2c/rockchip.rs` and `../gpio/rockchip.rs`. The
 eDP analog settings and the D-PHY's PLL and lane switching tables are the hardware's register
 values for each rate.
+The RK3588's first HDMI output (#223: `dw_hdmi_qp.rs`, `rockchip_hdptx.rs`, the RK3588 parts of
+`rockchip_cru.rs`, `rockchip_vop2.rs` and `rockchip_display.rs`) was learned the same way from
+the RK3588 TRM and Linux v6.13's `drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c` and
+`dw-hdmi-qp.h`, `drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c` and `rockchip_drm_vop2.c`,
+`drivers/phy/rockchip/phy-rockchip-samsung-hdptx.c` and `drivers/clk/rockchip/clk-rk3588.c`
+and `rst-rk3588.c` (GPL-2.0). The HDPTX PHY's register sequences and its known rates' PLL
+settings are the hardware's register values.
 
 ## Rockchip VOP
 

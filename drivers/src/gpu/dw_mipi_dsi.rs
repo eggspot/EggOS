@@ -65,8 +65,6 @@ const LOWEST_VCO_HZ: u64 = 80_000_000;
 const HIGHEST_VCO_HZ: u64 = 1_500_000_000;
 const HIGHEST_LANE_MBPS: u32 = 1500;
 
-/// The D-PHY's PLL charge pump, filter and range for each top lane rate in Mbit/s: the
-/// hardware's values.
 const PLL_RANGES: [(u32, u8, u8, u8); 39] = [
     (89, 0x00, 0x1, 0x02),
     (99, 0x10, 0x1, 0x02),
@@ -109,8 +107,6 @@ const PLL_RANGES: [(u32, u8, u8, u8); 39] = [
     (1500, 0x3c, 0xb, 0x08),
 ];
 
-/// The D-PHY's lane switching times in lane byte clocks for each top lane rate: clock lane
-/// low-power to high-speed and back, then data lanes the same.
 const SWITCHING_TIMES: [(u32, u32, u32, u32, u32); 39] = [
     (90, 32, 20, 26, 13),
     (100, 35, 23, 28, 14),

@@ -229,8 +229,6 @@ const VERSION_6: PllRegisters = PllRegisters {
     vco_calibration: Some((0x058, 0x05c)),
 };
 
-/// One rate's PLL values: high-speed divider, decimal and fractional starts, lock comparator
-/// and, on version 6, the VCO calibration codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RateSetting {
     high_speed_divider: u32,

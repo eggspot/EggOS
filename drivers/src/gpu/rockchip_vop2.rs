@@ -4,8 +4,9 @@
 //! flipped by its frame address and the port's configuration-done bit, which the VOP2 applies
 //! at the port's next frame start. A port the driver lights itself shows esmart window 0 alone
 //! on port 0 at a timing, the window above it (esmart 1) being the cursor, mixed by its own
-//! alpha. Places and fields are from the RK3568 and RK3588 TRMs' VOP2 chapters, read alongside
-//! Linux's `drivers/gpu/drm/rockchip/rockchip_drm_vop2.c`, `rockchip_drm_vop2.h` and
+//! alpha. On the RK3588 port 0 feeds the first HDMI transmitter, its core clock a quarter of the
+//! pixel clock (#223). Places and fields are from the RK3568 and RK3588 TRMs' VOP2 chapters,
+//! read alongside Linux's `drivers/gpu/drm/rockchip/rockchip_drm_vop2.c`, `rockchip_drm_vop2.h` and
 //! `rockchip_vop2_reg.c`.
 
 use crate::io::RegisterIo;
@@ -24,6 +25,14 @@ const DISPLAY_INTERFACE_POLARITY: usize = 0x0030;
 const RK3568_HDMI: u32 = 1 << 1;
 const RK3568_HDMI_MUX_SHIFT: u32 = 10;
 const RK3568_HDMI_POLARITY_SHIFT: u32 = 4;
+const DISPLAY_INTERFACE_CONTROL: usize = 0x002c;
+const RK3588_HDMI0: u32 = 1 << 3;
+const RK3588_HDMI0_PORT_MASK: u32 = 0x3 << 16;
+const RK3588_HDMI0_DIVIDERS_MASK: u32 = 0x3 << 16 | 1 << 18;
+const RK3588_HDMI0_DIVIDERS: u32 = 2 << 16 | 1 << 18;
+const RK3588_IMMEDIATE_POLARITY: u32 = 1 << 28;
+const RK3588_PORT_CLOCK_CONTROL: usize = 0x0c;
+const RK3588_CORE_CLOCK_QUARTER: u32 = 2;
 const PORT_INTERRUPT_CLEAR: usize = 0x00a4;
 const PORT_INTERRUPT_RAW: usize = 0x00ac;
 const PORT_INTERRUPT_STRIDE: usize = 0x10;
@@ -281,6 +290,9 @@ impl<R: RegisterIo> Vop2<R> {
                 pins | polarity << RK3568_HDMI_POLARITY_SHIFT,
             );
         }
+        if self.chip == Chip::Rk3588 {
+            self.route_rk3588_hdmi0();
+        }
         let control = self.regs.read32(self.port_register(PORT_DISPLAY_CONTROL))
             & !(PORT_STANDBY | PORT_OUT_MODE_MASK);
         self.regs
@@ -369,7 +381,33 @@ impl<R: RegisterIo> Vop2<R> {
 
     /// Whether the firmware feeds the RK3568's HDMI transmitter from a port.
     pub fn hdmi_enabled(&self) -> bool {
-        self.chip == Chip::Rk3568 && self.regs.read32(DISPLAY_INTERFACES) & RK3568_HDMI != 0
+        let interfaces = self.regs.read32(DISPLAY_INTERFACES);
+        match self.chip {
+            Chip::Rk3568 => interfaces & RK3568_HDMI != 0,
+            Chip::Rk3588 => interfaces & RK3588_HDMI0 != 0,
+        }
+    }
+
+    fn route_rk3588_hdmi0(&self) {
+        self.regs.write32(
+            self.port_register(RK3588_PORT_CLOCK_CONTROL),
+            RK3588_CORE_CLOCK_QUARTER,
+        );
+        let interfaces = self.regs.read32(DISPLAY_INTERFACES) & !RK3588_HDMI0_PORT_MASK;
+        self.regs.write32(
+            DISPLAY_INTERFACES,
+            interfaces | RK3588_HDMI0 | (self.port as u32) << 16,
+        );
+        let dividers = self.regs.read32(DISPLAY_INTERFACE_CONTROL) & !RK3588_HDMI0_DIVIDERS_MASK;
+        self.regs.write32(
+            DISPLAY_INTERFACE_CONTROL,
+            dividers | RK3588_HDMI0_DIVIDERS,
+        );
+        let polarity = self.regs.read32(DISPLAY_INTERFACE_POLARITY);
+        self.regs.write32(
+            DISPLAY_INTERFACE_POLARITY,
+            polarity | RK3588_IMMEDIATE_POLARITY,
+        );
     }
 }
 

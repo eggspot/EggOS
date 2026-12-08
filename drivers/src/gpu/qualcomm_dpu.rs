@@ -147,7 +147,6 @@ pub enum Pipe {
     Dma(usize),
 }
 
-/// Where a pipe's blend stage sits in a control path: which `CTL_LAYER` register and shift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StageField {
     Layer(u32),
