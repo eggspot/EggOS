@@ -1444,6 +1444,7 @@ fn boot_tests(arch: &Arch) -> Result<(), String> {
     qemu::text_editor::check(arch, &kernel)?;
     qemu::terminals::check(arch, &kernel)?;
     qemu::reboot::check(arch, &kernel)?;
+    qemu::driver_modules::check(arch, &kernel)?;
     qemu::network::check(arch, &build_network_test_kernel(arch)?)?;
     qemu::agent_network::check(arch, &kernel)?;
     qemu::https::check(arch, &kernel)?;

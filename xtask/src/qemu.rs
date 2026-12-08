@@ -8,6 +8,7 @@ pub mod autohotkey;
 pub mod cocoa_app;
 pub mod components;
 pub mod disks;
+pub mod driver_modules;
 pub mod dynamic_linking;
 pub mod files;
 pub mod gtk_app;

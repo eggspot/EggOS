@@ -129,6 +129,7 @@ const SYS_VM: u64 = 34;
 const OVERCOMMIT_MEMORY: u64 = 35;
 const DRIVER_POINTERS: u64 = 36;
 const DRIVER_SOUND: u64 = 37;
+const DRIVER_MODULES: u64 = 38;
 
 const SYS_EGGOS: u64 = 23;
 
@@ -159,13 +160,14 @@ const NET_FILES: [(&[u8], u64); 4] = [
     (b"route", NET_ROUTE),
 ];
 
-const DRIVER_FILES: [(&[u8], u64); 11] = [
+const DRIVER_FILES: [(&[u8], u64); 12] = [
     (b"boot", DRIVER_BOOT),
     (b"boot-kernel", DRIVER_BOOT_KERNEL),
     (b"boot-loader", DRIVER_BOOT_LOADER),
     (b"devices", DRIVER_DEVICES),
     (b"disks", DRIVER_DISKS),
     (b"display", DRIVER_DISPLAY),
+    (b"modules", DRIVER_MODULES),
     (b"pointers", DRIVER_POINTERS),
     (b"power", DRIVER_POWER),
     (b"rtc", DRIVER_RTC),
@@ -173,13 +175,14 @@ const DRIVER_FILES: [(&[u8], u64); 11] = [
     (b"wifi", DRIVER_WIFI),
 ];
 
-const DRIVER_FILES_WITHOUT_CLOCK: [(&[u8], u64); 10] = [
+const DRIVER_FILES_WITHOUT_CLOCK: [(&[u8], u64); 11] = [
     (b"boot", DRIVER_BOOT),
     (b"boot-kernel", DRIVER_BOOT_KERNEL),
     (b"boot-loader", DRIVER_BOOT_LOADER),
     (b"devices", DRIVER_DEVICES),
     (b"disks", DRIVER_DISKS),
     (b"display", DRIVER_DISPLAY),
+    (b"modules", DRIVER_MODULES),
     (b"pointers", DRIVER_POINTERS),
     (b"power", DRIVER_POWER),
     (b"sound", DRIVER_SOUND),
@@ -1274,6 +1277,7 @@ impl<P: Platform> FileSystem for Proc<P> {
             NET_ROUTE => crate::net::routes_text::<P>(),
             NET_ARP => crate::net::neighbours_text::<P>(),
             DRIVER_DEVICES => crate::devices::devices_text(),
+            DRIVER_MODULES => Some(crate::devices::modules::modules_text()),
             DRIVER_DISKS => crate::block::disks_text(),
             DRIVER_BOOT => boot_text::<P>(),
             DRIVER_WIFI => line(crate::devices::wifi_status().as_bytes()),
