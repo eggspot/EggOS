@@ -8,6 +8,12 @@ published under `GPL-2.0-only OR MIT`; EggOS uses them under the MIT licence bel
 about the hardware and its firmware's protocol. EggOS's code is its own, written from them.
 The notice is reproduced as the licence requires.
 
+Where the external display coprocessors (`dcpext`) sit in the device tree, their
+`apple,dcp-index` and the display subsystem's DART for each (the kernel's and the module's
+`apple_display`, #196) were learned from the Asahi Linux device trees
+(`arch/arm64/boot/dts/apple/t600x-dieX.dtsi`, `t600x-j314-j316.dtsi`), published under
+`GPL-2.0+ OR MIT`; they are read as facts about the hardware, and nothing from them is copied.
+
 The DART's registers, table layout and entry formats (`dart.rs`, D544) are taken from m1n1's
 `src/dart.c` as released in m1n1 1.9.9, the last release under the MIT licence (m1n1 moved
 to the GPL from 2.0.0 on; nothing later is used). So are AFK and EPIC's messages, ring
