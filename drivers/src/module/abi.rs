@@ -65,6 +65,26 @@ pub struct Host {
     /// Hands the kernel's display over to `port` from a module's thread after boot (a GPU whose
     /// firmware took time to start): the picture carries over when the modes match.
     pub hand_over_scanout: extern "C" fn(port: *const ScanoutPort) -> bool,
+    /// Fills `bytes` at `out` from the kernel's random number generator.
+    pub random: extern "C" fn(out: *mut u8, bytes: usize),
+    /// The wall clock's seconds since 1970.
+    pub wall_seconds: extern "C" fn() -> i64,
+    /// A new count of events a thread can sleep on, or 0 when the host has none left.
+    pub event_new: extern "C" fn() -> usize,
+    /// How many times `event` was raised.
+    pub event_raised: extern "C" fn(event: usize) -> u64,
+    /// Raises `event`, waking the thread sleeping on it.
+    pub event_raise: extern "C" fn(event: usize),
+    /// Sleeps until `event` was raised past `seen` or `microseconds` passed; the count then.
+    pub event_wait: extern "C" fn(event: usize, seen: u64, microseconds: u64) -> u64,
+    /// Tells the network stack frames arrived on the module's adapter.
+    pub network_received: extern "C" fn(),
+    /// Installs a Wi-Fi station as the network stack's wireless adapter; false when one is in use.
+    pub install_wireless: extern "C" fn(port: *const NetworkPort) -> bool,
+    /// Gives the kernel what `/proc/driver/wifi` reads: `status` writes the text's bytes into
+    /// `out`, at most `capacity`, and returns all of its bytes.
+    pub publish_wireless_status:
+        extern "C" fn(status: extern "C" fn(out: *mut u8, capacity: usize) -> usize),
 }
 
 /// A file's bytes the host read.

@@ -51,6 +51,11 @@ const MODULES: &[Module] = &[
         matches: eggos_drivers::gpu::intel::MODULE_MATCHES,
     },
     Module {
+        name: "intel-wifi",
+        package: "eggos-module-intel-wifi",
+        matches: eggos_drivers::wifi::iwx::devices::MODULE_MATCHES,
+    },
+    Module {
         name: "nvidia-display",
         package: "eggos-module-nvidia-display",
         matches: eggos_drivers::gpu::nvidia_gsp::MODULE_MATCHES,

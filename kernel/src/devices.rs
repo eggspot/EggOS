@@ -389,8 +389,12 @@ pub fn arm_network_wake() {
     modules::arm_wake();
 }
 
-/// What the Wi-Fi adapter reached, for `/proc/driver/wifi` (D274, D275).
+/// What the Wi-Fi adapter reached, for `/proc/driver/wifi` (D274, D275): the `intel-wifi`
+/// module's station when it runs one, the built-in driver's otherwise.
 pub fn wifi_status() -> alloc::string::String {
+    if let Some(status) = modules::wireless_status() {
+        return status;
+    }
     #[cfg(any(test, feature = "intel-wifi"))]
     return intel_wifi::status();
     #[cfg(not(any(test, feature = "intel-wifi")))]

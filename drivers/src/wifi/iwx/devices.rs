@@ -3,6 +3,14 @@
 
 /// Intel's PCI vendor id.
 pub const VENDOR_INTEL: u16 = 0x8086;
+/// The devices the `intel-wifi` module takes: Intel network controllers of class 02h, subclass
+/// 80h, as the kernel's module index lists them.
+pub const MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] =
+    &[crate::module::index::ModuleMatch::PciVendorClass {
+        vendor: VENDOR_INTEL,
+        class: 0x02,
+        subclass: 0x80,
+    }];
 /// Where the drivers load the adapters' firmware from.
 pub const FIRMWARE_FOLDER: &str = "/usr/lib/firmware/intel/iwlwifi";
 

@@ -422,6 +422,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eggos-module-intel-wifi"
+version = "0.4.0"
+dependencies = [
+ "eggos-drivers",
+ "eggos-tls",
+ "eggos-wifi",
+]
+
+[[package]]
 name = "eggos-module-nvidia-display"
 version = "0.4.0"
 dependencies = [

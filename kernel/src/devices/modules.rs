@@ -10,6 +10,7 @@
 //! offers it the devices it was wanted for. A module stays loaded; the devices it serves say
 //! so in `/proc/driver/devices`.
 
+use super::interrupts::DeviceEvents;
 use super::{Binding, DeviceId, DeviceNode, DmaCoherence, Identity, Match, DEVICES};
 use crate::display::Mode;
 use crate::memory::{FRAMES, Memory};
@@ -17,6 +18,7 @@ use crate::sync::SpinLock;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use eggos_drivers::dma::DmaMemory;
 use eggos_drivers::module::abi::{self, Host};
 use eggos_drivers::module::image;
@@ -187,6 +189,12 @@ struct Services {
     write_log: fn(&[u8]),
     ticks: fn() -> u64,
     make_instructions_visible: fn(usize, usize),
+    random: fn(&mut [u8]),
+    wall_seconds: fn() -> i64,
+    raise: fn(&DeviceEvents),
+    wait: fn(&DeviceEvents, u64, u64) -> u64,
+    network_received: fn(),
+    attach_wireless: fn(Box<dyn crate::net::NetDevice>) -> bool,
 }
 
 static SERVICES: SpinLock<Option<Services>> = SpinLock::new(None);
@@ -456,6 +464,131 @@ impl crate::net::NetDevice for ModuleNetwork {
             false => Err("the adapter could not send the frame"),
         }
     }
+}
+
+extern "C" fn host_install_wireless(port: *const abi::NetworkPort) -> bool {
+    if port.is_null() {
+        return false;
+    }
+    // SAFETY: the module passes a port valid for the call; it is copied.
+    let port = unsafe { *port };
+    let Some(attach) = SERVICES.lock().as_ref().map(|services| services.attach_wireless) else {
+        return false;
+    };
+    attach(Box::new(ModuleNetwork {
+        port,
+        function: None,
+        mtu: (port.mtu as usize).max(SMALLEST_MTU),
+        wake: false,
+    }))
+}
+
+type StatusText = extern "C" fn(out: *mut u8, capacity: usize) -> usize;
+
+static WIRELESS_STATUS: SpinLock<Option<StatusText>> = SpinLock::new(None);
+
+extern "C" fn host_publish_wireless_status(status: StatusText) {
+    *WIRELESS_STATUS.lock() = Some(status);
+}
+
+/// What a module's Wi-Fi station says for `/proc/driver/wifi`, when one runs.
+pub fn wireless_status() -> Option<String> {
+    let status = (*WIRELESS_STATUS.lock())?;
+    let mut text = alloc::vec![0u8; STATUS_BYTES];
+    let mut length = status(text.as_mut_ptr(), text.len());
+    if length > text.len() {
+        text.resize(length, 0);
+        length = status(text.as_mut_ptr(), text.len()).min(text.len());
+    }
+    text.truncate(length);
+    Some(String::from_utf8_lossy(&text).into_owned())
+}
+
+const STATUS_BYTES: usize = 4096;
+const MOST_MODULE_EVENTS: usize = 8;
+
+static MODULE_EVENTS: [DeviceEvents; MOST_MODULE_EVENTS] =
+    [const { DeviceEvents::new() }; MOST_MODULE_EVENTS];
+static EVENTS_GIVEN: AtomicUsize = AtomicUsize::new(0);
+
+fn module_events(event: usize) -> Option<&'static DeviceEvents> {
+    let index = event.checked_sub(1)?;
+    MODULE_EVENTS
+        .get(index)
+        .filter(|_| index < EVENTS_GIVEN.load(Ordering::Acquire))
+}
+
+extern "C" fn host_event_new() -> usize {
+    EVENTS_GIVEN
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |given| {
+            (given < MOST_MODULE_EVENTS).then_some(given + 1)
+        })
+        .map_or(0, |given| given + 1)
+}
+
+extern "C" fn host_event_raised(event: usize) -> u64 {
+    module_events(event).map_or(0, DeviceEvents::raised)
+}
+
+extern "C" fn host_event_raise(event: usize) {
+    let raise = SERVICES.lock().as_ref().map(|services| services.raise);
+    if let (Some(events), Some(raise)) = (module_events(event), raise) {
+        raise(events);
+    }
+}
+
+extern "C" fn host_event_wait(event: usize, seen: u64, microseconds: u64) -> u64 {
+    let wait = SERVICES.lock().as_ref().map(|services| services.wait);
+    match (module_events(event), wait) {
+        (Some(events), Some(wait)) => wait(events, seen, microseconds),
+        _ => seen,
+    }
+}
+
+extern "C" fn host_random(out: *mut u8, bytes: usize) {
+    if out.is_null() {
+        return;
+    }
+    let random = SERVICES.lock().as_ref().map(|services| services.random);
+    // SAFETY: a module passes `bytes` writable bytes at `out` for the call.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, bytes) };
+    if let Some(random) = random {
+        random(out);
+    }
+}
+
+extern "C" fn host_wall_seconds() -> i64 {
+    let seconds = SERVICES.lock().as_ref().map(|services| services.wall_seconds);
+    seconds.map_or(0, |seconds| seconds())
+}
+
+extern "C" fn host_network_received() {
+    let received = SERVICES.lock().as_ref().map(|services| services.network_received);
+    if let Some(received) = received {
+        received();
+    }
+}
+
+fn raise_for<P: Platform>(events: &DeviceEvents) {
+    events.raise::<P>();
+}
+
+fn wait_for<P: Platform>(events: &DeviceEvents, seen: u64, microseconds: u64) -> u64 {
+    let ticks = (u128::from(microseconds) * u128::from(P::clock_frequency())).div_ceil(1_000_000);
+    let deadline = P::clock_ticks().saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX));
+    events.wait::<P>(seen, deadline)
+}
+
+fn wall_seconds_for<P: Platform>() -> i64 {
+    i64::try_from(crate::wall_clock::seconds::<P>()).unwrap_or(i64::MAX)
+}
+
+fn network_received_for<P: Platform>() {
+    crate::net::DEVICE_EVENTS.raise::<P>();
+}
+
+fn attach_wireless_for<P: Platform>(device: Box<dyn crate::net::NetDevice>) -> bool {
+    crate::net::attach_wireless::<P>(device).is_ok()
 }
 
 extern "C" fn host_install_sound(port: *const abi::SoundPort) -> bool {
@@ -941,6 +1074,12 @@ fn host<P: Platform>() -> &'static Host {
         write_log: crate::console::write::<P>,
         ticks: P::clock_ticks,
         make_instructions_visible: P::make_instructions_visible,
+        random: crate::random::fill::<P>,
+        wall_seconds: wall_seconds_for::<P>,
+        raise: raise_for::<P>,
+        wait: wait_for::<P>,
+        network_received: network_received_for::<P>,
+        attach_wireless: attach_wireless_for::<P>,
     });
     let host: &'static Host = Box::leak(Box::new(Host {
         version: abi::VERSION,
@@ -958,6 +1097,15 @@ fn host<P: Platform>() -> &'static Host {
         read_file: host_read_file,
         summary: host_summary,
         hand_over_scanout: host_hand_over_scanout,
+        random: host_random,
+        wall_seconds: host_wall_seconds,
+        event_new: host_event_new,
+        event_raised: host_event_raised,
+        event_raise: host_event_raise,
+        event_wait: host_event_wait,
+        network_received: host_network_received,
+        install_wireless: host_install_wireless,
+        publish_wireless_status: host_publish_wireless_status,
         direct_map_offset: FRAMES
             .lock()
             .as_ref()
