@@ -24,6 +24,7 @@ pub mod i2c;
 pub mod input;
 pub mod interrupt;
 pub mod io;
+pub mod module;
 pub mod pci;
 pub mod rtc;
 pub mod serial;

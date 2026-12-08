@@ -1,0 +1,214 @@
+//! What a driver module and the kernel that loads it share (#192). Modules are build-locked:
+//! one loads only into the kernel built with it, whose index holds its hash, so this is not a
+//! stable interface; it is plain C-ABI data and function pointers so that a module needs none
+//! of the kernel's symbols. The kernel calls the module's entry ([`ENTRY`]) with its [`Host`]
+//! and gets the module's [`Module`]: its drivers, each a name and a probe taking a [`Device`]
+//! whose registers the kernel mapped already, and [`ProbeCalls`] for the device's
+//! configuration space and interrupt. A network adapter's module hands the kernel a
+//! [`NetworkPort`].
+
+/// The interface's version; a module of another is refused.
+pub const VERSION: u32 = 1;
+/// The symbol of a module's entry, an [`Entry`].
+pub const ENTRY: &[u8] = b"eggos_module_entry";
+/// The bytes of a name: a module's or a driver's, UTF-8, zero-padded.
+pub const NAME_BYTES: usize = 24;
+/// The bytes of a refusal's reason.
+pub const REASON_BYTES: usize = 64;
+/// The most register regions a device lists.
+pub const MOST_REGIONS: usize = 6;
+
+/// A module's entry: called once, after linking, with the kernel's services.
+pub type Entry = extern "C" fn(host: &'static Host) -> &'static Module;
+
+/// The kernel's services to modules.
+#[repr(C)]
+#[derive(Debug)]
+pub struct Host {
+    pub version: u32,
+    /// Writes `bytes` of UTF-8 at `text` to the kernel's log.
+    pub log: extern "C" fn(text: *const u8, bytes: usize),
+    /// Kernel heap memory, or null.
+    pub allocate: extern "C" fn(bytes: usize, align: usize) -> *mut u8,
+    /// Gives back what [`Self::allocate`] gave, with the same size and alignment.
+    pub release: extern "C" fn(at: *mut u8, bytes: usize, align: usize),
+    /// Memory a device can reach by DMA, zeroed, into `block`; false when there is none.
+    pub dma_allocate: extern "C" fn(bytes: usize, block: *mut DmaBlock) -> bool,
+    /// The platform clock's count and its ticks a second.
+    pub ticks: extern "C" fn() -> u64,
+    pub ticks_per_second: u64,
+    /// Installs a network adapter as the network stack's; false when one is in use.
+    pub install_network: extern "C" fn(port: *const NetworkPort) -> bool,
+}
+
+/// DMA memory: where the CPU reaches it, the device's address of it, and its bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DmaBlock {
+    pub cpu: *mut u8,
+    pub device: u64,
+    pub bytes: usize,
+}
+
+/// One register region of a device: its physical place and bytes, and where the kernel mapped
+/// it as device memory (0 when it could not).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Region {
+    pub physical: u64,
+    pub bytes: u64,
+    pub mapped: usize,
+}
+
+/// What kind of device a [`Device`] is.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Pci = 1,
+    Acpi = 2,
+    DeviceTree = 3,
+}
+
+/// A device the kernel found and a module's driver may take.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Device {
+    pub kind: DeviceKind,
+    /// The PCI function's ids and class, zero for other kinds.
+    pub vendor: u16,
+    pub device: u16,
+    pub class: u8,
+    pub subclass: u8,
+    /// Whether the device's DMA is coherent with the CPU's caches.
+    pub coherent: bool,
+    pub region_count: u32,
+    pub regions: [Region; MOST_REGIONS],
+}
+
+/// The kernel's calls about the one device being probed; `context` goes back with each.
+#[repr(C)]
+#[derive(Debug)]
+pub struct ProbeCalls {
+    pub context: usize,
+    /// Reads and writes a dword of the PCI function's configuration space.
+    pub config_read: extern "C" fn(context: usize, offset: u16) -> u32,
+    pub config_write: extern "C" fn(context: usize, offset: u16, value: u32),
+    /// The kernel's deadline polling: whether `milliseconds` from the probe's start remain.
+    pub within: extern "C" fn(context: usize, milliseconds: u64) -> bool,
+}
+
+/// How a probe ended.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Outcome {
+    /// [`Outcome::BOUND`], [`Outcome::ABSENT`] or [`Outcome::REFUSED`].
+    pub status: u32,
+    pub reason: [u8; REASON_BYTES],
+}
+
+impl Outcome {
+    pub const BOUND: u32 = 0;
+    pub const ABSENT: u32 = 1;
+    pub const REFUSED: u32 = 2;
+
+    pub fn bound() -> Self {
+        Self {
+            status: Self::BOUND,
+            reason: [0; REASON_BYTES],
+        }
+    }
+
+    pub fn refused(reason: &str) -> Self {
+        let mut out = Self {
+            status: Self::REFUSED,
+            reason: [0; REASON_BYTES],
+        };
+        let bytes = reason.as_bytes();
+        let kept = bytes.len().min(REASON_BYTES);
+        out.reason[..kept].copy_from_slice(&bytes[..kept]);
+        out
+    }
+
+    /// The reason's text, up to its first zero byte.
+    pub fn reason(&self) -> &str {
+        text(&self.reason)
+    }
+}
+
+/// A module's driver.
+#[repr(C)]
+#[derive(Debug)]
+pub struct Driver {
+    pub name: [u8; NAME_BYTES],
+    pub probe: extern "C" fn(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Outcome,
+}
+
+/// What a module's entry returns.
+#[repr(C)]
+#[derive(Debug)]
+pub struct Module {
+    pub version: u32,
+    pub name: [u8; NAME_BYTES],
+    pub drivers: *const Driver,
+    pub driver_count: usize,
+}
+
+// SAFETY: a module's descriptor and its drivers are immutable statics of the module, kept loaded.
+unsafe impl Sync for Module {}
+
+impl Module {
+    /// Its drivers.
+    pub fn drivers(&self) -> &[Driver] {
+        if self.drivers.is_null() || self.driver_count == 0 {
+            return &[];
+        }
+        // SAFETY: a module's entry hands out `driver_count` drivers at `drivers`, kept loaded.
+        unsafe { core::slice::from_raw_parts(self.drivers, self.driver_count) }
+    }
+}
+
+/// A network adapter a module drives, as the network stack uses it; `context` goes back with
+/// each call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NetworkPort {
+    pub context: usize,
+    pub mac: [u8; 6],
+    pub mtu: u32,
+    pub link_up: extern "C" fn(context: usize) -> bool,
+    /// Copies the next received frame into `buffer` (`capacity` bytes); its bytes, 0 for none.
+    pub receive: extern "C" fn(context: usize, buffer: *mut u8, capacity: usize) -> usize,
+    /// Sends `bytes` at `frame`; false when the adapter could not.
+    pub transmit: extern "C" fn(context: usize, frame: *const u8, bytes: usize) -> bool,
+}
+
+/// A name or reason's text, up to its first zero byte (empty when not UTF-8).
+pub fn text(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    core::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+/// `name` as a zero-padded name field.
+pub const fn name(name: &str) -> [u8; NAME_BYTES] {
+    let bytes = name.as_bytes();
+    let mut out = [0u8; NAME_BYTES];
+    let mut index = 0;
+    while index < bytes.len() && index < NAME_BYTES {
+        out[index] = bytes[index];
+        index += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_reasons_are_zero_padded_text() {
+        assert_eq!(text(&name("ethernet")), "ethernet");
+        let refused = Outcome::refused("no rings");
+        assert_eq!(refused.status, Outcome::REFUSED);
+        assert_eq!(refused.reason(), "no rings");
+    }
+}
