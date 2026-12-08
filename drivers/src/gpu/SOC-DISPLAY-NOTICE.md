@@ -28,6 +28,16 @@ same way from the H3 and A64 user manuals and from Linux's `drivers/gpu/drm/sun4
 `sun8i_hdmi_phy.c`) and `drivers/clk/sunxi-ng/` (`ccu-sun8i-h3.c`, `ccu-sun50i-a64.c`,
 `ccu-sun8i-de2.c`) (GPL-2.0); the PHY's per-band values are the hardware's register values
 for each pixel clock.
+The RK3399's built-in panel path (#222) was learned the same way from the RK3399 TRM and
+Linux's `drivers/gpu/drm/bridge/analogix/` (`analogix_dp_core.c`, `analogix_dp_reg.c`,
+`analogix_dp_reg.h`), `drivers/gpu/drm/rockchip/analogix_dp-rockchip.c`,
+`drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c`, `drivers/gpu/drm/rockchip/dw-mipi-dsi-rockchip.c`,
+`drivers/i2c/busses/i2c-rk3x.c`, `drivers/pwm/pwm-rockchip.c`, `drivers/gpio/gpio-rockchip.c`,
+`drivers/regulator/rk808-regulator.c`, `include/linux/mfd/rk808.h` and
+`drivers/video/backlight/pwm_bl.c` (GPL-2.0): `analogix_dp.rs`, `dw_mipi_dsi.rs`,
+`rockchip_panel.rs`, `rockchip_display.rs`, `../i2c/rockchip.rs` and `../gpio/rockchip.rs`. The
+eDP analog settings and the D-PHY's PLL and lane switching tables are the hardware's register
+values for each rate.
 
 ## Rockchip VOP
 

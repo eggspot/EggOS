@@ -1622,3 +1622,177 @@ pub fn timebase_frequency(blob: &[u8]) -> Option<u64> {
         .and_then(|node| node.timebase_frequency)
         .map(u64::from)
 }
+
+const MAX_WALK_DEPTH: usize = 64;
+
+fn names_node(node_name: &[u8], wanted: &[u8]) -> bool {
+    node_name == wanted || node_name.split(|&byte| byte == b'@').next() == Some(wanted)
+}
+
+impl<'a> Fdt<'a> {
+    fn walk<T>(
+        &self,
+        mut visit: impl FnMut(&[usize], Token<'a>) -> core::ops::ControlFlow<Option<T>>,
+    ) -> Option<T> {
+        let mut stack = [0usize; MAX_WALK_DEPTH];
+        let mut depth = 0usize;
+        let mut next_ordinal = 0usize;
+        for token in self.tokens() {
+            let token = token.ok()?;
+            match token {
+                Token::BeginNode(_) => {
+                    *stack.get_mut(depth)? = next_ordinal;
+                    next_ordinal += 1;
+                    depth += 1;
+                }
+                Token::EndNode => {}
+                Token::Property(..) => {}
+            }
+            if let core::ops::ControlFlow::Break(found) = visit(&stack[..depth], token) {
+                return found;
+            }
+            if matches!(token, Token::EndNode) {
+                depth = depth.checked_sub(1)?;
+            }
+        }
+        None
+    }
+
+    /// The value of property `property` of the node at place `ordinal` in the tree's order.
+    pub fn property_of(&self, ordinal: usize, property: &[u8]) -> Option<&'a [u8]> {
+        self.walk(|open, token| match token {
+            Token::Property(name, value) if open.last() == Some(&ordinal) && name == property => {
+                core::ops::ControlFlow::Break(Some(value))
+            }
+            Token::EndNode if open.last() == Some(&ordinal) => core::ops::ControlFlow::Break(None),
+            _ => core::ops::ControlFlow::Continue(()),
+        })
+    }
+
+    /// The place of the node whose `phandle` is `phandle`.
+    pub fn ordinal_with_phandle(&self, phandle: u32) -> Option<usize> {
+        let wanted = phandle.to_be_bytes();
+        self.walk(|open, token| match token {
+            Token::Property(name, value)
+                if (name == b"phandle" || name == b"linux,phandle") && value == wanted =>
+            {
+                core::ops::ControlFlow::Break(open.last().copied())
+            }
+            _ => core::ops::ControlFlow::Continue(()),
+        })
+    }
+
+    /// The place of the first child of node `parent` named `wanted`.
+    pub fn child_ordinal(&self, parent: usize, wanted: &[u8]) -> Option<usize> {
+        self.walk(|open, token| match token {
+            Token::BeginNode(name)
+                if open.len() >= 2 && open[open.len() - 2] == parent && names_node(name, wanted) =>
+            {
+                core::ops::ControlFlow::Break(open.last().copied())
+            }
+            _ => core::ops::ControlFlow::Continue(()),
+        })
+    }
+
+    /// The name of node `ordinal`, its unit address included.
+    pub fn name_of(&self, ordinal: usize) -> Option<&'a [u8]> {
+        self.walk(|open, token| match token {
+            Token::BeginNode(name) if open.last() == Some(&ordinal) => {
+                core::ops::ControlFlow::Break(Some(name))
+            }
+            _ => core::ops::ControlFlow::Continue(()),
+        })
+    }
+
+    /// The place of the parent of node `ordinal`.
+    pub fn parent_ordinal(&self, ordinal: usize) -> Option<usize> {
+        self.walk(|open, token| match token {
+            Token::BeginNode(_) if open.last() == Some(&ordinal) => {
+                let parent = open.len().checked_sub(2).map(|index| open[index]);
+                core::ops::ControlFlow::Break(parent)
+            }
+            _ => core::ops::ControlFlow::Continue(()),
+        })
+    }
+}
+
+impl eggos_drivers::device_tree::Tree for Fdt<'_> {
+    fn property(&self, node: usize, name: &[u8]) -> Option<&[u8]> {
+        self.property_of(node, name)
+    }
+
+    fn with_phandle(&self, phandle: u32) -> Option<usize> {
+        self.ordinal_with_phandle(phandle)
+    }
+
+    fn child(&self, node: usize, name: &[u8]) -> Option<usize> {
+        self.child_ordinal(node, name)
+    }
+
+    fn parent(&self, node: usize) -> Option<usize> {
+        self.parent_ordinal(node)
+    }
+
+    fn name(&self, node: usize) -> Option<&[u8]> {
+        self.name_of(node)
+    }
+
+    fn compatible(&self, compatible: &[u8]) -> Option<usize> {
+        self.nodes()
+            .map_while(Result::ok)
+            .position(|node| node.enabled && node.is_compatible(compatible))
+    }
+
+    fn registers(&self, node: usize) -> Option<(u64, u64)> {
+        self.nodes()
+            .map_while(Result::ok)
+            .nth(node)?
+            .reg_entries()
+            .next()
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use crate::fdt::tests::Builder;
+    use eggos_drivers::device_tree::{self, Tree};
+
+    #[test]
+    fn a_panel_s_supply_and_its_gpio_are_followed_by_phandle() {
+        let mut b = Builder::default();
+        b.begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("gpio@ff730000")
+            .cells("reg", &[0, 0xff73_0000, 0, 0x100])
+            .cells("phandle", &[7])
+            .end()
+            .begin("vcc3v3-panel")
+            .prop("compatible", b"regulator-fixed\0")
+            .cells("gpio", &[7, 22, 0])
+            .cells("phandle", &[9])
+            .end()
+            .begin("edp-panel")
+            .prop("compatible", b"boe,nv140fhmn49\0simple-panel\0")
+            .cells("power-supply", &[9])
+            .begin("panel-timing")
+            .cells("clock-frequency", &[138_500_000])
+            .end()
+            .end()
+            .end();
+        let blob = b.build();
+        let tree = Fdt::new(&blob).unwrap();
+        let panel = tree.compatible(b"simple-panel").unwrap();
+        assert_eq!(panel, 3);
+        let supply = device_tree::follow(&tree, panel, b"power-supply").unwrap();
+        assert!(device_tree::is_compatible(&tree, supply, b"regulator-fixed"));
+        let line = device_tree::gpio(&tree, supply, b"gpio").unwrap();
+        assert_eq!((line.bank, line.pin, line.active_low), (1, 22, false));
+        assert_eq!(tree.registers(line.bank), Some((0xff73_0000, 0x100)));
+        let timing = tree.child(panel, b"panel-timing").unwrap();
+        assert_eq!(tree.parent(timing), Some(panel));
+        let clock = tree.property(timing, b"clock-frequency").unwrap();
+        assert_eq!(device_tree::cell(clock, 0), Some(138_500_000));
+    }
+}

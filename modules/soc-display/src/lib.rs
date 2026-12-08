@@ -11,7 +11,8 @@
 //! are idle is lit on HDMI at the screen's own mode, split across two layer mixers when one does
 //! not reach. The DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over
 //! the same way, and a later DPU the firmware left dark lights its eDP panel at the panel's own
-//! mode (#199).
+//! mode (#199). An RK3399 VOP left dark with no HDMI screen lights the board's built-in panel
+//! over eDP or DSI, powered as its device tree says (#222).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -38,7 +39,14 @@ use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
-use eggos_drivers::gpu::rockchip_display::{self, Rk3568Hdmi, RockchipHdmi};
+use alloc::vec::Vec;
+use eggos_drivers::device_tree::{self, Tree};
+use eggos_drivers::gpu::analogix_dp;
+use eggos_drivers::gpu::dw_mipi_dsi;
+use eggos_drivers::gpu::rockchip_display::{
+    self, PanelLink, Rk3568Hdmi, RockchipHdmi, RockchipPanel,
+};
+use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::gpu::rockchip_vop2::{Chip, Vop2};
 use eggos_drivers::io::Mmio;
@@ -95,6 +103,127 @@ struct HdmiScreen {
     little: bool,
 }
 
+/// A built-in panel the module lights a VOP on: the panel, its registers already mapped, the
+/// device tree, the timing and link it was prepared for, and which VOP.
+struct PanelScreen {
+    panel: RockchipPanel<Mmio>,
+    mapped: Vec<(usize, Mmio)>,
+    tree: &'static [u8],
+    timing: Timing,
+    link: PanelLink,
+    little: bool,
+}
+
+/// What a VOP the module lights shows on: an HDMI screen or the built-in panel.
+enum VopScreen {
+    Hdmi(HdmiScreen),
+    Panel(PanelScreen),
+}
+
+const PANEL_MS: u64 = 2000;
+
+static PANEL_TAKEN: AtomicBool = AtomicBool::new(false);
+
+fn panel_hardware_light(screen: &PanelScreen, vop: &Vop<Mmio>, address: u64) -> bool {
+    let Ok(tree) = fdt::Fdt::new(screen.tree) else {
+        return false;
+    };
+    let mut map = |node: usize| {
+        screen
+            .mapped
+            .iter()
+            .find(|(mapped_node, _)| *mapped_node == node)
+            .map(|(_, regs)| regs)
+    };
+    let mut hardware = PanelHardware {
+        tree: &tree,
+        map: &mut map,
+        pause: &mut pause,
+        keep_waiting: &mut waiting(PANEL_MS),
+    };
+    let stride = screen.timing.width * 4;
+    screen
+        .panel
+        .light(
+            vop,
+            screen.little,
+            (&screen.timing, screen.link),
+            (address, stride),
+            &mut hardware,
+        )
+        .is_ok()
+}
+
+fn panel_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<PanelScreen> {
+    if vop.lit_window().is_some() {
+        return None;
+    }
+    let blob = device_tree(calls)?;
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let (encoder_node, dsi) = tree
+        .compatible(analogix_dp::RK3399_COMPATIBLE)
+        .map(|node| (node, false))
+        .or_else(|| {
+            tree.compatible(dw_mipi_dsi::RK3399_COMPATIBLE)
+                .map(|node| (node, true))
+        })?;
+    let panel_node = rockchip_display::panel_of(&tree, encoder_node)?;
+    if PANEL_TAKEN.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let map_node = |node: usize| {
+        let (start, length) = tree.registers(node)?;
+        match (calls.map_window)(calls.context, start, length) {
+            0 => None,
+            // SAFETY: the kernel mapped the node's register block as device memory for good.
+            at => Some(unsafe { Mmio::new(at, length as usize) }),
+        }
+    };
+    let power = rockchip_panel::panel_power(&tree, panel_node);
+    let mapped: Vec<(usize, Mmio)> = power
+        .register_nodes(&tree)
+        .into_iter()
+        .filter_map(|node| Some((node, map_node(node)?)))
+        .collect();
+    let prepared = (|| {
+        let panel = RockchipPanel {
+            encoder: map_node(encoder_node)?,
+            dsi,
+            cru: Cru::new(mapped_node(calls, blob, rockchip_cru::COMPATIBLE)?),
+            grf: mapped_node(calls, blob, rockchip_display::GRF_COMPATIBLE)?,
+            power,
+            timing: rockchip_display::panel_timing(&tree, panel_node),
+            force_hpd: device_tree::has(&tree, encoder_node, b"force-hpd"),
+        };
+        let mut map = |node: usize| {
+            mapped
+                .iter()
+                .find(|(mapped_node, _)| *mapped_node == node)
+                .map(|(_, regs)| regs)
+        };
+        let mut hardware = PanelHardware {
+            tree: &tree,
+            map: &mut map,
+            pause: &mut pause,
+            keep_waiting: &mut waiting(PANEL_MS),
+        };
+        let (timing, link) = panel.prepare(&mut hardware)?;
+        Some((panel, timing, link))
+    })();
+    let Some((panel, timing, link)) = prepared else {
+        PANEL_TAKEN.store(false, Ordering::Release);
+        return None;
+    };
+    Some(PanelScreen {
+        panel,
+        mapped,
+        tree: blob,
+        timing,
+        link,
+        little,
+    })
+}
+
 /// An HDMI screen the module lights a DE2 mixer on: the pieces, the timing and which mixer.
 struct MixerScreen {
     hdmi: AllwinnerHdmi<Mmio>,
@@ -106,7 +235,7 @@ enum Engine {
     Vop {
         vop: Vop<Mmio>,
         cursor: Option<abi::DmaBlock>,
-        screen: Option<HdmiScreen>,
+        screen: Option<VopScreen>,
     },
     Vop2 {
         vop: Vop2<Mmio>,
@@ -181,7 +310,12 @@ extern "C" fn light(context: usize, address: u64) -> bool {
     match engine(context) {
         Engine::Vop {
             vop,
-            screen: Some(screen),
+            screen: Some(VopScreen::Panel(screen)),
+            ..
+        } => panel_hardware_light(screen, vop, address),
+        Engine::Vop {
+            vop,
+            screen: Some(VopScreen::Hdmi(screen)),
             ..
         } => {
             let stride = screen.timing.width * 4;
@@ -605,7 +739,13 @@ fn found(
         if let Some(screen) = hdmi_screen(calls, &vop, little) {
             let (width, height) = (screen.timing.width, screen.timing.height);
             let plane = (0, width, height, width * 4);
-            let screen = Some(screen);
+            let screen = Some(VopScreen::Hdmi(screen));
+            return Ok((Engine::Vop { vop, cursor, screen }, plane, true, true));
+        }
+        if let Some(screen) = panel_screen(calls, &vop, little) {
+            let (width, height) = (screen.timing.width, screen.timing.height);
+            let plane = (0, width, height, width * 4);
+            let screen = Some(VopScreen::Panel(screen));
             return Ok((Engine::Vop { vop, cursor, screen }, plane, true, true));
         }
         let lit = vop
@@ -723,6 +863,7 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
     let outcome = (calls.install_flipping_display)(calls.context, &port);
     if own_buffers && outcome.status != Outcome::BOUND {
         HDMI_TAKEN.store(false, Ordering::Release);
+        PANEL_TAKEN.store(false, Ordering::Release);
     }
     outcome
 }

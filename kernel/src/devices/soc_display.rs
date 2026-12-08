@@ -11,7 +11,9 @@
 //! pointer on its video channel. An MSM8996's MDP5 whose other interfaces are idle is lit on
 //! HDMI at the screen's own mode, split across two layer mixers when one does not reach. The
 //! DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over the same way, and
-//! a later DPU the firmware left dark lights its eDP panel at the panel's own mode (#199).
+//! a later DPU the firmware left dark lights its eDP panel at the panel's own mode (#199). An
+//! RK3399 VOP left dark with no HDMI screen lights the board's built-in panel over eDP or DSI,
+//! powered as its device tree says (#222).
 
 use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
@@ -35,7 +37,11 @@ use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
-use eggos_drivers::gpu::rockchip_display::{self, Rk3568Hdmi, RockchipHdmi};
+use eggos_drivers::device_tree::{self, Tree};
+use eggos_drivers::gpu::analogix_dp;
+use eggos_drivers::gpu::dw_mipi_dsi;
+use eggos_drivers::gpu::rockchip_display::{self, Rk3568Hdmi, RockchipHdmi, RockchipPanel};
+use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::gpu::rockchip_vop2::{self, Chip, Vop2};
 use eggos_drivers::io::Mmio;
@@ -263,6 +269,109 @@ fn light_rockchip_hdmi(
     Some(lit)
 }
 
+const PANEL_MS: u64 = 2000;
+
+static PANEL_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn map_node(probe: &mut dyn Probe, tree: &fdt::Fdt<'_>, node: usize) -> Option<Mmio> {
+    let (start, length) = tree.registers(node)?;
+    let virt = probe
+        .map_window(PhysicalRange::from_start_length(start, length))
+        .ok()?;
+    // SAFETY: `map_window` mapped the node's register block as device memory for good.
+    Some(unsafe { Mmio::new(virt, length as usize) })
+}
+
+/// Lights the board's built-in panel through `vop` (#222) when the firmware left the VOP
+/// dark: powered from its device tree description, then over eDP or DSI.
+fn light_rockchip_panel(
+    probe: &mut dyn Probe,
+    vop: &Vop<Mmio>,
+    little: bool,
+) -> Option<Result<(u32, u32, u32, [Buffer; 2]), ProbeError>> {
+    if vop.lit_window().is_some() {
+        return None;
+    }
+    let blob = probe.device_tree()?;
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let (encoder_node, dsi) = tree
+        .compatible(analogix_dp::RK3399_COMPATIBLE)
+        .map(|node| (node, false))
+        .or_else(|| {
+            tree.compatible(dw_mipi_dsi::RK3399_COMPATIBLE)
+                .map(|node| (node, true))
+        })?;
+    let panel_node = rockchip_display::panel_of(&tree, encoder_node)?;
+    if PANEL_TAKEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    let power = rockchip_panel::panel_power(&tree, panel_node);
+    let mapped: alloc::vec::Vec<(usize, Mmio)> = power
+        .register_nodes(&tree)
+        .into_iter()
+        .filter_map(|node| Some((node, map_node(probe, &tree, node)?)))
+        .collect();
+    let panel = RockchipPanel {
+        encoder: map_node(probe, &tree, encoder_node)?,
+        dsi,
+        cru: Cru::new(mapped_node(probe, blob, rockchip_cru::COMPATIBLE)?),
+        grf: mapped_node(probe, blob, rockchip_display::GRF_COMPATIBLE)?,
+        power,
+        timing: rockchip_display::panel_timing(&tree, panel_node),
+        force_hpd: device_tree::has(&tree, encoder_node, b"force-hpd"),
+    };
+    let mut map = |node: usize| {
+        mapped
+            .iter()
+            .find(|(mapped_node, _)| *mapped_node == node)
+            .map(|(_, regs)| regs)
+    };
+    let mut deadline = probe.deadline(PANEL_MS);
+    let mut keep_waiting = || deadline.keep_waiting();
+    let mut pause = |microseconds| pause_on(&*probe, microseconds);
+    let mut hardware = PanelHardware {
+        tree: &tree,
+        map: &mut map,
+        pause: &mut pause,
+        keep_waiting: &mut keep_waiting,
+    };
+    let Some((timing, link)) = panel.prepare(&mut hardware) else {
+        PANEL_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+        return None;
+    };
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    let lit = (|| -> Result<(u32, u32, u32, [Buffer; 2]), ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, true)?,
+            own_buffer(probe, bytes, true)?,
+        ];
+        let mut deadline = probe.deadline(PANEL_MS);
+        let mut keep_waiting = || deadline.keep_waiting();
+        let mut pause = |microseconds| pause_on(&*probe, microseconds);
+        let mut hardware = PanelHardware {
+            tree: &tree,
+            map: &mut map,
+            pause: &mut pause,
+            keep_waiting: &mut keep_waiting,
+        };
+        panel
+            .light(
+                vop,
+                little,
+                (&timing, link),
+                (buffers[0].address, stride),
+                &mut hardware,
+            )
+            .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers))
+    })();
+    if lit.is_err() {
+        PANEL_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+    }
+    Some(lit)
+}
+
 fn probe_rockchip(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let compatible = first_compatible(probe, id);
     let little = compatible == rockchip_vop::COMPATIBLE[1];
@@ -271,6 +380,11 @@ fn probe_rockchip(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
         .ok()
         .filter(|region| region.physical() + CURSOR_BYTES as u64 <= FOUR_GIGABYTES);
     if let Some(lit) = light_rockchip_hdmi(probe, &vop, little) {
+        let (width, height, stride, buffers) = lit?;
+        let engine = VopEngine { vop, cursor };
+        return install_flipping(engine, (width, height, stride), buffers);
+    }
+    if let Some(lit) = light_rockchip_panel(probe, &vop, little) {
         let (width, height, stride, buffers) = lit?;
         let engine = VopEngine { vop, cursor };
         return install_flipping(engine, (width, height, stride), buffers);

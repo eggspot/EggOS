@@ -67,6 +67,33 @@ impl Mmio {
     }
 }
 
+impl<T: RegisterIo + ?Sized> RegisterIo for &T {
+    fn read8(&self, offset: usize) -> u8 {
+        (**self).read8(offset)
+    }
+    fn write8(&self, offset: usize, value: u8) {
+        (**self).write8(offset, value);
+    }
+    fn read16(&self, offset: usize) -> u16 {
+        (**self).read16(offset)
+    }
+    fn write16(&self, offset: usize, value: u16) {
+        (**self).write16(offset, value);
+    }
+    fn read32(&self, offset: usize) -> u32 {
+        (**self).read32(offset)
+    }
+    fn write32(&self, offset: usize, value: u32) {
+        (**self).write32(offset, value);
+    }
+    fn read64(&self, offset: usize) -> u64 {
+        (**self).read64(offset)
+    }
+    fn write64(&self, offset: usize, value: u64) {
+        (**self).write64(offset, value);
+    }
+}
+
 impl RegisterIo for Mmio {
     #[inline]
     fn read8(&self, offset: usize) -> u8 {

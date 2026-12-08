@@ -4,9 +4,15 @@
 //! taken from it, the HDMI encoder fed from the chosen VOP through the GRF, the VOP's window 0
 //! set at the timing on its HDMI output, then the HDMI transmitter in DVI mode through its gen2
 //! PHY. The GRF's register takes a write mask in its upper half, as the CRU's do. The RK3568
-//! lights its VOP2's video port 0 on HDMI the same way, from its HDMI PLL.
+//! lights its VOP2's video port 0 on HDMI the same way, from its HDMI PLL. A built-in panel the
+//! firmware left dark is powered from its device tree description and lit over the eDP
+//! transmitter (its timing from its EDID) or the first DSI host (its `panel-timing`, #222).
 
+use super::analogix_dp::{self, AnalogixDp};
 use super::dw_hdmi::{self, DwHdmi};
+use super::dw_mipi_dsi::{DwMipiDsi, LaneClock, lane_clock};
+use super::rockchip_panel::{PanelHardware, PanelPower};
+use crate::device_tree::{self, Tree};
 use super::rockchip_cru::{self, Cru, Rk3568Clocks};
 use super::rockchip_vop::{Output, Vop};
 use super::rockchip_vop2::Vop2;
@@ -147,5 +153,222 @@ impl<R: RegisterIo> Rk3568Hdmi<R> {
                 dw_hdmi::HdmiError::ClockTooFast => "the HDMI PHY does not reach the mode",
                 dw_hdmi::HdmiError::PhyTimedOut => "the HDMI PHY did not lock",
             })
+    }
+}
+
+const GRF_SOC_CON22: usize = 0x6258;
+const EDP_FROM_LITTLE_VOP: u32 = 1 << 5;
+const DSI_FROM_LITTLE_VOP: u32 = 1 << 0;
+const DSI_LINE_CONTROLS: u32 = 0xffff;
+const MAX_LINK_RATE: u32 = 0x001;
+const DEFAULT_DSI_LANES: u32 = 4;
+
+/// The timing a panel node's `panel-timing` child gives.
+pub fn panel_timing(tree: &dyn Tree, panel: usize) -> Option<crate::edid::Timing> {
+    let node = tree.child(panel, b"panel-timing")?;
+    let value = |name: &[u8]| {
+        tree.property(node, name)
+            .and_then(|bytes| device_tree::cell(bytes, 0))
+    };
+    let (h_front, h_back, h_sync) = (
+        value(b"hfront-porch")?,
+        value(b"hback-porch")?,
+        value(b"hsync-len")?,
+    );
+    let (v_front, v_back, v_sync) = (
+        value(b"vfront-porch")?,
+        value(b"vback-porch")?,
+        value(b"vsync-len")?,
+    );
+    Some(crate::edid::Timing {
+        clock_khz: value(b"clock-frequency")? / 1000,
+        width: value(b"hactive")?,
+        height: value(b"vactive")?,
+        horizontal_blank: h_front + h_sync + h_back,
+        vertical_blank: v_front + v_sync + v_back,
+        horizontal_sync_offset: h_front,
+        horizontal_sync_width: h_sync,
+        vertical_sync_offset: v_front,
+        vertical_sync_width: v_sync,
+        horizontal_sync_positive: value(b"hsync-active") == Some(1),
+        vertical_sync_positive: value(b"vsync-active") == Some(1),
+    })
+}
+
+/// The panel an encoder drives: its `aux-bus` panel, its child panel, or the node at the far
+/// end of its output port's endpoint.
+pub fn panel_of(tree: &dyn Tree, encoder: usize) -> Option<usize> {
+    if let Some(panel) = tree
+        .child(encoder, b"aux-bus")
+        .and_then(|bus| tree.child(bus, b"panel"))
+    {
+        return Some(panel);
+    }
+    if let Some(panel) = tree.child(encoder, b"panel") {
+        return Some(panel);
+    }
+    let ports = tree.child(encoder, b"ports")?;
+    let endpoint = tree
+        .child(ports, b"port@1")
+        .and_then(|port| tree.child(port, b"endpoint"))?;
+    let mut node = device_tree::follow(tree, endpoint, b"remote-endpoint")?;
+    for _ in 0..4 {
+        node = tree.parent(node)?;
+        if tree.property(node, b"compatible").is_some() {
+            return Some(node);
+        }
+    }
+    None
+}
+
+/// How a prepared panel is driven: its eDP link, or its DSI lanes and lane clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelLink {
+    Edp { rate: u8, lanes: u8 },
+    Dsi { lanes: u32, clock: LaneClock },
+}
+
+/// A built-in panel and what drives it: its encoder (the eDP transmitter or the first DSI
+/// host), the CRU and GRF, and what the device tree says powers it.
+#[derive(Debug)]
+pub struct RockchipPanel<R: RegisterIo> {
+    pub encoder: R,
+    pub dsi: bool,
+    pub cru: Cru<R>,
+    pub grf: R,
+    pub power: PanelPower,
+    pub timing: Option<crate::edid::Timing>,
+    pub force_hpd: bool,
+}
+
+impl<R: RegisterIo> RockchipPanel<R> {
+    /// Powers the panel up and finds its timing and link: from its EDID over eDP, or from its
+    /// `panel-timing` over DSI.
+    pub fn prepare<M: RegisterIo>(
+        &self,
+        hardware: &mut PanelHardware<'_, M>,
+    ) -> Option<(crate::edid::Timing, PanelLink)> {
+        match self.dsi {
+            true => self.cru.ungate(&rockchip_cru::DSI_GATES),
+            false => self.cru.ungate(&rockchip_cru::EDP_GATES),
+        }
+        if !hardware.power_panel(&self.power) {
+            return None;
+        }
+        if self.dsi {
+            let timing = self.timing?;
+            let clock = lane_clock(timing.clock_khz, DEFAULT_DSI_LANES)?;
+            let link = PanelLink::Dsi {
+                lanes: DEFAULT_DSI_LANES,
+                clock,
+            };
+            return Some((timing, link));
+        }
+        let dp = AnalogixDp::new(&self.encoder);
+        dp.initialize(self.force_hpd, &mut *hardware.pause);
+        dp.power_up(&mut *hardware.pause);
+        loop {
+            if dp.plugged() {
+                break;
+            }
+            if !(hardware.keep_waiting)() {
+                return None;
+            }
+        }
+        let mut capabilities = [0u8; 2];
+        dp.read_dpcd(
+            MAX_LINK_RATE,
+            &mut capabilities,
+            &mut *hardware.keep_waiting,
+            &mut *hardware.pause,
+        )
+        .ok()?;
+        let mut block = [0u8; crate::edid::BLOCK_BYTES];
+        let edid = dp.read_edid(
+            0,
+            &mut block,
+            &mut *hardware.keep_waiting,
+            &mut *hardware.pause,
+        );
+        let timing = match edid {
+            Ok(()) => crate::edid::Edid::parse(&block)
+                .and_then(|edid| edid.preferred)
+                .or(self.timing)?,
+            Err(_) => self.timing?,
+        };
+        let lanes = match capabilities[1] & 0x1f {
+            0 => return None,
+            1 => 1,
+            2 | 3 => 2,
+            _ => 4,
+        };
+        let rate = analogix_dp::RATE_CODES
+            .into_iter()
+            .filter(|&rate| rate <= capabilities[0])
+            .find(|&rate| {
+                u64::from(timing.clock_khz) * 3 < u64::from(rate) * 27_000 * u64::from(lanes)
+            })?;
+        Some((timing, PanelLink::Edp { rate, lanes }))
+    }
+
+    /// Shows the frame at `address` (rows `stride` bytes apart) on the prepared panel through
+    /// `vop` (`little` for the little VOP), then lights its backlight.
+    pub fn light<V: RegisterIo, M: RegisterIo>(
+        &self,
+        vop: &Vop<V>,
+        little: bool,
+        (timing, link): (&crate::edid::Timing, PanelLink),
+        (address, stride): (u64, u32),
+        hardware: &mut PanelHardware<'_, M>,
+    ) -> Result<(), &'static str> {
+        let setting = rockchip_cru::pll_setting(u64::from(timing.clock_khz) * 1000)
+            .ok_or("the pixel clock is out of the video PLL's reach")?;
+        if !self.cru.set_video_pll(&setting, &mut *hardware.keep_waiting) {
+            return Err("the video PLL did not lock");
+        }
+        self.cru
+            .take_display_clock_from_video_pll(usize::from(little));
+        match link {
+            PanelLink::Edp { rate, lanes } => {
+                let select = match little {
+                    true => EDP_FROM_LITTLE_VOP,
+                    false => 0,
+                };
+                self.grf
+                    .write32(GRF_SOC_CON20, EDP_FROM_LITTLE_VOP << 16 | select);
+                vop.set_mode(timing, Output::Edp, address, stride);
+                let dp = AnalogixDp::new(&self.encoder);
+                let keep_waiting = &mut *hardware.keep_waiting;
+                let pause = &mut *hardware.pause;
+                if !dp.set_link(rate, lanes, keep_waiting, pause) {
+                    return Err("the eDP PLL did not lock");
+                }
+                if !analogix_dp::train(&dp, rate, lanes, keep_waiting, pause) {
+                    return Err("the eDP link did not train");
+                }
+                if !dp.start_video(timing, keep_waiting, pause) {
+                    return Err("the eDP stream did not start");
+                }
+            }
+            PanelLink::Dsi { lanes, clock } => {
+                let select = match little {
+                    true => DSI_FROM_LITTLE_VOP,
+                    false => 0,
+                };
+                self.grf
+                    .write32(GRF_SOC_CON20, DSI_FROM_LITTLE_VOP << 16 | select);
+                self.grf
+                    .write32(GRF_SOC_CON22, DSI_LINE_CONTROLS << 16);
+                vop.set_mode(timing, Output::Mipi, address, stride);
+                let host = DwMipiDsi::new(&self.encoder);
+                if !host.set_mode(timing, lanes, clock, &mut *hardware.keep_waiting) {
+                    return Err("the DSI PHY did not lock");
+                }
+            }
+        }
+        if let Some(backlight) = self.power.backlight.as_ref() {
+            hardware.light_backlight(backlight);
+        }
+        Ok(())
     }
 }

@@ -5,6 +5,7 @@
 //! they are tested on the host against fake buses.
 
 pub mod designware;
+pub mod rockchip;
 
 pub use designware::DesignWare;
 

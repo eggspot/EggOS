@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub mod apple;
 pub mod channel;
+pub mod device_tree;
 pub mod desktop;
 pub mod display;
 pub mod display_port;

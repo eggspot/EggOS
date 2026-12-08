@@ -152,6 +152,14 @@ impl<R: RegisterIo> Cru<R> {
             .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bits[vop]));
     }
 
+    /// Ungates each `(gate register, bit)` of `gates`.
+    pub fn ungate(&self, gates: &[(usize, u32)]) {
+        for &(gate, bit) in gates {
+            self.regs
+                .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
+        }
+    }
+
     /// Ungates the HDMI controller's register clock and its 24 MHz reference.
     pub fn ungate_hdmi(&self) {
         for (gate, bit) in HDMI_GATES {
@@ -160,6 +168,12 @@ impl<R: RegisterIo> Cru<R> {
         }
     }
 }
+
+/// The eDP transmitter's clocks: its core, register and bus clocks.
+pub const EDP_GATES: [(usize, u32); 4] = [(11, 8), (11, 11), (32, 12), (32, 13)];
+
+/// The first DSI host's clocks: its register clock and the D-PHY's reference and test clocks.
+pub const DSI_GATES: [(usize, u32); 5] = [(29, 1), (11, 14), (21, 0), (11, 15), (21, 1)];
 
 /// The device tree `compatible` strings of the RK3568's CRU and PMU CRU.
 pub const RK3568_COMPATIBLE: &[u8] = b"rockchip,rk3568-cru";

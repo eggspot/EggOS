@@ -6,6 +6,7 @@
 
 pub mod amd;
 pub mod intel;
+pub mod rockchip;
 
 /// How a pin's interrupt is triggered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
