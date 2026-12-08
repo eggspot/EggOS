@@ -16,6 +16,9 @@ Technical Reference Manual and from Linux's `drivers/clk/rockchip/clk-rk3399.c` 
 `dw_hdmi-rockchip.c`, and `drivers/gpu/drm/bridge/synopsys/dw-hdmi.c` and `dw-hdmi.h`
 (GPL-2.0), read as facts about the hardware; nothing from them is copied, and the PHY tables
 are the hardware's register values for each pixel clock.
+The VOP2 (`rockchip_vop2.rs`) and the RK3568's HDMI PLL, display clocks and GRF were learned
+the same way from the RK3568 and RK3588 TRMs and from Linux's `rockchip_drm_vop2.c`,
+`rockchip_drm_vop2.h`, `rockchip_vop2_reg.c` and `drivers/clk/rockchip/clk-rk3568.c` (GPL-2.0).
 
 ## Rockchip VOP
 

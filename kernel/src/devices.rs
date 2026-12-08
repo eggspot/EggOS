@@ -367,6 +367,8 @@ pub const BUILTIN: &[&DriverDescriptor] = &[
     #[cfg(any(test, feature = "soc-display"))]
     &soc_display::ROCKCHIP_DISPLAY_DRIVER,
     #[cfg(any(test, feature = "soc-display"))]
+    &soc_display::ROCKCHIP_VOP2_DRIVER,
+    #[cfg(any(test, feature = "soc-display"))]
     &soc_display::ALLWINNER_DISPLAY_DRIVER,
     #[cfg(any(test, feature = "soc-display"))]
     &soc_display::QUALCOMM_DISPLAY_DRIVER,

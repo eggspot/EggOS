@@ -4,7 +4,8 @@
 //! device tree names one. Each finds the plane the firmware lit and hands the kernel a flip
 //! port: the kernel adds a second framebuffer and flips the plane between the two. An RK3399
 //! VOP the firmware left dark, or lit on HDMI, is lit on HDMI at the screen's own mode from two
-//! framebuffers the kernel gives it, and its cursor window shows the pointer (#197).
+//! framebuffers the kernel gives it, and its cursor window shows the pointer (#197); an RK3568's
+//! or RK3588's VOP2 is taken over the same way, the RK3568's lit on HDMI when it is dark.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -17,9 +18,10 @@ use eggos_drivers::edid::Timing;
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, Mdp5, Pipe};
-use eggos_drivers::gpu::rockchip_cru::{self, Cru};
-use eggos_drivers::gpu::rockchip_display::{self, RockchipHdmi};
+use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
+use eggos_drivers::gpu::rockchip_display::{self, Rk3568Hdmi, RockchipHdmi};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
+use eggos_drivers::gpu::rockchip_vop2::{Chip, Vop2};
 use eggos_drivers::io::Mmio;
 use eggos_drivers::module::abi::{
     self, Device, DeviceKind, Driver, FlipPort, Host, Module, Outcome, ProbeCalls,
@@ -80,6 +82,11 @@ enum Engine {
         cursor: Option<abi::DmaBlock>,
         screen: Option<HdmiScreen>,
     },
+    Vop2 {
+        vop: Vop2<Mmio>,
+        cursor: Option<abi::DmaBlock>,
+        screen: Option<(Rk3568Hdmi<Mmio>, Timing)>,
+    },
     Mixer {
         mixer: Mixer<Mmio>,
         channel: usize,
@@ -112,6 +119,7 @@ fn waiting(milliseconds: u64) -> impl FnMut() -> bool {
 extern "C" fn flip(context: usize, address: u64) {
     match engine(context) {
         Engine::Vop { vop, .. } => vop.flip(address),
+        Engine::Vop2 { vop, .. } => vop.flip(address),
         Engine::Mixer { mixer, channel } => mixer.flip(*channel, address),
         Engine::Mdp5 { mdp, pipe } => mdp.flip(*pipe, address),
     }
@@ -120,31 +128,42 @@ extern "C" fn flip(context: usize, address: u64) {
 extern "C" fn flipped(context: usize) -> bool {
     match engine(context) {
         Engine::Vop { vop, .. } => vop.flipped(),
+        Engine::Vop2 { vop, .. } => vop.flipped(),
         Engine::Mixer { mixer, .. } => mixer.flipped(),
         Engine::Mdp5 { mdp, pipe } => mdp.flipped(*pipe),
     }
 }
 
 extern "C" fn light(context: usize, address: u64) -> bool {
-    let Engine::Vop {
-        vop,
-        screen: Some(screen),
-        ..
-    } = engine(context)
-    else {
-        return false;
-    };
-    let stride = screen.timing.width * 4;
-    screen
-        .hdmi
-        .light(
+    match engine(context) {
+        Engine::Vop {
             vop,
-            screen.little,
-            &screen.timing,
-            (address, stride),
-            &mut waiting(MODE_SET_MS),
-        )
-        .is_ok()
+            screen: Some(screen),
+            ..
+        } => {
+            let stride = screen.timing.width * 4;
+            screen
+                .hdmi
+                .light(
+                    vop,
+                    screen.little,
+                    &screen.timing,
+                    (address, stride),
+                    &mut waiting(MODE_SET_MS),
+                )
+                .is_ok()
+        }
+        Engine::Vop2 {
+            vop,
+            screen: Some((hdmi, timing)),
+            ..
+        } => {
+            let stride = timing.width * 4;
+            hdmi.light(vop, timing, (address, stride), &mut waiting(MODE_SET_MS))
+                .is_ok()
+        }
+        _ => false,
+    }
 }
 
 extern "C" fn cursor_image(context: usize) -> *mut u32 {
@@ -153,28 +172,51 @@ extern "C" fn cursor_image(context: usize) -> *mut u32 {
             cursor: Some(cursor),
             ..
         } => cursor.cpu.cast::<u32>(),
+        Engine::Vop2 {
+            vop,
+            cursor: Some(cursor),
+            ..
+        } if vop.has_cursor() => cursor.cpu.cast::<u32>(),
         _ => core::ptr::null_mut(),
     }
 }
 
+fn write_back_cursor(cursor: &abi::DmaBlock) {
+    if let Some(host) = host() {
+        (host.write_back)(cursor.cpu, CURSOR_PIXELS * 4);
+    }
+}
+
 extern "C" fn cursor(context: usize, action: u32, x: i32, y: i32) {
-    let Engine::Vop {
-        vop,
-        cursor: Some(cursor),
-        ..
-    } = engine(context)
-    else {
-        return;
-    };
-    match action {
-        abi::CURSOR_SHOW => {
-            if let Some(host) = host() {
-                (host.write_back)(cursor.cpu, CURSOR_PIXELS * 4);
-            }
-            vop.show_cursor(cursor.physical, abi::CURSOR_SIDE_PIXELS, x, y);
+    let side = abi::CURSOR_SIDE_PIXELS;
+    match (engine(context), action) {
+        (
+            Engine::Vop {
+                vop,
+                cursor: Some(cursor),
+                ..
+            },
+            abi::CURSOR_SHOW,
+        ) => {
+            write_back_cursor(cursor);
+            vop.show_cursor(cursor.physical, side, x, y);
         }
-        abi::CURSOR_MOVE => vop.move_cursor(x, y),
-        _ => vop.hide_cursor(),
+        (Engine::Vop { vop, .. }, abi::CURSOR_MOVE) => vop.move_cursor(x, y),
+        (Engine::Vop { vop, .. }, _) => vop.hide_cursor(),
+        (
+            Engine::Vop2 {
+                vop,
+                cursor: Some(cursor),
+                ..
+            },
+            abi::CURSOR_SHOW,
+        ) => {
+            write_back_cursor(cursor);
+            let _ = vop.show_cursor(cursor.physical, side, x, y);
+        }
+        (Engine::Vop2 { vop, .. }, abi::CURSOR_MOVE) => vop.move_cursor(x, y),
+        (Engine::Vop2 { vop, .. }, _) => vop.hide_cursor(),
+        _ => {}
     }
 }
 
@@ -229,6 +271,28 @@ fn hdmi_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<Hdmi
     })
 }
 
+fn rk3568_screen(
+    calls: &ProbeCalls,
+    vop: &Vop2<Mmio>,
+    chip: Chip,
+    firmware_lit: bool,
+) -> Option<(Rk3568Hdmi<Mmio>, Timing)> {
+    if chip != Chip::Rk3568 || (firmware_lit && !vop.hdmi_enabled()) {
+        return None;
+    }
+    let tree = device_tree(calls)?;
+    let hdmi = Rk3568Hdmi {
+        hdmi: DwHdmi::new(mapped_node(calls, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[1])?, 4),
+        clocks: Rk3568Clocks {
+            cru: mapped_node(calls, tree, rockchip_cru::RK3568_COMPATIBLE)?,
+            pmu_cru: mapped_node(calls, tree, rockchip_cru::RK3568_PMU_COMPATIBLE)?,
+        },
+        grf: mapped_node(calls, tree, rockchip_display::RK3568_GRF_COMPATIBLE)?,
+    };
+    let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
+    Some((hdmi, timing))
+}
+
 fn cursor_block(host: &Host) -> Option<abi::DmaBlock> {
     let mut block = abi::DmaBlock {
         cpu: core::ptr::null_mut(),
@@ -253,6 +317,20 @@ fn found(
     identifier: &[u8],
     regs: Mmio,
 ) -> Result<Found, &'static str> {
+    if let Some(chip) = Chip::of_compatible(identifier) {
+        let mut vop = Vop2::new(regs, chip);
+        let cursor = cursor_block(host);
+        let lit = vop.take_lit_window();
+        if let Some((hdmi, timing)) = rk3568_screen(calls, &vop, chip, lit.is_some()) {
+            let plane = (0, timing.width, timing.height, timing.width * 4);
+            let screen = Some((hdmi, timing));
+            return Ok((Engine::Vop2 { vop, cursor, screen }, plane, true, true));
+        }
+        let lit = lit.ok_or("the firmware lit no 32-bit window")?;
+        let plane = (lit.address, lit.width, lit.height, lit.stride);
+        let screen = None;
+        return Ok((Engine::Vop2 { vop, cursor, screen }, plane, true, false));
+    }
     if rockchip_vop::COMPATIBLE.contains(&identifier) {
         let little = identifier == rockchip_vop::COMPATIBLE[1];
         let vop = Vop::for_compatible(regs, identifier);

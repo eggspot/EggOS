@@ -4,7 +4,9 @@
 //! and shows the desktop through two framebuffers in turn ([`crate::display::flipping`]): the
 //! firmware's and one of the kernel's own. An RK3399 VOP the firmware left dark, or lit on
 //! HDMI, is lit on HDMI at the screen's own mode instead, from two framebuffers of the
-//! kernel's (#197); the VOP's cursor window shows the pointer.
+//! kernel's (#197); the VOP's cursor window shows the pointer. An RK3568's or RK3588's VOP2
+//! is taken over the same way, and an RK3568's VOP2 left dark, or feeding HDMI, is lit on HDMI
+//! at the screen's own mode.
 
 use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
@@ -14,9 +16,10 @@ use eggos_drivers::dma::DmaMemory;
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, Mdp5, Pipe};
-use eggos_drivers::gpu::rockchip_cru::{self, Cru};
-use eggos_drivers::gpu::rockchip_display::{self, RockchipHdmi};
+use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
+use eggos_drivers::gpu::rockchip_display::{self, Rk3568Hdmi, RockchipHdmi};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
+use eggos_drivers::gpu::rockchip_vop2::{self, Chip, Vop2};
 use eggos_drivers::io::Mmio;
 use eggos_hal::PhysicalRange;
 use eggos_hal::fdt;
@@ -261,4 +264,119 @@ fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
         pipe: lit.pipe,
     };
     crate::display::flipping::take_over(probe, engine, plane, true)
+}
+
+pub static ROCKCHIP_VOP2_DRIVER: DriverDescriptor = DriverDescriptor {
+    name: "rockchip-vop2",
+    pass: ProbePass::Device,
+    matches: &[
+        Match::Compatible(rockchip_vop2::COMPATIBLE[0]),
+        Match::Compatible(rockchip_vop2::COMPATIBLE[1]),
+        Match::Compatible(rockchip_vop2::COMPATIBLE[2]),
+    ],
+    probe: probe_rockchip_vop2,
+};
+
+struct Vop2Engine {
+    vop: Vop2<Mmio>,
+    cursor: Option<DmaRegion>,
+}
+
+impl FlipEngine for Vop2Engine {
+    fn flip(&mut self, address: u64) {
+        self.vop.flip(address);
+    }
+
+    fn flipped(&mut self) -> bool {
+        self.vop.flipped()
+    }
+
+    fn cursor_image(&mut self) -> Option<&mut [u32]> {
+        let cursor = self.cursor.as_ref().filter(|_| self.vop.has_cursor())?;
+        let pixels = (CURSOR_SIDE * CURSOR_SIDE) as usize;
+        // SAFETY: the region is this engine's own, `CURSOR_BYTES` long and direct-mapped.
+        Some(unsafe { core::slice::from_raw_parts_mut(cursor.as_mut_ptr().cast::<u32>(), pixels) })
+    }
+
+    fn show_cursor(&mut self, at: (i32, i32)) {
+        let Some(cursor) = self.cursor.as_ref() else {
+            return;
+        };
+        // SAFETY: the region is this engine's own memory, `CURSOR_BYTES` long.
+        unsafe { eggos_hal::cache::write_back_for_device(cursor.as_mut_ptr(), CURSOR_BYTES) };
+        self.vop
+            .show_cursor(cursor.physical(), CURSOR_SIDE, at.0, at.1);
+    }
+
+    fn move_cursor(&mut self, at: (i32, i32)) {
+        self.vop.move_cursor(at.0, at.1);
+    }
+
+    fn hide_cursor(&mut self) {
+        self.vop.hide_cursor();
+    }
+}
+
+fn rk3568_hdmi(probe: &mut dyn Probe) -> Option<Rk3568Hdmi<Mmio>> {
+    let tree = probe.device_tree()?;
+    let hdmi = mapped_node(probe, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[1])?;
+    let cru = mapped_node(probe, tree, rockchip_cru::RK3568_COMPATIBLE)?;
+    let pmu_cru = mapped_node(probe, tree, rockchip_cru::RK3568_PMU_COMPATIBLE)?;
+    let grf = mapped_node(probe, tree, rockchip_display::RK3568_GRF_COMPATIBLE)?;
+    Some(Rk3568Hdmi {
+        hdmi: DwHdmi::new(hdmi, 4),
+        clocks: Rk3568Clocks { cru, pmu_cru },
+        grf,
+    })
+}
+
+/// Lights an RK3568's VOP2 on HDMI at the screen's own mode (#197): when the firmware left it
+/// dark or fed HDMI itself, and a screen answers.
+fn light_rk3568_hdmi(
+    probe: &mut dyn Probe,
+    vop: &mut Vop2<Mmio>,
+    firmware_lit: bool,
+) -> Option<Result<(u32, u32, u32, [Buffer; 2]), ProbeError>> {
+    if firmware_lit && !vop.hdmi_enabled() {
+        return None;
+    }
+    let hdmi = rk3568_hdmi(probe)?;
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    let timing = hdmi.preferred_timing(&mut || deadline.keep_waiting())?;
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    Some((|| -> Result<(u32, u32, u32, [Buffer; 2]), ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, true)?,
+            own_buffer(probe, bytes, true)?,
+        ];
+        let mut deadline = probe.deadline(MODE_SET_MS);
+        hdmi.light(
+            vop,
+            &timing,
+            (buffers[0].address, stride),
+            &mut || deadline.keep_waiting(),
+        )
+        .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers))
+    })())
+}
+
+fn probe_rockchip_vop2(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
+    let chip = Chip::of_compatible(first_compatible(probe, id))
+        .ok_or(ProbeError::Refused("not a VOP2 this driver knows"))?;
+    let mut vop = Vop2::new(registers(probe, id)?, chip);
+    let cursor = DmaRegion::allocate(CURSOR_BYTES)
+        .ok()
+        .filter(|region| region.physical() + CURSOR_BYTES as u64 <= FOUR_GIGABYTES);
+    let lit = vop.take_lit_window();
+    if chip == Chip::Rk3568
+        && let Some(lighted) = light_rk3568_hdmi(probe, &mut vop, lit.is_some())
+    {
+        let (width, height, stride, buffers) = lighted?;
+        return install_flipping(Vop2Engine { vop, cursor }, (width, height, stride), buffers);
+    }
+    let lit = lit.ok_or(ProbeError::Refused("the firmware lit no 32-bit window"))?;
+    let plane = (lit.address, lit.width, lit.height, lit.stride);
+    crate::display::flipping::take_over(probe, Vop2Engine { vop, cursor }, plane, true)
 }

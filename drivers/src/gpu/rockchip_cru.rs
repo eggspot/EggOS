@@ -1,6 +1,7 @@
 //! The RK3399's clock and reset unit, as far as its displays need it (#197): the video PLL
 //! (VPLL), set to a screen's pixel clock from the 24 MHz crystal, and each VOP's display clock
-//! taken from it undivided; the HDMI controller's clocks ungated. Every CRU register takes a
+//! taken from it undivided; the HDMI controller's clocks ungated. The RK3568's the same way
+//! through its HDMI PLL (HPLL), in the PMU's CRU. Every CRU register takes a
 //! write mask in its upper half. Places and fields are from the RK3399 TRM's CRU chapter, read
 //! alongside Linux's `drivers/clk/rockchip/clk-rk3399.c` and `clk-pll.c`.
 
@@ -155,6 +156,90 @@ impl<R: RegisterIo> Cru<R> {
     pub fn ungate_hdmi(&self) {
         for (gate, bit) in HDMI_GATES {
             self.regs
+                .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
+        }
+    }
+}
+
+/// The device tree `compatible` strings of the RK3568's CRU and PMU CRU.
+pub const RK3568_COMPATIBLE: &[u8] = b"rockchip,rk3568-cru";
+pub const RK3568_PMU_COMPATIBLE: &[u8] = b"rockchip,rk3568-pmucru";
+
+const RK3568_HPLL: usize = 0x0040;
+const RK3568_PMU_MODE: usize = 0x0080;
+const RK3568_HPLL_MODE_SHIFT: u32 = 2;
+const RK3568_PLL_LOCKED: u32 = 1 << 10;
+const RK3568_DSMPD_SHIFT: u32 = 12;
+const RK3568_VOP_DCLK_SELECT: [usize; 3] = [39, 40, 41];
+const RK3568_VOP_DCLK_GATE: (usize, [u32; 3]) = (20, [10, 11, 12]);
+const RK3568_DCLK_SOURCE_SHIFT: u32 = 10;
+const RK3568_DCLK_SOURCE_HPLL: u32 = 0;
+const RK3568_HDMI_GATES: [(usize, u32); 2] = [(21, 3), (21, 4)];
+
+/// The RK3568's clocks a display needs: the HDMI PLL (HPLL) in the PMU CRU, which clocks both
+/// video port 0 and the HDMI transmitter's reference, and the main CRU's display clocks and
+/// HDMI gates.
+#[derive(Debug)]
+pub struct Rk3568Clocks<R: RegisterIo> {
+    pub cru: R,
+    pub pmu_cru: R,
+}
+
+impl<R: RegisterIo> Rk3568Clocks<R> {
+    /// Runs the HDMI PLL at `setting`, slowed to the crystal while it changes; whether it
+    /// locked in time.
+    pub fn set_hdmi_pll(
+        &self,
+        setting: &PllSetting,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let control = |index: usize| RK3568_HPLL + 4 * index;
+        let mode = |value: u32| masked(value, 0x3, RK3568_HPLL_MODE_SHIFT);
+        self.pmu_cru.write32(RK3568_PMU_MODE, mode(MODE_SLOW));
+        self.pmu_cru.write32(
+            control(0),
+            masked(setting.fbdiv, 0xfff, 0) | masked(setting.postdiv1, 0x7, 12),
+        );
+        let integer = u32::from(setting.frac == 0);
+        self.pmu_cru.write32(
+            control(1),
+            masked(setting.refdiv, 0x3f, 0)
+                | masked(setting.postdiv2, 0x7, 6)
+                | masked(integer, 0x1, RK3568_DSMPD_SHIFT),
+        );
+        let kept = self.pmu_cru.read32(control(2)) & !0xff_ffff;
+        self.pmu_cru
+            .write32(control(2), kept | setting.frac & 0xff_ffff);
+        let locked = loop {
+            if self.pmu_cru.read32(control(1)) & RK3568_PLL_LOCKED != 0 {
+                break true;
+            }
+            if !keep_waiting() {
+                break false;
+            }
+            core::hint::spin_loop();
+        };
+        self.pmu_cru.write32(RK3568_PMU_MODE, mode(MODE_NORMAL));
+        locked
+    }
+
+    /// Clocks video port `port` (0 to 2) straight from the HDMI PLL.
+    pub fn take_display_clock_from_hdmi_pll(&self, port: usize) {
+        let port = port.min(2);
+        self.cru.write32(
+            CLOCK_SELECT + 4 * RK3568_VOP_DCLK_SELECT[port],
+            masked(0, DCLK_DIVIDER_MASK, 0)
+                | masked(RK3568_DCLK_SOURCE_HPLL, DCLK_SOURCE_MASK, RK3568_DCLK_SOURCE_SHIFT),
+        );
+        let (gate, bits) = RK3568_VOP_DCLK_GATE;
+        self.cru
+            .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bits[port]));
+    }
+
+    /// Ungates the HDMI transmitter's register clock and its 24 MHz reference.
+    pub fn ungate_hdmi(&self) {
+        for (gate, bit) in RK3568_HDMI_GATES {
+            self.cru
                 .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
         }
     }

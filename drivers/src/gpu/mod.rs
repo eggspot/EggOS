@@ -2,11 +2,14 @@
 
 pub mod allwinner_de2;
 
-/// The devices the `soc-display` driver module takes (#221): Rockchip's VOP, Allwinner's DE2
-/// mixers and Qualcomm's MDP5.
+/// The devices the `soc-display` driver module takes (#221): Rockchip's VOP and VOP2,
+/// Allwinner's DE2 mixers and Qualcomm's MDP5.
 pub const SOC_DISPLAY_MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] = &[
     crate::module::index::ModuleMatch::Compatible(rockchip_vop::COMPATIBLE[0]),
     crate::module::index::ModuleMatch::Compatible(rockchip_vop::COMPATIBLE[1]),
+    crate::module::index::ModuleMatch::Compatible(rockchip_vop2::COMPATIBLE[0]),
+    crate::module::index::ModuleMatch::Compatible(rockchip_vop2::COMPATIBLE[1]),
+    crate::module::index::ModuleMatch::Compatible(rockchip_vop2::COMPATIBLE[2]),
     crate::module::index::ModuleMatch::Compatible(allwinner_de2::COMPATIBLE[0]),
     crate::module::index::ModuleMatch::Compatible(allwinner_de2::COMPATIBLE[1]),
     crate::module::index::ModuleMatch::Compatible(allwinner_de2::COMPATIBLE[2]),
@@ -43,3 +46,4 @@ pub mod qualcomm_mdp5;
 pub mod rockchip_cru;
 pub mod rockchip_display;
 pub mod rockchip_vop;
+pub mod rockchip_vop2;
