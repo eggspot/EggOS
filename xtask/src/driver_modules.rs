@@ -3,7 +3,10 @@
 //! drivers crate), then partially linked with the toolchain's `rust-lld` into one relocatable
 //! object holding what its entry reaches. Each object's SHA-256, its layout (planned as the
 //! kernel will plan it) and the devices it takes go into the module index the kernel is built
-//! with (`EGGOS_MODULE_INDEX`); the objects go into the image at `/usr/lib/eggos/modules`.
+//! with (`EGGOS_MODULE_INDEX`). Test kernels carry the objects in their initramfs at
+//! `/usr/lib/eggos/modules`; the release image carries them on its boot partition as
+//! `EGGOS/MODULES.CPIO` ([`boot_archive`]), which the loader hands the kernel, so the release
+//! kernel does not grow with them.
 
 use crate::{Arch, sha256};
 use eggos_drivers::module::image;
@@ -199,6 +202,18 @@ pub fn build(arch: &Arch) -> Result<Built, String> {
         index: index_path,
         objects,
     })
+}
+
+/// The `MODULES.CPIO` a boot partition carries: every module's object for `arch`, as `<name>.o`.
+pub fn boot_archive(arch: &Arch) -> Result<Vec<u8>, String> {
+    let built = build(arch)?;
+    let mut members = Vec::new();
+    for (path, object) in &built.objects {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let data = std::fs::read(object).map_err(|e| format!("{}: {e}", object.display()))?;
+        members.push(crate::initramfs::Member::file(name, data));
+    }
+    Ok(crate::initramfs::archive(&members, 0))
 }
 
 #[cfg(test)]

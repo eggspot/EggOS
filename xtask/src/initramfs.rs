@@ -56,6 +56,11 @@ impl Member {
             link_to: None,
         }
     }
+
+    /// A regular file named `name` holding `data`.
+    pub fn file(name: &str, data: Vec<u8>) -> Self {
+        Self::new(name, FILE_MODE, data)
+    }
 }
 
 /// Writes the archive of `initramfs/` and `extra` (each a path in the archive and what it

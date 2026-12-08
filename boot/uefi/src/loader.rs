@@ -16,6 +16,7 @@ const MACHINE: u16 = elf::MACHINE_AARCH64;
 
 const KERNEL_PATH: [u16; 32] = utf16("\\EGGOS\\KERNEL.ELF");
 const COMMAND_LINE_PATH: [u16; 32] = utf16("\\EGGOS\\CMDLINE.TXT");
+const MODULES_PATH: [u16; 32] = utf16("\\EGGOS\\MODULES.CPIO");
 #[cfg(target_arch = "x86_64")]
 const LOADER_PATH: [u16; 32] = utf16("\\EFI\\BOOT\\BOOTX64.EFI");
 #[cfg(target_arch = "aarch64")]
@@ -673,6 +674,9 @@ fn start(firmware: &Firmware) -> Result<core::convert::Infallible, &'static str>
     let command_line = beside("CMDLINE.TXT")
         .or_else(|| read_file(firmware, root, &COMMAND_LINE_PATH).ok())
         .unwrap_or_default();
+    let driver_modules = beside("MODULES.CPIO")
+        .or_else(|| read_file(firmware, root, &MODULES_PATH).ok())
+        .unwrap_or_default();
     let loader_file = own_path
         .and_then(|own| read_file(firmware, root, &own).ok())
         .or_else(|| read_file(firmware, root, &LOADER_PATH).ok())
@@ -716,6 +720,8 @@ fn start(firmware: &Firmware) -> Result<core::convert::Infallible, &'static str>
     data.handoff.kernel_file_bytes = kernel_file.len() as u64;
     data.handoff.loader_file = loader_file.as_ptr() as u64;
     data.handoff.loader_file_bytes = loader_file.len() as u64;
+    data.handoff.driver_modules = driver_modules.as_ptr() as u64;
+    data.handoff.driver_modules_bytes = driver_modules.len() as u64;
 
     print("EggOS: starting the kernel\n");
     let mut map = RawMemoryMap::allocate(firmware)?;
@@ -736,7 +742,7 @@ fn start(firmware: &Firmware) -> Result<core::convert::Infallible, &'static str>
         }
     }
     writer.mark(data.start, data.end, memory_kind::BOOT_DATA);
-    for file in [kernel_file, loader_file] {
+    for file in [kernel_file, loader_file, driver_modules] {
         if !file.is_empty() {
             let start = placement::page_floor(file.as_ptr() as u64);
             let end =

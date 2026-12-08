@@ -1214,6 +1214,7 @@ mod tests {
 pub const BOOT_FILE: &str = "/proc/driver/boot";
 pub const BOOT_KERNEL_FILE: &str = "/proc/driver/boot-kernel";
 pub const BOOT_LOADER_FILE: &str = "/proc/driver/boot-loader";
+pub const BOOT_MODULES_FILE: &str = "/proc/driver/boot-modules";
 /// The EFI system partition an installation gets.
 pub const SYSTEM_PARTITION_BYTES: u64 = 256 << 20;
 /// The smallest disk EggOS installs on.
@@ -1231,6 +1232,9 @@ pub struct BootFiles {
     pub loader: Vec<u8>,
     pub kernel: Vec<u8>,
     pub loader_name: &'static str,
+    /// The driver modules the machine uses, written as `EGGOS/MODULES.CPIO` (#221); `None` when
+    /// it uses none.
+    pub modules: Option<Vec<u8>>,
 }
 
 fn size_named(text: &str, name: &str) -> Option<usize> {
@@ -1287,11 +1291,16 @@ pub fn boot_files(disks: &mut (impl WholeDisks + ?Sized)) -> Result<BootFiles, S
     let loader_bytes = size_named(text, "loader").ok_or(StorageError::NoBootFiles)?;
     let loader = read_whole(disks, BOOT_LOADER_FILE, loader_bytes)?;
     let kernel = read_whole(disks, BOOT_KERNEL_FILE, kernel_bytes)?;
+    let modules = match size_named(text, "modules") {
+        Some(bytes) => Some(read_whole(disks, BOOT_MODULES_FILE, bytes)?),
+        None => None,
+    };
     let loader_name = loader_name_of(&loader).ok_or(StorageError::NoBootFiles)?;
     Ok(BootFiles {
         loader,
         kernel,
         loader_name,
+        modules,
     })
 }
 
@@ -1841,13 +1850,14 @@ pub fn install_beside(
     );
     let kernel_path = format!("{SHARED_BOOT_FOLDER}/KERNEL.ELF");
     let command_line_path = format!("{SHARED_BOOT_FOLDER}/CMDLINE.TXT");
+    let modules_path = format!("{SHARED_BOOT_FOLDER}/MODULES.CPIO");
     let command_line = format!("eggos.data={}\n", guid_text(&unique));
     let fallback_path = format!("EFI/BOOT/{}", files.loader_name);
     let fallback = eggos_fat32::File {
         path: &fallback_path,
         bytes: &files.loader,
     };
-    let shared_files = [
+    let mut shared_files = alloc::vec![
         eggos_fat32::File {
             path: &loader_path,
             bytes: &files.loader,
@@ -1861,6 +1871,12 @@ pub fn install_beside(
             bytes: command_line.as_bytes(),
         },
     ];
+    if let Some(modules) = &files.modules {
+        shared_files.push(eggos_fat32::File {
+            path: &modules_path,
+            bytes: modules,
+        });
+    }
     let shared = match system_partition {
         Some(partition) => match write_shared_boot_files(disks, line.device, partition, &shared_files, fallback) {
             Ok(()) => true,
@@ -1940,7 +1956,7 @@ fn write_installation(
         .write_at(handle, backup_header * 512, &header_block)
         .map_err(StorageError::of)?;
     let loader_path = format!("EFI/BOOT/{}", files.loader_name);
-    let volume_files = [
+    let mut volume_files = alloc::vec![
         eggos_fat32::File {
             path: &loader_path,
             bytes: &files.loader,
@@ -1950,6 +1966,12 @@ fn write_installation(
             bytes: &files.kernel,
         },
     ];
+    if let Some(modules) = &files.modules {
+        volume_files.push(eggos_fat32::File {
+            path: "EGGOS/MODULES.CPIO",
+            bytes: modules,
+        });
+    }
     let sectors =
         u32::try_from(system_last - system_first + 1).map_err(|_| StorageError::TooSmall)?;
     let hidden = u32::try_from(system_first).unwrap_or(u32::MAX);
@@ -2200,6 +2222,7 @@ mod install_tests {
             loader: b"EggOS loader".to_vec(),
             kernel: b"EggOS kernel".to_vec(),
             loader_name: "BOOTX64.EFI",
+            modules: Some(b"EggOS driver modules".to_vec()),
         };
         let installed = install_beside(&mut disks, "/dev/vdb", Some(&system_partition), room, 4096, &files).expect("installed");
         assert_eq!(installed.device, "/dev/vdb");
@@ -2210,6 +2233,7 @@ mod install_tests {
         assert!(holds(b"EGGOSX64EFI"));
         assert!(holds(b"EggOS loader"));
         assert!(holds(b"another system's loader"));
+        assert!(holds(b"EggOS driver modules"));
         assert!(holds(format!("eggos.data={}", guid_text(&installed.partition)).as_bytes()));
         assert_eq!(image[(room_first * SECTOR_BYTES) as usize], 0);
         let at = (places[0] * SECTOR_BYTES) as usize;
@@ -2231,6 +2255,7 @@ mod install_tests {
             loader: b"EggOS loader".to_vec(),
             kernel: b"EggOS kernel".to_vec(),
             loader_name: "BOOTX64.EFI",
+            modules: None,
         };
         let room = FreeRun {
             first_sector: 4096,

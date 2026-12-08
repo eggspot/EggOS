@@ -130,6 +130,7 @@ const OVERCOMMIT_MEMORY: u64 = 35;
 const DRIVER_POINTERS: u64 = 36;
 const DRIVER_SOUND: u64 = 37;
 const DRIVER_MODULES: u64 = 38;
+const DRIVER_BOOT_MODULES: u64 = 39;
 
 const SYS_EGGOS: u64 = 23;
 
@@ -160,10 +161,11 @@ const NET_FILES: [(&[u8], u64); 4] = [
     (b"route", NET_ROUTE),
 ];
 
-const DRIVER_FILES: [(&[u8], u64); 12] = [
+const DRIVER_FILES: [(&[u8], u64); 13] = [
     (b"boot", DRIVER_BOOT),
     (b"boot-kernel", DRIVER_BOOT_KERNEL),
     (b"boot-loader", DRIVER_BOOT_LOADER),
+    (b"boot-modules", DRIVER_BOOT_MODULES),
     (b"devices", DRIVER_DEVICES),
     (b"disks", DRIVER_DISKS),
     (b"display", DRIVER_DISPLAY),
@@ -175,10 +177,11 @@ const DRIVER_FILES: [(&[u8], u64); 12] = [
     (b"wifi", DRIVER_WIFI),
 ];
 
-const DRIVER_FILES_WITHOUT_CLOCK: [(&[u8], u64); 11] = [
+const DRIVER_FILES_WITHOUT_CLOCK: [(&[u8], u64); 12] = [
     (b"boot", DRIVER_BOOT),
     (b"boot-kernel", DRIVER_BOOT_KERNEL),
     (b"boot-loader", DRIVER_BOOT_LOADER),
+    (b"boot-modules", DRIVER_BOOT_MODULES),
     (b"devices", DRIVER_DEVICES),
     (b"disks", DRIVER_DISKS),
     (b"display", DRIVER_DISPLAY),
@@ -1288,6 +1291,7 @@ impl<P: Platform> FileSystem for Proc<P> {
             OVERCOMMIT_MEMORY => line(b"0"),
             DRIVER_BOOT_KERNEL => boot_file_bytes::<P>(eggos_hal::handoff::BootFile::Kernel),
             DRIVER_BOOT_LOADER => boot_file_bytes::<P>(eggos_hal::handoff::BootFile::Loader),
+            DRIVER_BOOT_MODULES => crate::devices::modules::kept_archive::<P>(),
             DRIVER_RTC => match crate::wall_clock::read_clock::<P>() {
                 Some((_, Ok(nanoseconds))) => driver_rtc(nanoseconds / 1_000_000_000),
                 _ => return Err(StorageError),
@@ -1403,6 +1407,9 @@ fn boot_text<P: Platform>() -> Option<Vec<u8>> {
             text.extend_from_slice(&digits[at..]);
             text.push(b'\n');
         }
+    }
+    if let Some(archive) = crate::devices::modules::kept_archive::<P>() {
+        text.extend_from_slice(alloc::format!("modules {}\n", archive.len()).as_bytes());
     }
     Some(text)
 }

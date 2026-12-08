@@ -1444,7 +1444,7 @@ fn boot_tests(arch: &Arch) -> Result<(), String> {
     qemu::text_editor::check(arch, &kernel)?;
     qemu::terminals::check(arch, &kernel)?;
     qemu::reboot::check(arch, &kernel)?;
-    qemu::driver_modules::check(arch, &kernel)?;
+    qemu::driver_modules::check(arch, &build_kernel_with_layers(arch)?)?;
     qemu::network::check(arch, &build_network_test_kernel(arch)?)?;
     qemu::agent_network::check(arch, &kernel)?;
     qemu::https::check(arch, &kernel)?;
@@ -1962,12 +1962,14 @@ fn initramfs_with(
     let wayland_server = build_runtime_program(arch, "eggos-eggway")?;
     let session_bus = build_runtime_program(arch, "eggos-dbus")?;
     let sound_server = build_runtime_program(arch, "eggos-soundd")?;
-    let modules = driver_modules::build(arch)?;
-    let module_files: Vec<(String, String)> = modules
-        .objects
-        .iter()
-        .map(|(path, host)| (path.clone(), host.to_string_lossy().to_string()))
-        .collect();
+    let module_files: Vec<(String, String)> = match layers {
+        Layers::Embedded => driver_modules::build(arch)?
+            .objects
+            .iter()
+            .map(|(path, host)| (path.clone(), host.to_string_lossy().to_string()))
+            .collect(),
+        Layers::LinkedToComponents => Vec::new(),
+    };
     let mut embedded = Vec::new();
     if layers == Layers::Embedded {
         embedded.push((

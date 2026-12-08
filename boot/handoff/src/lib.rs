@@ -174,10 +174,16 @@ pub struct Handoff {
     /// ([`KERNEL_DIRECT_MAP_OFFSET`]) with `SetVirtualAddressMap`, so the kernel may call them
     /// (D781); 0 otherwise.
     pub uefi_runtime_mapped: u64,
+    /// The driver modules the loader read from the boot partition (`MODULES.CPIO`, a `newc`
+    /// archive of `<name>.o` objects, #221): physical address and length, 0 for none.
+    pub driver_modules: u64,
+    pub driver_modules_bytes: u64,
 }
 
 /// Bytes of a [`Handoff`].
 pub const HANDOFF_BYTES: usize = core::mem::size_of::<Handoff>();
+/// Bytes of a [`Handoff`] as loaders wrote it before it carried the driver modules.
+pub const FIRST_HANDOFF_BYTES: usize = core::mem::offset_of!(Handoff, driver_modules);
 
 impl Handoff {
     /// An empty handoff with the magic, version and length filled in.
@@ -211,6 +217,8 @@ impl Handoff {
             loader_file: 0,
             loader_file_bytes: 0,
             uefi_runtime_mapped: 0,
+            driver_modules: 0,
+            driver_modules_bytes: 0,
         }
     }
 
@@ -221,11 +229,15 @@ impl Handoff {
         }
         // SAFETY: `bytes` holds at least `HANDOFF_BYTES` bytes, every bit pattern is a valid
         // `Handoff` (integers and byte arrays only), and `read_unaligned` takes any alignment.
-        let handoff = unsafe { bytes.as_ptr().cast::<Handoff>().read_unaligned() };
+        let mut handoff = unsafe { bytes.as_ptr().cast::<Handoff>().read_unaligned() };
+        if (handoff.length as usize) < HANDOFF_BYTES {
+            handoff.driver_modules = 0;
+            handoff.driver_modules_bytes = 0;
+        }
         let entries = handoff.memory_map_entries as usize;
         (handoff.magic == MAGIC
             && handoff.version == VERSION
-            && handoff.length as usize >= HANDOFF_BYTES
+            && handoff.length as usize >= FIRST_HANDOFF_BYTES
             && entries <= MAX_MEMORY_RANGES
             && handoff.command_line_length as usize <= MAX_COMMAND_LINE)
             .then_some(handoff)
@@ -493,6 +505,18 @@ mod tests {
         handoff.memory_map_entries = 3;
         let read = Handoff::read(handoff.as_bytes()).unwrap();
         assert_eq!(read, handoff);
+    }
+
+    #[test]
+    fn an_older_loader_s_handoff_reads_with_no_driver_modules() {
+        let mut handoff = Handoff::new();
+        handoff.length = FIRST_HANDOFF_BYTES as u32;
+        handoff.driver_modules = 0x1234_5000;
+        handoff.driver_modules_bytes = 0x2000;
+        let read = Handoff::read(handoff.as_bytes()).unwrap();
+        assert_eq!((read.driver_modules, read.driver_modules_bytes), (0, 0));
+        handoff.length = FIRST_HANDOFF_BYTES as u32 - 8;
+        assert!(Handoff::read(handoff.as_bytes()).is_none());
     }
 
     #[test]

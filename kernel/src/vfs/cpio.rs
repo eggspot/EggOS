@@ -138,6 +138,45 @@ impl<'a> Iterator for Members<'a> {
     }
 }
 
+/// A `newc` archive of regular files, each a path and its data, readable by [`Members`]: the
+/// installer's copy of the driver modules a machine uses (#221).
+pub fn archive_of(files: &[(&str, &[u8])]) -> alloc::vec::Vec<u8> {
+    const REGULAR_FILE: u32 = 0o100_644;
+    let mut bytes = alloc::vec::Vec::new();
+    let trailer = ("TRAILER!!!", &[][..]);
+    for (index, &(name, data)) in files.iter().chain([&trailer]).enumerate() {
+        let (inode, mode) = match index < files.len() {
+            true => (index as u32 + 1, REGULAR_FILE),
+            false => (0, 0),
+        };
+        let fields = [
+            inode,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            name.len() as u32 + 1,
+            0,
+        ];
+        bytes.extend_from_slice(b"070701");
+        for field in fields {
+            bytes.extend_from_slice(alloc::format!("{field:08X}").as_bytes());
+        }
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(0);
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        bytes.extend_from_slice(data);
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+    }
+    bytes
+}
+
 fn aligned(offset: usize) -> Option<usize> {
     offset.checked_add(3).map(|end| end & !3)
 }
@@ -215,6 +254,18 @@ pub mod tests {
 
     fn members(archive: &[u8]) -> Result<Vec<Member<'_>>, Error> {
         Members::of(archive).collect()
+    }
+
+    #[test]
+    fn an_archive_of_files_reads_back_as_its_files() {
+        let bytes = archive_of(&[("ethernet.o", b"first"), ("hd-audio.o", b"second!")]);
+        let read = members(&bytes).unwrap();
+        let named: Vec<(&[u8], &[u8])> = read.iter().map(|m| (m.name, m.data)).collect();
+        assert_eq!(
+            named,
+            [(&b"ethernet.o"[..], &b"first"[..]), (b"hd-audio.o", b"second!")]
+        );
+        assert!(members(&archive_of(&[])).unwrap().is_empty());
     }
 
     #[test]

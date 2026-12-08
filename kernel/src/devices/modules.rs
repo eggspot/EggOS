@@ -1308,22 +1308,56 @@ fn loaded(name: &str) -> Option<&'static abi::Module> {
 
 /// The module's object at `/usr/lib/eggos/modules/<name>.o` in the initramfs embedded in the
 /// kernel, which can be read while the kernel boots.
-fn embedded_object(name: &str) -> Option<&'static [u8]> {
-    let wanted = alloc::format!("{}/{name}.o", &MODULE_FOLDER[1..]);
-    crate::vfs::cpio::Members::of(crate::vfs::initramfs::embedded())
+fn member_named(archive: &'static [u8], wanted: &[u8]) -> Option<&'static [u8]> {
+    crate::vfs::cpio::Members::of(archive)
         .filter_map(Result::ok)
         .find(|member| {
             let path = member.name.strip_prefix(b"./").unwrap_or(member.name);
             let path = path.strip_prefix(b"/").unwrap_or(path);
-            path == wanted.as_bytes()
+            path == wanted
         })
         .map(|member| member.data)
 }
 
-/// Links the modules whose objects are in the embedded initramfs and offers them the unbound
-/// devices they take, during boot probing with the boot probe at hand: such a module's driver
-/// maps windows and takes over a display as a built-in one does. The devices whose modules are
-/// not at hand are noted for the thread [`start`] runs once the file systems are mounted.
+/// The object of module `name` at hand while the kernel boots: in the `MODULES.CPIO` the
+/// loader read from the boot partition, or else in the embedded initramfs.
+fn object_at_hand<P: Platform>(name: &str) -> Option<&'static [u8]> {
+    let file = alloc::format!("{name}.o");
+    let from_boot_partition = P::boot_file(eggos_hal::handoff::BootFile::Modules)
+        .and_then(|archive| member_named(archive, file.as_bytes()));
+    from_boot_partition.or_else(|| {
+        let embedded = alloc::format!("{}/{file}", &MODULE_FOLDER[1..]);
+        member_named(crate::vfs::initramfs::embedded(), embedded.as_bytes())
+    })
+}
+
+/// The driver modules this machine uses (linked, or wanted by a device and not yet at hand),
+/// as the `newc` archive an installation keeps as its `MODULES.CPIO` (#221); `None` when it
+/// uses none.
+pub fn kept_archive<P: Platform>() -> Option<Vec<u8>> {
+    let mut names: Vec<&'static str> = LOADED.lock().iter().map(|&(name, _)| name).collect();
+    names.extend(NOTED.lock().wanted.iter().map(|wanted| wanted.module));
+    names.sort_unstable();
+    names.dedup();
+    let files: Vec<(String, &'static [u8])> = names
+        .into_iter()
+        .filter_map(|name| Some((alloc::format!("{name}.o"), object_at_hand::<P>(name)?)))
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    let members: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), *data))
+        .collect();
+    Some(crate::vfs::cpio::archive_of(&members))
+}
+
+/// Links the modules whose objects are at hand (on the boot partition or in the embedded
+/// initramfs) and offers them the unbound devices they take, during boot probing with the boot
+/// probe at hand: such a module's driver maps windows and takes over a display as a built-in
+/// one does. The devices whose modules are not at hand are noted for the thread [`start`] runs
+/// once the file systems are mounted.
 pub(super) fn load_at_boot<P: Platform>(probe: &mut super::BootProbe<'_, P>) {
     if modules().is_none_or(|index| index.is_empty()) {
         return;
@@ -1337,7 +1371,7 @@ pub(super) fn load_at_boot<P: Platform>(probe: &mut super::BootProbe<'_, P>) {
     let host = host::<P>();
     let ticks_per_second = P::clock_frequency();
     for (id, entry) in candidates {
-        let at_hand = embedded_object(entry.name).and_then(|object| {
+        let at_hand = object_at_hand::<P>(entry.name).and_then(|object| {
             if let Some(module) = loaded(entry.name) {
                 return Some(module);
             }
@@ -1658,7 +1692,7 @@ fn offer(
     }
 }
 
-/// The boot self-test of the module check (#221): every module in the embedded initramfs
+/// The boot self-test of the module check (#221): every module at hand while booting
 /// passes its hash check, and a copy with one bit flipped is refused before anything is linked.
 pub fn tampered_objects_are_refused<P: Platform>() -> Result<(), &'static str> {
     let Some(index) = modules() else {
@@ -1666,11 +1700,11 @@ pub fn tampered_objects_are_refused<P: Platform>() -> Result<(), &'static str> {
     };
     let host = host::<P>();
     for entry in index.entries() {
-        let Some(object) = embedded_object(entry.name) else {
+        let Some(object) = object_at_hand::<P>(entry.name) else {
             continue;
         };
         if !hash_matches(&entry, object) {
-            return Err("a module in the initramfs fails its own hash check");
+            return Err("a module at hand fails its own hash check");
         }
         let mut tampered = object.to_vec();
         let middle = tampered.len() / 2;

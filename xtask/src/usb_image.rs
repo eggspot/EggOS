@@ -1,7 +1,8 @@
 //! `cargo xtask usb-image --arch <arch>` (D241): a disk image to write to a USB stick, which a
 //! PC or an AArch64 UEFI machine boots from: a GUID partition table with one EFI system partition
-//! holding EggOS's UEFI loader, the release kernel and an empty command line. EggOS runs from it
-//! with its home in memory, and `disk install` puts it on the machine's own disk.
+//! holding EggOS's UEFI loader, the release kernel, the driver modules and an empty command line.
+//! EggOS runs from it with its home in memory, and `disk install` puts it on the machine's own
+//! disk with the modules its hardware uses.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -48,6 +49,7 @@ pub fn build(arch: &crate::Arch) -> Result<PathBuf, String> {
         std::fs::read(&kernel_path).map_err(|e| format!("{}: {e}", kernel_path.display()))?;
     let loader =
         std::fs::read(&loader_path).map_err(|e| format!("{}: {e}", loader_path.display()))?;
+    let modules = crate::driver_modules::boot_archive(arch)?;
     let version = env!("CARGO_PKG_VERSION");
     let output = crate::target_directory()
         .join("image")
@@ -107,6 +109,10 @@ pub fn build(arch: &crate::Arch) -> Result<PathBuf, String> {
         eggos_fat32::File {
             path: "EGGOS/CMDLINE.TXT",
             bytes: b"\n",
+        },
+        eggos_fat32::File {
+            path: "EGGOS/MODULES.CPIO",
+            bytes: &modules,
         },
     ];
     let volume_sectors =

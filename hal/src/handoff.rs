@@ -78,6 +78,8 @@ pub enum BootFile {
     Kernel,
     /// `\EFI\BOOT\BOOTX64.EFI` or `BOOTAA64.EFI`.
     Loader,
+    /// `\EGGOS\MODULES.CPIO`: the driver modules, a `newc` archive of `<name>.o` objects.
+    Modules,
 }
 
 const MAX_BOOT_FILE_BYTES: u64 = 256 << 20;
@@ -88,6 +90,7 @@ pub fn file<P: Platform>(handoff: &Handoff, file: BootFile) -> Option<&'static [
     let (address, length) = match file {
         BootFile::Kernel => (handoff.kernel_file, handoff.kernel_file_bytes),
         BootFile::Loader => (handoff.loader_file, handoff.loader_file_bytes),
+        BootFile::Modules => (handoff.driver_modules, handoff.driver_modules_bytes),
     };
     if address == 0 || length == 0 || length > MAX_BOOT_FILE_BYTES {
         return None;
