@@ -9,7 +9,8 @@
 //! at the screen's own mode. The DE2 mixer that feeds HDMI (the H3's and H5's first, the A64's
 //! second) is lit on HDMI at the screen's own mode when a screen answers; every mixer shows the
 //! pointer on its video channel. An MSM8996's MDP5 whose other interfaces are idle is lit on
-//! HDMI at the screen's own mode, split across two layer mixers when one does not reach.
+//! HDMI at the screen's own mode, split across two layer mixers when one does not reach. The
+//! DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over the same way (#199).
 
 use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
@@ -23,6 +24,7 @@ use eggos_drivers::gpu::allwinner_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::qualcomm_display::Msm8996Hdmi;
+use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
@@ -467,6 +469,56 @@ fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
     let engine = Mdp5Engine {
         mdp,
         scanout: lit.scanout(),
+    };
+    crate::display::flipping::take_over(probe, engine, plane, true)
+}
+
+pub static QUALCOMM_DPU_DRIVER: DriverDescriptor = DriverDescriptor {
+    name: "qualcomm-dpu",
+    pass: ProbePass::Device,
+    matches: &[
+        Match::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[0]),
+        Match::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[1]),
+        Match::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[2]),
+        Match::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[3]),
+        Match::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[4]),
+        Match::Compatible(qualcomm_dpu::LATER_COMPATIBLE[0]),
+        Match::Compatible(qualcomm_dpu::LATER_COMPATIBLE[1]),
+        Match::Compatible(qualcomm_dpu::LATER_COMPATIBLE[2]),
+        Match::Compatible(qualcomm_dpu::LATER_COMPATIBLE[3]),
+        Match::Compatible(qualcomm_dpu::LATER_COMPATIBLE[4]),
+        Match::Compatible(qualcomm_dpu::LATER_COMPATIBLE[5]),
+        Match::Compatible(qualcomm_dpu::LATER_COMPATIBLE[6]),
+    ],
+    probe: probe_qualcomm_dpu,
+};
+
+struct DpuEngine {
+    dpu: Dpu<Mmio>,
+    scanout: qualcomm_dpu::Scanout,
+}
+
+impl FlipEngine for DpuEngine {
+    fn flip(&mut self, address: u64) {
+        self.dpu.flip(self.scanout, address);
+    }
+
+    fn flipped(&mut self) -> bool {
+        self.dpu.flipped(self.scanout)
+    }
+}
+
+fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
+    let generation = Generation::of_compatible(first_compatible(probe, id))
+        .ok_or(ProbeError::Refused("not a DPU this driver knows"))?;
+    let dpu = Dpu::new(registers(probe, id)?, generation);
+    let lit = dpu
+        .lit_pipe()
+        .ok_or(ProbeError::Refused("the firmware lit no 32-bit pipe"))?;
+    let plane = (lit.address, lit.width, lit.height, lit.stride);
+    let engine = DpuEngine {
+        dpu,
+        scanout: lit.scanout,
     };
     crate::display::flipping::take_over(probe, engine, plane, true)
 }

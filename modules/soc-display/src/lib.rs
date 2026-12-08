@@ -9,7 +9,8 @@
 //! DE2 mixer that feeds HDMI is lit on HDMI at the screen's own mode when a screen answers, and
 //! every mixer shows the pointer on its video channel. An MSM8996's MDP5 whose other interfaces
 //! are idle is lit on HDMI at the screen's own mode, split across two layer mixers when one does
-//! not reach.
+//! not reach. The DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over
+//! the same way (#199).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -26,6 +27,7 @@ use eggos_drivers::gpu::allwinner_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::qualcomm_display::Msm8996Hdmi;
+use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
@@ -112,6 +114,10 @@ enum Engine {
         cursor: Option<abi::DmaBlock>,
         screen: Option<MixerScreen>,
     },
+    Dpu {
+        dpu: Dpu<Mmio>,
+        scanout: qualcomm_dpu::Scanout,
+    },
     Mdp5 {
         mdp: Mdp5<Mmio>,
         scanout: Scanout,
@@ -151,6 +157,7 @@ extern "C" fn flip(context: usize, address: u64) {
         Engine::Vop2 { vop, .. } => vop.flip(address),
         Engine::Mixer { mixer, channel, .. } => mixer.flip(*channel, address),
         Engine::Mdp5 { mdp, scanout, .. } => mdp.flip(*scanout, address),
+        Engine::Dpu { dpu, scanout } => dpu.flip(*scanout, address),
     }
 }
 
@@ -160,6 +167,7 @@ extern "C" fn flipped(context: usize) -> bool {
         Engine::Vop2 { vop, .. } => vop.flipped(),
         Engine::Mixer { mixer, .. } => mixer.flipped(),
         Engine::Mdp5 { mdp, scanout, .. } => mdp.flipped(*scanout),
+        Engine::Dpu { dpu, scanout } => dpu.flipped(*scanout),
     }
 }
 
@@ -564,6 +572,16 @@ fn found(
             mdp,
             scanout: lit.scanout(),
             screen: None,
+        };
+        return Ok((engine, plane, true, false));
+    }
+    if let Some(generation) = Generation::of_compatible(identifier) {
+        let dpu = Dpu::new(regs, generation);
+        let lit = dpu.lit_pipe().ok_or("the firmware lit no 32-bit pipe")?;
+        let plane = (lit.address, lit.width, lit.height, lit.stride);
+        let engine = Engine::Dpu {
+            dpu,
+            scanout: lit.scanout,
         };
         return Ok((engine, plane, true, false));
     }

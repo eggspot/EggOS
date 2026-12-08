@@ -7,7 +7,7 @@ pub mod allwinner_hdmi_phy;
 pub mod allwinner_tcon;
 
 /// The devices the `soc-display` driver module takes (#221): Rockchip's VOP and VOP2,
-/// Allwinner's DE2 mixers and Qualcomm's MDP5.
+/// Allwinner's DE2 mixers and Qualcomm's MDP5 and DPU.
 pub const SOC_DISPLAY_MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] = &[
     crate::module::index::ModuleMatch::Compatible(rockchip_vop::COMPATIBLE[0]),
     crate::module::index::ModuleMatch::Compatible(rockchip_vop::COMPATIBLE[1]),
@@ -18,6 +18,18 @@ pub const SOC_DISPLAY_MODULE_MATCHES: &[crate::module::index::ModuleMatch<'stati
     crate::module::index::ModuleMatch::Compatible(allwinner_de2::COMPATIBLE[1]),
     crate::module::index::ModuleMatch::Compatible(allwinner_de2::COMPATIBLE[2]),
     crate::module::index::ModuleMatch::Compatible(qualcomm_mdp5::COMPATIBLE),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[0]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[1]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[2]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[3]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::EARLY_COMPATIBLE[4]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::LATER_COMPATIBLE[0]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::LATER_COMPATIBLE[1]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::LATER_COMPATIBLE[2]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::LATER_COMPATIBLE[3]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::LATER_COMPATIBLE[4]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::LATER_COMPATIBLE[5]),
+    crate::module::index::ModuleMatch::Compatible(qualcomm_dpu::LATER_COMPATIBLE[6]),
 ];
 pub mod amd_atom;
 pub mod amd_atom_interpreter;
@@ -47,6 +59,7 @@ pub mod nvidia_gsp_boot;
 pub mod nvidia_gsp_display;
 pub mod nvidia_gsp_queue;
 pub mod qualcomm_display;
+pub mod qualcomm_dpu;
 pub mod qualcomm_hdmi;
 pub mod qualcomm_hdmi_phy;
 pub mod qualcomm_mdp5;

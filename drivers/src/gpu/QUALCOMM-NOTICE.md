@@ -1,4 +1,4 @@
-# Notices for Qualcomm's MDP5 and HDMI (`drivers/src/gpu/qualcomm_*.rs`)
+# Notices for Qualcomm's MDP5, DPU and HDMI (`drivers/src/gpu/qualcomm_*.rs`)
 
 The MDP5 source pipes' registers, the flush bits of control path 0 and the two block layouts
 (`qualcomm_mdp5.rs`, D549) are taken from Qualcomm's Little Kernel bootloader as kept in
@@ -16,6 +16,9 @@ learned from Linux's `drivers/gpu/drm/msm/` (`disp/mdp5/mdp5_cfg.c`, `mdp5_ctl.c
 `registers/display/mdp5.xml`, `mdp_common.xml` and `hdmi.xml`) and
 `drivers/clk/qcom/mmcc-msm8996.c` (GPL-2.0, read as facts about the hardware; nothing is copied).
 The PHY's drive levels and fixed PLL values are the hardware's register values.
+The DPU's pipe, control-path and layer-mixer layout and blend-stage fields (`qualcomm_dpu.rs`,
+#199) were learned the same way from Linux's `disp/dpu1/` (`dpu_hw_ctl.c`, `dpu_hw_sspp.c` and
+the catalogs `dpu_4_0_sdm845.h` to `dpu_9_2_x1e80100.h`).
 
 ## Qualcomm Little Kernel
 

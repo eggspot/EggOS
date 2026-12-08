@@ -372,6 +372,8 @@ pub const BUILTIN: &[&DriverDescriptor] = &[
     &soc_display::ALLWINNER_DISPLAY_DRIVER,
     #[cfg(any(test, feature = "soc-display"))]
     &soc_display::QUALCOMM_DISPLAY_DRIVER,
+    #[cfg(any(test, feature = "soc-display"))]
+    &soc_display::QUALCOMM_DPU_DRIVER,
     #[cfg(any(test, feature = "vendor-gpus"))]
     &vendor_gpus::NVIDIA_DISPLAY_DRIVER,
     #[cfg(any(test, feature = "intel-display"))]
