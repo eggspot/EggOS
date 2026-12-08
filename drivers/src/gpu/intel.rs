@@ -93,6 +93,14 @@ pub const SURFACE_ALIGNMENT: u64 = 256 * 1024;
 pub const CURSOR_SIDE: u32 = 64;
 /// The bytes of the cursor's image.
 pub const CURSOR_BYTES: usize = (CURSOR_SIDE * CURSOR_SIDE * 4) as usize;
+
+/// The devices the `intel-display` driver module takes (#221): display controllers (PCI class
+/// 03h, subclass 00h); the module takes Intel's and refuses the others.
+pub const MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] =
+    &[crate::module::index::ModuleMatch::PciClass {
+        class: 0x03,
+        subclass: 0x00,
+    }];
 /// How many pipes the engine may have.
 pub const MAX_PIPES: usize = 4;
 /// The PCI configuration register holding the graphics memory controls (`GGC`).

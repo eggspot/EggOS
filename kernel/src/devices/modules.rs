@@ -228,6 +228,14 @@ extern "C" fn host_dma_allocate(bytes: usize, block: *mut abi::DmaBlock) -> bool
     true
 }
 
+extern "C" fn host_write_back(at: *const u8, bytes: usize) {
+    if at.is_null() {
+        return;
+    }
+    // SAFETY: a module passes `bytes` of its own memory at `at` for the call.
+    unsafe { eggos_hal::cache::write_back_for_device(at, bytes) };
+}
+
 extern "C" fn host_ticks() -> u64 {
     SERVICES
         .lock()
@@ -389,6 +397,7 @@ struct ProbeContext<'a> {
     started: u64,
     ticks_per_millisecond: u64,
     probe: Option<&'a mut dyn super::Probe>,
+    device: DeviceId,
 }
 
 fn context_of<'a>(context: usize) -> &'a mut ProbeContext<'a> {
@@ -566,6 +575,193 @@ extern "C" fn probe_install_framebuffer_display(
     }
 }
 
+static DISPLAY_EVENTS: super::interrupts::DeviceEvents = super::interrupts::DeviceEvents::new();
+static DISPLAY_INTERRUPTING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static DISPLAY_FIRMWARE: SpinLock<Option<String>> = SpinLock::new(None);
+
+extern "C" fn probe_connect_display_interrupt(context: usize) -> bool {
+    let context = context_of(context);
+    let Some(probe) = context.probe.as_deref_mut() else {
+        return false;
+    };
+    let connected =
+        super::message_interrupts::connect(probe, context.device, &DISPLAY_EVENTS).is_ok();
+    DISPLAY_INTERRUPTING.store(connected, core::sync::atomic::Ordering::Release);
+    connected
+}
+
+extern "C" fn deadline_keep_waiting(deadline: usize) -> bool {
+    // SAFETY: `deadline` is the `Deadline` the flush below passes for the call, alive during it.
+    let deadline = unsafe { &mut *(deadline as *mut super::Deadline) };
+    deadline.keep_waiting()
+}
+
+/// A display a module drives whole, as the kernel's display.
+struct ModuleScanout {
+    port: abi::ScanoutPort,
+    draws_pointer: bool,
+    events: Option<&'static super::interrupts::DeviceEvents>,
+    rects: Vec<abi::Rect>,
+}
+
+// SAFETY: the port's context is the module's display, which the display's lock alone uses.
+unsafe impl Send for ModuleScanout {}
+
+fn flushed(answer: i64) -> Result<usize, &'static str> {
+    usize::try_from(answer).map_err(|_| "the display did not take the last frame in time")
+}
+
+impl ModuleScanout {
+    fn take_rects(&mut self, rects: &[crate::display::Rect]) {
+        self.rects.clear();
+        self.rects.extend(rects.iter().map(|rect| abi::Rect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }));
+    }
+}
+
+impl crate::display::Scanout for ModuleScanout {
+    fn mode(&self) -> Mode {
+        let (mut width, mut height) = (0u32, 0u32);
+        (self.port.mode)(self.port.context, &mut width, &mut height);
+        Mode::new(width, height)
+    }
+
+    fn pixels(&mut self) -> &mut [u32] {
+        let mode = crate::display::Scanout::mode(self);
+        let count = mode.width as usize * mode.height as usize;
+        let pixels = (self.port.pixels)(self.port.context);
+        if pixels.is_null() {
+            return &mut [];
+        }
+        // SAFETY: the module's frame holds the mode's pixels; `&mut self` makes the borrow unique.
+        unsafe { core::slice::from_raw_parts_mut(pixels, count) }
+    }
+
+    fn flush(
+        &mut self,
+        rects: &[crate::display::Rect],
+        deadline: &mut super::Deadline,
+    ) -> Result<usize, &'static str> {
+        self.take_rects(rects);
+        let answer = (self.port.flush)(
+            self.port.context,
+            self.rects.as_ptr(),
+            self.rects.len(),
+            deadline_keep_waiting,
+            deadline as *mut super::Deadline as usize,
+        );
+        flushed(answer)
+    }
+
+    fn flush_events(&self) -> Option<&'static super::interrupts::DeviceEvents> {
+        self.events
+    }
+
+    fn start_flush(&mut self, rects: &[crate::display::Rect]) -> Result<usize, &'static str> {
+        self.take_rects(rects);
+        let answer =
+            (self.port.start_flush)(self.port.context, self.rects.as_ptr(), self.rects.len());
+        flushed(answer)
+    }
+
+    fn finish_flush(&mut self) -> Result<Option<usize>, &'static str> {
+        match (self.port.finish_flush)(self.port.context) {
+            abi::FLUSH_PENDING => Ok(None),
+            answer => flushed(answer).map(Some),
+        }
+    }
+
+    fn sinks(&self) -> String {
+        let mut text = alloc::vec![0u8; 1024];
+        let written = (self.port.sinks)(self.port.context, text.as_mut_ptr(), text.len());
+        text.truncate(written.min(1024));
+        String::from_utf8(text).unwrap_or_default()
+    }
+
+    fn load_firmware(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        match (self.port.load_firmware)(self.port.context, bytes.as_ptr(), bytes.len()) {
+            true => Ok(()),
+            false => Err("not display firmware for this device"),
+        }
+    }
+
+    fn draws_pointer(&self) -> bool {
+        self.draws_pointer
+    }
+
+    fn pointer_image(&mut self) -> Option<&mut [u32]> {
+        let image = (self.port.pointer_image)(self.port.context);
+        if image.is_null() {
+            return None;
+        }
+        let side = eggos_drivers::desktop::CURSOR_SIDE as usize;
+        // SAFETY: a module's pointer image holds 64 by 64 pixels for good; the borrow is unique.
+        Some(unsafe { core::slice::from_raw_parts_mut(image, side * side) })
+    }
+
+    fn show_pointer(
+        &mut self,
+        hotspot: (u32, u32),
+        at: (u32, u32),
+        _deadline: &mut super::Deadline,
+    ) -> Result<(), &'static str> {
+        match (self.port.show_pointer)(self.port.context, hotspot.0, hotspot.1, at.0, at.1) {
+            true => Ok(()),
+            false => Err("the display could not show the pointer"),
+        }
+    }
+
+    fn move_pointer(
+        &mut self,
+        at: (u32, u32),
+        _deadline: &mut super::Deadline,
+    ) -> Result<(), &'static str> {
+        match (self.port.move_pointer)(self.port.context, at.0, at.1) {
+            true => Ok(()),
+            false => Err("the display could not move the pointer"),
+        }
+    }
+
+    fn hide_pointer(&mut self, _deadline: &mut super::Deadline) -> Result<(), &'static str> {
+        match (self.port.hide_pointer)(self.port.context) {
+            true => Ok(()),
+            false => Err("the display could not hide the pointer"),
+        }
+    }
+}
+
+extern "C" fn probe_install_scanout(context: usize, port: *const abi::ScanoutPort) -> abi::Outcome {
+    let context = context_of(context);
+    if context.probe.is_none() {
+        return abi::Outcome::refused("a display is taken over only while the kernel boots");
+    }
+    if port.is_null() {
+        return abi::Outcome::refused("no display");
+    }
+    // SAFETY: the module passes a port valid for the call; it is copied.
+    let port = unsafe { *port };
+    let firmware = abi::text(&port.firmware);
+    if !firmware.is_empty() {
+        *DISPLAY_FIRMWARE.lock() = Some(String::from(firmware));
+    }
+    let interrupting = DISPLAY_INTERRUPTING.load(core::sync::atomic::Ordering::Acquire);
+    let scanout = ModuleScanout {
+        port,
+        draws_pointer: !(port.pointer_image)(port.context).is_null(),
+        events: interrupting.then_some(&DISPLAY_EVENTS),
+        rects: Vec::new(),
+    };
+    match crate::display::install(scanout) {
+        Ok(()) => abi::Outcome::bound(),
+        Err(_) => abi::Outcome::refused("a display is already in use"),
+    }
+}
+
 static HOST: SpinLock<Option<&'static Host>> = SpinLock::new(None);
 
 /// The kernel's services to modules, made once.
@@ -589,6 +785,7 @@ fn host<P: Platform>() -> &'static Host {
         ticks_per_second: P::clock_frequency(),
         install_network: host_install_network,
         install_sound: host_install_sound,
+        write_back: host_write_back,
         direct_map_offset: FRAMES
             .lock()
             .as_ref()
@@ -662,7 +859,7 @@ pub(super) fn load_at_boot<P: Platform>(probe: &mut super::BootProbe<'_, P>) {
             offer_node(
                 module,
                 host,
-                &node,
+                (id, &node),
                 [0; abi::MOST_REGIONS],
                 ticks_per_second,
                 Some(boot),
@@ -680,6 +877,18 @@ pub(super) fn load_at_boot<P: Platform>(probe: &mut super::BootProbe<'_, P>) {
 /// Starts the thread that loads the wanted modules once the file systems are mounted; whether
 /// any module is wanted.
 pub fn start<P: Platform>() -> bool {
+    let firmware = DISPLAY_FIRMWARE.lock().take();
+    if let Some(path) = firmware {
+        let _ = crate::thread::spawn::<P, _>(move || {
+            let bytes = loop {
+                if let Some(bytes) = super::read_firmware(&path, LARGEST_MODULE) {
+                    break bytes;
+                }
+                crate::thread::sleep::<P>(FILE_RETRY);
+            };
+            let _ = crate::display::load_firmware(&bytes);
+        });
+    }
     if NOTED.lock().wanted.is_empty() {
         return false;
     }
@@ -834,7 +1043,7 @@ fn device_of(node: &DeviceNode, mapped: &[usize; abi::MOST_REGIONS]) -> abi::Dev
 fn offer_node(
     module: &'static abi::Module,
     host: &'static Host,
-    node: &DeviceNode,
+    (id, node): (DeviceId, &DeviceNode),
     mapped: [usize; abi::MOST_REGIONS],
     ticks_per_second: u64,
     probe: Option<&mut dyn super::Probe>,
@@ -846,15 +1055,15 @@ fn offer_node(
                 *slot = probe.map_window(region).unwrap_or(0);
             }
         }
-        return offer_with(module, host, node, mapped, ticks_per_second, Some(probe));
+        return offer_with(module, host, (id, node), mapped, ticks_per_second, Some(probe));
     }
-    offer_with(module, host, node, mapped, ticks_per_second, None)
+    offer_with(module, host, (id, node), mapped, ticks_per_second, None)
 }
 
 fn offer_with(
     module: &'static abi::Module,
     host: &'static Host,
-    node: &DeviceNode,
+    (id, node): (DeviceId, &DeviceNode),
     mapped: [usize; abi::MOST_REGIONS],
     ticks_per_second: u64,
     probe: Option<&mut dyn super::Probe>,
@@ -870,6 +1079,7 @@ fn offer_with(
         started: host_ticks(),
         ticks_per_millisecond: (ticks_per_second / 1000).max(1),
         probe,
+        device: id,
     };
     let calls = abi::ProbeCalls {
         context: &mut context as *mut ProbeContext<'_> as usize,
@@ -881,6 +1091,8 @@ fn offer_with(
         map_write_combining: probe_map_write_combining,
         device_tree: probe_device_tree,
         install_framebuffer_display: probe_install_framebuffer_display,
+        connect_display_interrupt: probe_connect_display_interrupt,
+        install_scanout: probe_install_scanout,
     };
     let mut binding = Binding::Unbound;
     *PROBING.lock() = address;
@@ -921,7 +1133,7 @@ fn offer(
     if node.binding != Binding::Unbound {
         return;
     }
-    let binding = offer_node(module, host, &node, mapped, ticks_per_second, None);
+    let binding = offer_node(module, host, (id, &node), mapped, ticks_per_second, None);
     if matches!(binding, Binding::Bound(_)) {
         SERVED.lock().push((id, name));
     }

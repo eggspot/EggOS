@@ -45,6 +45,8 @@ pub struct Host {
     pub install_sound: extern "C" fn(port: *const SoundPort) -> bool,
     /// What the kernel adds to a physical address to reach RAM through its direct map.
     pub direct_map_offset: usize,
+    /// Writes `bytes` at `at` back from the CPU's caches, for a device that does not snoop.
+    pub write_back: extern "C" fn(at: *const u8, bytes: usize),
 }
 
 /// DMA memory: where the CPU reaches it, the device's address of it, and its bytes.
@@ -130,6 +132,60 @@ pub struct ProbeCalls {
     /// Installs as the kernel's display a framebuffer the device shows as it is written:
     /// `width` by `height` pixels of 4 bytes, rows `stride` bytes apart, at `pixels`.
     pub install_framebuffer_display: FramebufferInstall,
+    /// Connects the device's message interrupt to the display's flushes; false without one.
+    pub connect_display_interrupt: extern "C" fn(context: usize) -> bool,
+    /// Installs `port` as the kernel's display.
+    pub install_scanout: extern "C" fn(context: usize, port: *const ScanoutPort) -> Outcome,
+}
+
+/// A rectangle of a frame, in pixels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What a scanout's flush answers past the rectangles it showed: still under way, or failed.
+pub const FLUSH_PENDING: i64 = -1;
+pub const FLUSH_FAILED: i64 = -2;
+/// The bytes of a firmware file's path.
+pub const PATH_BYTES: usize = 96;
+
+/// A display a module drives whole, as the kernel's display uses it; `context` goes back with
+/// each call. Flushes answer the rectangles shown, or [`FLUSH_PENDING`] or [`FLUSH_FAILED`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ScanoutPort {
+    pub context: usize,
+    /// The frame's size now.
+    pub mode: extern "C" fn(context: usize, width: *mut u32, height: *mut u32),
+    /// The frame the kernel draws into: width times height `0x00RRGGBB` pixels.
+    pub pixels: extern "C" fn(context: usize) -> *mut u32,
+    /// Shows `count` rectangles at `rects`, polling while `keep_waiting(deadline)` says so.
+    pub flush: extern "C" fn(
+        context: usize,
+        rects: *const Rect,
+        count: usize,
+        keep_waiting: extern "C" fn(deadline: usize) -> bool,
+        deadline: usize,
+    ) -> i64,
+    /// Starts showing rectangles without waiting, then answers whether the flip finished.
+    pub start_flush: extern "C" fn(context: usize, rects: *const Rect, count: usize) -> i64,
+    pub finish_flush: extern "C" fn(context: usize) -> i64,
+    /// The pointer's image (64 rows of 64 `0xAARRGGBB` pixels), or null when it draws none.
+    pub pointer_image: extern "C" fn(context: usize) -> *mut u32,
+    pub show_pointer: extern "C" fn(context: usize, hot_x: u32, hot_y: u32, x: u32, y: u32) -> bool,
+    pub move_pointer: extern "C" fn(context: usize, x: u32, y: u32) -> bool,
+    pub hide_pointer: extern "C" fn(context: usize) -> bool,
+    /// Takes the firmware file [`Self::firmware`] names.
+    pub load_firmware: extern "C" fn(context: usize, bytes: *const u8, count: usize) -> bool,
+    /// Writes what it found on its outputs, as text, into `out`; how many bytes.
+    pub sinks: extern "C" fn(context: usize, out: *mut u8, capacity: usize) -> usize,
+    /// The firmware file it wants once the file systems are mounted, zero-padded; empty for none.
+    pub firmware: [u8; PATH_BYTES],
 }
 
 /// The call installing a framebuffer display: the context, where the pixels are mapped, the

@@ -41,6 +41,11 @@ const MODULES: &[Module] = &[
         matches: eggos_drivers::apple::DISPLAY_MODULE_MATCHES,
     },
     Module {
+        name: "intel-display",
+        package: "eggos-module-intel-display",
+        matches: eggos_drivers::gpu::intel::MODULE_MATCHES,
+    },
+    Module {
         name: "soc-display",
         package: "eggos-module-soc-display",
         matches: eggos_drivers::gpu::SOC_DISPLAY_MODULE_MATCHES,
