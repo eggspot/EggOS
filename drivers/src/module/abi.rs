@@ -355,7 +355,25 @@ pub struct FlipPort {
     pub stride: u32,
     /// Whether the engine reaches only the first 4 GiB.
     pub below_4_gib: bool,
+    /// When set, the kernel gives the engine two framebuffers of its own of `width` by
+    /// `height`, rows `stride` bytes apart, and calls `light` with the first one's address
+    /// before taking over (`address` is then unused): an engine the module sets a mode on.
+    pub own_buffers: bool,
+    pub light: extern "C" fn(context: usize, address: u64) -> bool,
+    /// The engine's cursor image ([`CURSOR_SIDE_PIXELS`] rows of as many `0xAARRGGBB`
+    /// pixels), null when it has no cursor plane.
+    pub cursor_image: extern "C" fn(context: usize) -> *mut u32,
+    /// Shows the cursor with its top left at (`x`, `y`), moves it there, or hides it
+    /// ([`CURSOR_SHOW`], [`CURSOR_MOVE`], [`CURSOR_HIDE`]).
+    pub cursor: extern "C" fn(context: usize, action: u32, x: i32, y: i32),
 }
+
+/// The side of a flip port's cursor image, in pixels.
+pub const CURSOR_SIDE_PIXELS: u32 = 64;
+/// What a flip port's `cursor` call does.
+pub const CURSOR_SHOW: u32 = 0;
+pub const CURSOR_MOVE: u32 = 1;
+pub const CURSOR_HIDE: u32 = 2;
 
 /// How a probe ended.
 #[repr(C)]

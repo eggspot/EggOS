@@ -19,6 +19,18 @@ pub trait FlipEngine: Send {
     fn flip(&mut self, address: u64);
     /// Whether the engine shows what the last flip named.
     fn flipped(&mut self) -> bool;
+    /// The engine's cursor image, [`eggos_drivers::desktop::CURSOR_SIDE`] rows of as many
+    /// `0xAARRGGBB` pixels, when it has a cursor plane (#197); `None` by default.
+    fn cursor_image(&mut self) -> Option<&mut [u32]> {
+        None
+    }
+    /// Shows the cursor image as it is now with its top left at `at` (which may lie off the
+    /// picture's top or left).
+    fn show_cursor(&mut self, _at: (i32, i32)) {}
+    /// Moves the shown cursor's top left to `at`.
+    fn move_cursor(&mut self, _at: (i32, i32)) {}
+    /// Hides the cursor.
+    fn hide_cursor(&mut self) {}
 }
 
 /// One of the two framebuffers: where the engine reads it, and where the CPU writes it.
@@ -38,6 +50,8 @@ pub struct FlippingScanout<E: FlipEngine> {
     front: usize,
     flipped_once: bool,
     missing: [Vec<Rect>; 2],
+    draws_cursor: bool,
+    hotspot: (u32, u32),
 }
 
 impl<E: FlipEngine> core::fmt::Debug for FlippingScanout<E> {
@@ -52,7 +66,8 @@ impl<E: FlipEngine> FlippingScanout<E> {
     /// The scanout of `engine` showing `mode`, rows `stride` bytes apart, from `buffers[0]`
     /// (the firmware's, shown now) and `buffers[1]`. `None` when the frame's memory is not
     /// free.
-    pub fn new(engine: E, mode: Mode, stride: usize, buffers: [Buffer; 2]) -> Option<Self> {
+    pub fn new(mut engine: E, mode: Mode, stride: usize, buffers: [Buffer; 2]) -> Option<Self> {
+        let draws_cursor = engine.cursor_image().is_some();
         let pixels = mode.width as usize * mode.height as usize;
         let mut frame = Vec::new();
         frame.try_reserve_exact(pixels).ok()?;
@@ -72,6 +87,8 @@ impl<E: FlipEngine> FlippingScanout<E> {
             front: 0,
             flipped_once: false,
             missing: [vec![whole], vec![whole]],
+            draws_cursor,
+            hotspot: (0, 0),
         })
     }
 
@@ -108,6 +125,47 @@ impl<E: FlipEngine> Scanout for FlippingScanout<E> {
         self.mode
     }
 
+    fn draws_pointer(&self) -> bool {
+        self.draws_cursor
+    }
+
+    fn pointer_image(&mut self) -> Option<&mut [u32]> {
+        self.engine.cursor_image()
+    }
+
+    fn show_pointer(
+        &mut self,
+        hotspot: (u32, u32),
+        at: (u32, u32),
+        _deadline: &mut Deadline,
+    ) -> Result<(), &'static str> {
+        self.hotspot = hotspot;
+        let corner = (
+            at.0 as i32 - hotspot.0 as i32,
+            at.1 as i32 - hotspot.1 as i32,
+        );
+        self.engine.show_cursor(corner);
+        Ok(())
+    }
+
+    fn move_pointer(
+        &mut self,
+        at: (u32, u32),
+        _deadline: &mut Deadline,
+    ) -> Result<(), &'static str> {
+        let corner = (
+            at.0 as i32 - self.hotspot.0 as i32,
+            at.1 as i32 - self.hotspot.1 as i32,
+        );
+        self.engine.move_cursor(corner);
+        Ok(())
+    }
+
+    fn hide_pointer(&mut self, _deadline: &mut Deadline) -> Result<(), &'static str> {
+        self.engine.hide_cursor();
+        Ok(())
+    }
+
     fn pixels(&mut self) -> &mut [u32] {
         &mut self.frame
     }
@@ -133,6 +191,39 @@ impl<E: FlipEngine> Scanout for FlippingScanout<E> {
     }
 }
 
+/// A framebuffer of the kernel's own of `bytes`, physically contiguous and mapped
+/// write-combining (#197); `below_4_gib` engines get one in the first 4 GiB or none.
+pub fn own_buffer(
+    probe: &mut dyn Probe,
+    bytes: u64,
+    below_4_gib: bool,
+) -> Result<Buffer, ProbeError> {
+    let region = DmaRegion::allocate_physically_contiguous(bytes as usize)
+        .map_err(|_| ProbeError::Refused("no memory for a framebuffer"))?;
+    let physical = region.physical();
+    if below_4_gib && physical + bytes > FOUR_GIGABYTES {
+        return Err(ProbeError::Refused("the framebuffer lies past 4 GiB"));
+    }
+    let window = probe.map_write_combining(PhysicalRange::from_start_length(physical, bytes))?;
+    let _ = region;
+    Ok(Buffer {
+        address: physical,
+        window,
+    })
+}
+
+/// Installs the kernel's display over `engine`, flipping between `buffers` of a `width` by
+/// `height` picture, rows `stride` bytes apart; the engine shows the first.
+pub fn install_flipping<E: FlipEngine + 'static>(
+    engine: E,
+    (width, height, stride): (u32, u32, u32),
+    buffers: [Buffer; 2],
+) -> Result<(), ProbeError> {
+    let scanout = FlippingScanout::new(engine, Mode::new(width, height), stride as usize, buffers)
+        .ok_or(ProbeError::Refused("no memory for the frame"))?;
+    super::install(scanout).map_err(|_| ProbeError::Refused("a display is already in use"))
+}
+
 /// Takes over the plane the firmware lit (its physical address, size and row bytes) with
 /// `engine` (D548): a second framebuffer of the kernel's, both mapped write-combining, and the
 /// kernel's display flipping between them. `below_4_gib` engines get a second framebuffer in
@@ -150,28 +241,13 @@ pub fn take_over<E: FlipEngine + 'static>(
         ));
     }
     let firmware = probe.map_write_combining(PhysicalRange::from_start_length(address, bytes))?;
-    let second = DmaRegion::allocate(bytes as usize)
-        .map_err(|_| ProbeError::Refused("no memory for a second framebuffer"))?;
-    let physical = second.physical();
-    if below_4_gib && physical + bytes > FOUR_GIGABYTES {
-        return Err(ProbeError::Refused(
-            "the second framebuffer lies past 4 GiB",
-        ));
-    }
-    let own = probe.map_write_combining(PhysicalRange::from_start_length(physical, bytes))?;
-    let _ = second;
+    let own = own_buffer(probe, bytes, below_4_gib)?;
     let buffers = [
         Buffer {
             address,
             window: firmware,
         },
-        Buffer {
-            address: physical,
-            window: own,
-        },
+        own,
     ];
-    let scanout = FlippingScanout::new(engine, Mode::new(width, height), stride as usize, buffers)
-        .ok_or(ProbeError::Refused("no memory for the frame"))?;
-    super::install(scanout).map_err(|_| ProbeError::Refused("a display is already in use"))
+    install_flipping(engine, (width, height, stride), buffers)
 }
-

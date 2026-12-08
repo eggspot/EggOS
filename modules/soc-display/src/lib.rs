@@ -2,7 +2,9 @@
 //! GPUs, Rockchip's VOP on the RK3399, Allwinner's DE2 mixers on the H3, H5 and A64 and
 //! Qualcomm's MDP5, built as a relocatable object the kernel loads while it boots when the
 //! device tree names one. Each finds the plane the firmware lit and hands the kernel a flip
-//! port: the kernel adds a second framebuffer and flips the plane between the two.
+//! port: the kernel adds a second framebuffer and flips the plane between the two. An RK3399
+//! VOP the firmware left dark, or lit on HDMI, is lit on HDMI at the screen's own mode from two
+//! framebuffers the kernel gives it, and its cursor window shows the pointer (#197).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -10,14 +12,19 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use eggos_drivers::edid::Timing;
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
+use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, Mdp5, Pipe};
-use eggos_drivers::gpu::rockchip_vop::{self, Vop};
+use eggos_drivers::gpu::rockchip_cru::{self, Cru};
+use eggos_drivers::gpu::rockchip_display::{self, RockchipHdmi};
+use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::io::Mmio;
 use eggos_drivers::module::abi::{
     self, Device, DeviceKind, Driver, FlipPort, Host, Module, Outcome, ProbeCalls,
 };
+use eggos_hal::fdt;
 
 static HOST: AtomicPtr<Host> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -60,20 +67,51 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     }
 }
 
-enum Engine {
-    Vop(Vop<Mmio>),
-    Mixer { mixer: Mixer<Mmio>, channel: usize },
-    Mdp5 { mdp: Mdp5<Mmio>, pipe: Pipe },
+/// An HDMI screen the module lights a VOP on: the pieces, the timing and which VOP.
+struct HdmiScreen {
+    hdmi: RockchipHdmi<Mmio>,
+    timing: Timing,
+    little: bool,
 }
+
+enum Engine {
+    Vop {
+        vop: Vop<Mmio>,
+        cursor: Option<abi::DmaBlock>,
+        screen: Option<HdmiScreen>,
+    },
+    Mixer {
+        mixer: Mixer<Mmio>,
+        channel: usize,
+    },
+    Mdp5 {
+        mdp: Mdp5<Mmio>,
+        pipe: Pipe,
+    },
+}
+
+const SINK_ANSWER_MS: u64 = 100;
+const MODE_SET_MS: u64 = 500;
+const FOUR_GIGABYTES: u64 = 1 << 32;
+const CURSOR_PIXELS: usize = (abi::CURSOR_SIDE_PIXELS * abi::CURSOR_SIDE_PIXELS) as usize;
+
+static HDMI_TAKEN: AtomicBool = AtomicBool::new(false);
 
 fn engine(context: usize) -> &'static mut Engine {
     // SAFETY: `context` is this module's leaked engine; the display's lock serializes calls.
     unsafe { &mut *(context as *mut Engine) }
 }
 
+fn waiting(milliseconds: u64) -> impl FnMut() -> bool {
+    let end = host().map_or(0, |host| {
+        (host.ticks)().saturating_add(milliseconds * host.ticks_per_second / 1000)
+    });
+    move || host().is_some_and(|host| (host.ticks)() < end)
+}
+
 extern "C" fn flip(context: usize, address: u64) {
     match engine(context) {
-        Engine::Vop(vop) => vop.flip(address),
+        Engine::Vop { vop, .. } => vop.flip(address),
         Engine::Mixer { mixer, channel } => mixer.flip(*channel, address),
         Engine::Mdp5 { mdp, pipe } => mdp.flip(*pipe, address),
     }
@@ -81,9 +119,62 @@ extern "C" fn flip(context: usize, address: u64) {
 
 extern "C" fn flipped(context: usize) -> bool {
     match engine(context) {
-        Engine::Vop(vop) => vop.flipped(),
+        Engine::Vop { vop, .. } => vop.flipped(),
         Engine::Mixer { mixer, .. } => mixer.flipped(),
         Engine::Mdp5 { mdp, pipe } => mdp.flipped(*pipe),
+    }
+}
+
+extern "C" fn light(context: usize, address: u64) -> bool {
+    let Engine::Vop {
+        vop,
+        screen: Some(screen),
+        ..
+    } = engine(context)
+    else {
+        return false;
+    };
+    let stride = screen.timing.width * 4;
+    screen
+        .hdmi
+        .light(
+            vop,
+            screen.little,
+            &screen.timing,
+            (address, stride),
+            &mut waiting(MODE_SET_MS),
+        )
+        .is_ok()
+}
+
+extern "C" fn cursor_image(context: usize) -> *mut u32 {
+    match engine(context) {
+        Engine::Vop {
+            cursor: Some(cursor),
+            ..
+        } => cursor.cpu.cast::<u32>(),
+        _ => core::ptr::null_mut(),
+    }
+}
+
+extern "C" fn cursor(context: usize, action: u32, x: i32, y: i32) {
+    let Engine::Vop {
+        vop,
+        cursor: Some(cursor),
+        ..
+    } = engine(context)
+    else {
+        return;
+    };
+    match action {
+        abi::CURSOR_SHOW => {
+            if let Some(host) = host() {
+                (host.write_back)(cursor.cpu, CURSOR_PIXELS * 4);
+            }
+            vop.show_cursor(cursor.physical, abi::CURSOR_SIDE_PIXELS, x, y);
+        }
+        abi::CURSOR_MOVE => vop.move_cursor(x, y),
+        _ => vop.hide_cursor(),
     }
 }
 
@@ -100,43 +191,111 @@ fn registers(calls: &ProbeCalls, device: &Device) -> Option<Mmio> {
     (mapped != 0).then(|| unsafe { Mmio::new(mapped, region.bytes as usize) })
 }
 
+fn device_tree(calls: &ProbeCalls) -> Option<&'static [u8]> {
+    let mut bytes = 0usize;
+    let tree = (calls.device_tree)(calls.context, &mut bytes);
+    if tree.is_null() {
+        return None;
+    }
+    // SAFETY: the kernel hands out the firmware's device tree, `bytes` long and kept for good.
+    Some(unsafe { core::slice::from_raw_parts(tree, bytes) })
+}
+
+fn mapped_node(calls: &ProbeCalls, tree: &'static [u8], compatible: &[u8]) -> Option<Mmio> {
+    let node = fdt::enabled_compatible(tree, compatible)?;
+    let (start, length) = node.reg_entries().next()?;
+    match (calls.map_window)(calls.context, start, length) {
+        0 => None,
+        // SAFETY: the kernel mapped the node's register block as device memory for good.
+        at => Some(unsafe { Mmio::new(at, length as usize) }),
+    }
+}
+
+fn hdmi_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<HdmiScreen> {
+    if !matches!(vop.lit_output(), None | Some(Output::Hdmi)) {
+        return None;
+    }
+    let tree = device_tree(calls)?;
+    let hdmi = RockchipHdmi {
+        hdmi: DwHdmi::new(mapped_node(calls, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[0])?, 4),
+        cru: Cru::new(mapped_node(calls, tree, rockchip_cru::COMPATIBLE)?),
+        grf: mapped_node(calls, tree, rockchip_display::GRF_COMPATIBLE)?,
+    };
+    let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
+    (!HDMI_TAKEN.swap(true, Ordering::AcqRel)).then_some(HdmiScreen {
+        hdmi,
+        timing,
+        little,
+    })
+}
+
+fn cursor_block(host: &Host) -> Option<abi::DmaBlock> {
+    let mut block = abi::DmaBlock {
+        cpu: core::ptr::null_mut(),
+        device: 0,
+        bytes: 0,
+        physical: 0,
+    };
+    let given = (host.dma_allocate)(CURSOR_PIXELS * 4, &mut block);
+    (given && block.physical + (CURSOR_PIXELS * 4) as u64 <= FOUR_GIGABYTES).then_some(block)
+}
+
 type Plane = (u64, u32, u32, u32);
 
-fn found(identifier: &[u8], regs: Mmio) -> Result<(Engine, Plane, bool), &'static str> {
+/// What the module drives: the engine, the plane it shows (the firmware's, or one the kernel
+/// gives two framebuffers for), whether it reaches only the first 4 GiB, and whether it wants
+/// the kernel's framebuffers.
+type Found = (Engine, Plane, bool, bool);
+
+fn found(
+    host: &Host,
+    calls: &ProbeCalls,
+    identifier: &[u8],
+    regs: Mmio,
+) -> Result<Found, &'static str> {
     if rockchip_vop::COMPATIBLE.contains(&identifier) {
-        let vop = Vop::new(regs);
+        let little = identifier == rockchip_vop::COMPATIBLE[1];
+        let vop = Vop::for_compatible(regs, identifier);
+        let cursor = cursor_block(host);
+        if let Some(screen) = hdmi_screen(calls, &vop, little) {
+            let (width, height) = (screen.timing.width, screen.timing.height);
+            let plane = (0, width, height, width * 4);
+            let screen = Some(screen);
+            return Ok((Engine::Vop { vop, cursor, screen }, plane, true, true));
+        }
         let lit = vop
             .lit_window()
             .ok_or("the firmware lit no 32-bit window")?;
         let plane = (lit.address, lit.width, lit.height, lit.stride);
-        return Ok((Engine::Vop(vop), plane, true));
+        let screen = None;
+        return Ok((Engine::Vop { vop, cursor, screen }, plane, true, false));
     }
     if allwinner_de2::COMPATIBLE.contains(&identifier) {
         let mixer = Mixer::new(regs);
         let lit = mixer.lit_layer().ok_or("the firmware lit no UI channel")?;
         let plane = (lit.address, lit.width, lit.height, lit.stride);
         let channel = lit.channel;
-        return Ok((Engine::Mixer { mixer, channel }, plane, false));
+        return Ok((Engine::Mixer { mixer, channel }, plane, false, false));
     }
     if identifier == qualcomm_mdp5::COMPATIBLE {
         let mdp = Mdp5::new(regs).ok_or("the display processor is not an MDP5")?;
         let lit = mdp.lit_pipe().ok_or("the bootloader lit no 32-bit pipe")?;
         let plane = (lit.address, lit.width, lit.height, lit.stride);
         let pipe = lit.pipe;
-        return Ok((Engine::Mdp5 { mdp, pipe }, plane, true));
+        return Ok((Engine::Mdp5 { mdp, pipe }, plane, true, false));
     }
     Err("not a display controller this module drives")
 }
 
-extern "C" fn probe(_host: &'static Host, calls: &ProbeCalls, device: &Device) -> Outcome {
+extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Outcome {
     if device.kind != DeviceKind::DeviceTree {
         return Outcome::refused("not a device-tree device");
     }
     let Some(regs) = registers(calls, device) else {
         return Outcome::refused("the display controller's registers are not mapped");
     };
-    let (engine, (address, width, height, stride), below_4_gib) =
-        match found(device.identifier(), regs) {
+    let (engine, (address, width, height, stride), below_4_gib, own_buffers) =
+        match found(host, calls, device.identifier(), regs) {
             Ok(found) => found,
             Err(reason) => return Outcome::refused(reason),
         };
@@ -150,8 +309,16 @@ extern "C" fn probe(_host: &'static Host, calls: &ProbeCalls, device: &Device) -
         height,
         stride,
         below_4_gib,
+        own_buffers,
+        light,
+        cursor_image,
+        cursor,
     };
-    (calls.install_flipping_display)(calls.context, &port)
+    let outcome = (calls.install_flipping_display)(calls.context, &port);
+    if own_buffers && outcome.status != Outcome::BOUND {
+        HDMI_TAKEN.store(false, Ordering::Release);
+    }
+    outcome
 }
 
 static DRIVERS: [Driver; 1] = [Driver {

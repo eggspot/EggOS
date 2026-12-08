@@ -8,6 +8,15 @@ and double-buffer register (`allwinner_de2.rs`, D548) are taken from FreeBSD's
 `allwinner/`). Both are published under the BSD 2-clause licence below. EggOS's code is its
 own, written from them. The notices are reproduced as the licences require.
 
+Mode setting, the cursor window, the RK3399's video PLL and display clocks, the GRF's HDMI
+routing and the DesignWare HDMI transmitter with Rockchip's gen2 PHY tables (`rockchip_vop.rs`,
+`rockchip_cru.rs`, `rockchip_display.rs`, `dw_hdmi.rs`, #197) were learned from the RK3399
+Technical Reference Manual and from Linux's `drivers/clk/rockchip/clk-rk3399.c` and
+`clk-pll.c`, `drivers/gpu/drm/rockchip/rockchip_vop_reg.c`, `rockchip_drm_vop.c` and
+`dw_hdmi-rockchip.c`, and `drivers/gpu/drm/bridge/synopsys/dw-hdmi.c` and `dw-hdmi.h`
+(GPL-2.0), read as facts about the hardware; nothing from them is copied, and the PHY tables
+are the hardware's register values for each pixel clock.
+
 ## Rockchip VOP
 
 Copyright (c) 2020-2021 Ruslan Bukin <br@bsdpad.com>

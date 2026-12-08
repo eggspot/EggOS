@@ -1,0 +1,193 @@
+//! The RK3399's clock and reset unit, as far as its displays need it (#197): the video PLL
+//! (VPLL), set to a screen's pixel clock from the 24 MHz crystal, and each VOP's display clock
+//! taken from it undivided; the HDMI controller's clocks ungated. Every CRU register takes a
+//! write mask in its upper half. Places and fields are from the RK3399 TRM's CRU chapter, read
+//! alongside Linux's `drivers/clk/rockchip/clk-rk3399.c` and `clk-pll.c`.
+
+use crate::io::RegisterIo;
+
+/// The device tree `compatible` string of the RK3399's CRU.
+pub const COMPATIBLE: &[u8] = b"rockchip,rk3399-cru";
+
+const REFERENCE_HZ: u64 = 24_000_000;
+const VCO_LOWEST_HZ: u64 = 800_000_000;
+const VCO_HIGHEST_HZ: u64 = 3_200_000_000;
+const FRACTION_BITS: u32 = 24;
+const VPLL: usize = 0x00c0;
+const PLL_LOCKED: u32 = 1 << 31;
+const DSMPD_SHIFT: u32 = 3;
+const MODE_SHIFT: u32 = 8;
+const MODE_SLOW: u32 = 0;
+const MODE_NORMAL: u32 = 1;
+const CLOCK_SELECT: usize = 0x0100;
+const CLOCK_GATE: usize = 0x0300;
+const VOP_DCLK_SELECT: [usize; 2] = [49, 50];
+const VOP_DCLK_GATE: (usize, [u32; 2]) = (10, [12, 13]);
+const HDMI_GATES: [(usize, u32); 2] = [(29, 6), (11, 6)];
+const DCLK_DIVIDER_MASK: u32 = 0xff;
+const DCLK_SOURCE_SHIFT: u32 = 8;
+const DCLK_SOURCE_MASK: u32 = 0x3;
+const DCLK_SOURCE_VPLL: u32 = 0;
+const DCLK_FRACTIONAL_SHIFT: u32 = 11;
+
+/// A PLL's dividers: the output is the 24 MHz reference over `refdiv`, times `fbdiv` plus
+/// `frac` 2^24ths, over `postdiv1` and `postdiv2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PllSetting {
+    pub refdiv: u32,
+    pub fbdiv: u32,
+    pub postdiv1: u32,
+    pub postdiv2: u32,
+    pub frac: u32,
+}
+
+impl PllSetting {
+    /// The frequency it runs at, in Hz.
+    pub fn hz(&self) -> u64 {
+        let whole = REFERENCE_HZ * u64::from(self.fbdiv);
+        let part = (REFERENCE_HZ * u64::from(self.frac)) >> FRACTION_BITS;
+        (whole + part) / u64::from(self.refdiv * self.postdiv1 * self.postdiv2)
+    }
+}
+
+/// The dividers that run a PLL at `hz`: the smallest post-divider product that puts the
+/// oscillator between 800 MHz and 3.2 GHz, the fractional part taking up what an integer
+/// feedback divider cannot.
+pub fn pll_setting(hz: u64) -> Option<PllSetting> {
+    if hz == 0 {
+        return None;
+    }
+    let mut products: [(u32, u32); 28] = [(0, 0); 28];
+    let mut count = 0;
+    for postdiv1 in 1..=7u32 {
+        for postdiv2 in 1..=postdiv1 {
+            products[count] = (postdiv1, postdiv2);
+            count += 1;
+        }
+    }
+    products[..count].sort_by_key(|&(first, second)| first * second);
+    products[..count].iter().find_map(|&(postdiv1, postdiv2)| {
+        let vco = hz * u64::from(postdiv1 * postdiv2);
+        if !(VCO_LOWEST_HZ..=VCO_HIGHEST_HZ).contains(&vco) {
+            return None;
+        }
+        let fbdiv = (vco / REFERENCE_HZ) as u32;
+        let frac = (((vco % REFERENCE_HZ) << FRACTION_BITS) / REFERENCE_HZ) as u32;
+        Some(PllSetting {
+            refdiv: 1,
+            fbdiv,
+            postdiv1,
+            postdiv2,
+            frac,
+        })
+    })
+}
+
+fn masked(value: u32, mask: u32, shift: u32) -> u32 {
+    (mask << shift) << 16 | (value & mask) << shift
+}
+
+/// The RK3399's CRU, through its registers in `regs`.
+#[derive(Debug)]
+pub struct Cru<R: RegisterIo> {
+    regs: R,
+}
+
+impl<R: RegisterIo> Cru<R> {
+    pub const fn new(regs: R) -> Self {
+        Self { regs }
+    }
+
+    /// Runs the video PLL at `setting`: the PLL's output slowed to the crystal while the
+    /// dividers change, then back once it locks; whether it locked in time.
+    pub fn set_video_pll(
+        &self,
+        setting: &PllSetting,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let control = |index: usize| VPLL + 4 * index;
+        self.regs
+            .write32(control(3), masked(MODE_SLOW, 0x3, MODE_SHIFT));
+        self.regs
+            .write32(control(0), masked(setting.fbdiv, 0xfff, 0));
+        self.regs.write32(
+            control(1),
+            masked(setting.refdiv, 0x3f, 0)
+                | masked(setting.postdiv1, 0x7, 8)
+                | masked(setting.postdiv2, 0x7, 12),
+        );
+        let kept = self.regs.read32(control(2)) & !0xff_ffff;
+        self.regs
+            .write32(control(2), kept | setting.frac & 0xff_ffff);
+        let integer = u32::from(setting.frac == 0);
+        self.regs
+            .write32(control(3), masked(integer, 0x1, DSMPD_SHIFT));
+        let locked = loop {
+            if self.regs.read32(control(2)) & PLL_LOCKED != 0 {
+                break true;
+            }
+            if !keep_waiting() {
+                break false;
+            }
+            core::hint::spin_loop();
+        };
+        self.regs
+            .write32(control(3), masked(MODE_NORMAL, 0x3, MODE_SHIFT));
+        locked
+    }
+
+    /// Clocks VOP `vop` (0 the big one, 1 the little one) straight from the video PLL.
+    pub fn take_display_clock_from_video_pll(&self, vop: usize) {
+        let vop = vop.min(1);
+        let select = CLOCK_SELECT + 4 * VOP_DCLK_SELECT[vop];
+        self.regs.write32(
+            select,
+            masked(0, DCLK_DIVIDER_MASK, 0)
+                | masked(DCLK_SOURCE_VPLL, DCLK_SOURCE_MASK, DCLK_SOURCE_SHIFT)
+                | masked(0, 0x1, DCLK_FRACTIONAL_SHIFT),
+        );
+        let (gate, bits) = VOP_DCLK_GATE;
+        self.regs
+            .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bits[vop]));
+    }
+
+    /// Ungates the HDMI controller's register clock and its 24 MHz reference.
+    pub fn ungate_hdmi(&self) {
+        for (gate, bit) in HDMI_GATES {
+            self.regs
+                .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::fake::FakeRegs;
+
+    #[test]
+    fn a_pixel_clock_gets_an_oscillator_in_range_and_comes_back_exactly() {
+        let full_hd = pll_setting(148_500_000).unwrap();
+        assert_eq!((full_hd.postdiv1, full_hd.postdiv2), (3, 2));
+        assert_eq!(full_hd.fbdiv, 37);
+        assert_eq!(full_hd.hz(), 148_500_000);
+        let odd = pll_setting(65_000_000).unwrap();
+        assert!(odd.frac != 0);
+        assert!(odd.hz().abs_diff(65_000_000) < 2);
+        assert_eq!(pll_setting(0), None);
+        assert_eq!(pll_setting(4_000_000_000), None);
+    }
+
+    #[test]
+    fn the_video_pll_changes_while_slowed_and_waits_for_its_lock() {
+        let regs = FakeRegs::default();
+        regs.script_reads(VPLL + 8, &[0, PLL_LOCKED]);
+        let cru = Cru::new(regs);
+        let setting = pll_setting(148_500_000).unwrap();
+        assert!(cru.set_video_pll(&setting, &mut || true));
+        let writes = cru.regs.writes();
+        assert_eq!(writes.first(), Some(&(VPLL + 12, 0x3 << 24)));
+        assert_eq!(writes.last(), Some(&(VPLL + 12, 0x3 << 24 | 1 << 8)));
+        assert!(writes.contains(&(VPLL, 0xfff << 16 | 37)));
+    }
+}

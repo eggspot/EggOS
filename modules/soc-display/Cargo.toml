@@ -12,6 +12,7 @@ doctest = false
 
 [dependencies]
 eggos-drivers = { path = "../../drivers" }
+eggos-hal = { path = "../../hal" }
 
 [lints]
 workspace = true

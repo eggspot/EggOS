@@ -150,6 +150,65 @@ impl DmaRegion {
         })
     }
 
+
+    /// A zeroed region of at least `bytes` bytes, physically contiguous even past the largest
+    /// block the allocator gives (#197): a framebuffer a display controller reads without an
+    /// IOMMU. Blocks of the largest size are taken until enough of them follow one another in
+    /// physical memory; those that do not are given back. Kept for good, as
+    /// [`Self::allocate_mapped`]'s regions are.
+    pub fn allocate_physically_contiguous(bytes: usize) -> Result<Self, DmaError> {
+        let block_bytes = (FRAME_SIZE as usize) << crate::memory::MAX_ORDER;
+        if bytes <= block_bytes {
+            return Self::allocate(bytes);
+        }
+        let wanted = bytes.div_ceil(block_bytes);
+        let mut run: Vec<(u64, usize)> = Vec::new();
+        let mut spare: Vec<u64> = Vec::new();
+        let mut taken = 0;
+        while run.len() < wanted {
+            if taken >= CONTIGUOUS_TRIES {
+                break;
+            }
+            taken += 1;
+            let Ok((first, virt)) = allocate_block(crate::memory::MAX_ORDER) else {
+                break;
+            };
+            let step = block_bytes as u64;
+            let after = run.last().is_some_and(|&(last, _)| last + step == first);
+            let before = run.first().is_some_and(|&(lowest, _)| first + step == lowest);
+            match (run.is_empty(), after, before) {
+                (true, _, _) | (false, true, _) => run.push((first, virt)),
+                (false, false, true) => run.insert(0, (first, virt)),
+                (false, false, false) => {
+                    spare.extend(run.drain(..).map(|(first, _)| first));
+                    run.push((first, virt));
+                }
+            }
+        }
+        for first in spare {
+            free_block(first, crate::memory::MAX_ORDER);
+        }
+        if run.len() < wanted {
+            for &(first, _) in &run {
+                free_block(first, crate::memory::MAX_ORDER);
+            }
+            return Err(DmaError::OutOfMemory);
+        }
+        for &(first, virt) in &run {
+            live_block(first, virt, crate::memory::MAX_ORDER);
+        }
+        let (first, virt) = run[0];
+        Ok(Self {
+            first,
+            order: crate::memory::MAX_ORDER,
+            virt,
+            coherent: true,
+            more: run[1..]
+                .iter()
+                .map(|&(first, _)| (first, crate::memory::MAX_ORDER))
+                .collect(),
+        })
+    }
     /// A region as [`Self::allocate`] makes, for a device whose DMA is `coherence` (D563): a
     /// non-coherent device's region has the drivers write back and drop the CPU's cache lines
     /// ([`DmaMemory::cache_maintenance`]). `None` when the device is not coherent and this CPU
@@ -196,6 +255,7 @@ impl DmaRegion {
     }
 }
 
+const CONTIGUOUS_TRIES: usize = 64;
 static DEVICE_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 /// The regions given out and not freed: their first frame and length, which an IOMMU that

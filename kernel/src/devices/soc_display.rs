@@ -1,15 +1,29 @@
 //! The display controllers beside Arm Mali GPUs (D548), Rockchip's VOP on the RK3399 and
 //! Allwinner's DE2 mixers on the H3, H5 and A64, and Qualcomm's MDP5 beside the Adreno GPUs of
-//! the Snapdragon 400 to 820 (D549). Each takes over the plane the firmware lit,
-//! at its mode, and shows the desktop through two framebuffers in turn
-//! ([`crate::display::flipping`]): the firmware's and one of the kernel's own.
+//! the Snapdragon 400 to 820 (D549). Each takes over the plane the firmware lit, at its mode,
+//! and shows the desktop through two framebuffers in turn ([`crate::display::flipping`]): the
+//! firmware's and one of the kernel's own. An RK3399 VOP the firmware left dark, or lit on
+//! HDMI, is lit on HDMI at the screen's own mode instead, from two framebuffers of the
+//! kernel's (#197); the VOP's cursor window shows the pointer.
 
-use super::{DeviceId, DriverDescriptor, Match, Probe, ProbeError, ProbePass};
-use crate::display::flipping::FlipEngine;
+use super::dma::DmaRegion;
+use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
+use crate::display::flipping::{Buffer, FlipEngine, install_flipping, own_buffer};
+use eggos_drivers::desktop::CURSOR_SIDE;
+use eggos_drivers::dma::DmaMemory;
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
+use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, Mdp5, Pipe};
-use eggos_drivers::gpu::rockchip_vop::{self, Vop};
+use eggos_drivers::gpu::rockchip_cru::{self, Cru};
+use eggos_drivers::gpu::rockchip_display::{self, RockchipHdmi};
+use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::io::Mmio;
+use eggos_hal::PhysicalRange;
+use eggos_hal::fdt;
+
+const SINK_ANSWER_MS: u64 = 100;
+const MODE_SET_MS: u64 = 500;
+const FOUR_GIGABYTES: u64 = 1 << 32;
 
 pub static ROCKCHIP_DISPLAY_DRIVER: DriverDescriptor = DriverDescriptor {
     name: "rockchip-vop",
@@ -40,15 +54,45 @@ pub static QUALCOMM_DISPLAY_DRIVER: DriverDescriptor = DriverDescriptor {
 };
 
 
-struct VopEngine(Vop<Mmio>);
+struct VopEngine {
+    vop: Vop<Mmio>,
+    cursor: Option<DmaRegion>,
+}
+
+const CURSOR_BYTES: usize = (CURSOR_SIDE * CURSOR_SIDE * 4) as usize;
 
 impl FlipEngine for VopEngine {
     fn flip(&mut self, address: u64) {
-        self.0.flip(address);
+        self.vop.flip(address);
     }
 
     fn flipped(&mut self) -> bool {
-        self.0.flipped()
+        self.vop.flipped()
+    }
+
+    fn cursor_image(&mut self) -> Option<&mut [u32]> {
+        let cursor = self.cursor.as_ref()?;
+        let pixels = (CURSOR_SIDE * CURSOR_SIDE) as usize;
+        // SAFETY: the region is this engine's own, `CURSOR_BYTES` long and direct-mapped.
+        Some(unsafe { core::slice::from_raw_parts_mut(cursor.as_mut_ptr().cast::<u32>(), pixels) })
+    }
+
+    fn show_cursor(&mut self, at: (i32, i32)) {
+        let Some(cursor) = self.cursor.as_ref() else {
+            return;
+        };
+        // SAFETY: the region is this engine's own memory, `CURSOR_BYTES` long.
+        unsafe { eggos_hal::cache::write_back_for_device(cursor.as_mut_ptr(), CURSOR_BYTES) };
+        self.vop
+            .show_cursor(cursor.physical(), CURSOR_SIDE, at.0, at.1);
+    }
+
+    fn move_cursor(&mut self, at: (i32, i32)) {
+        self.vop.move_cursor(at.0, at.1);
+    }
+
+    fn hide_cursor(&mut self) {
+        self.vop.hide_cursor();
     }
 }
 
@@ -96,13 +140,100 @@ fn registers(probe: &mut dyn Probe, id: DeviceId) -> Result<Mmio, ProbeError> {
     Ok(unsafe { Mmio::new(virt, region.len() as usize) })
 }
 
+fn first_compatible(probe: &mut dyn Probe, id: DeviceId) -> &'static [u8] {
+    match probe.table().get(id).map(|node| node.identity) {
+        Some(Identity::DeviceTree { compatible, .. }) => {
+            compatible.split(|&byte| byte == 0).next().unwrap_or(&[])
+        }
+        _ => &[],
+    }
+}
+
+fn mapped_node(
+    probe: &mut dyn Probe,
+    tree: &'static [u8],
+    compatible: &[u8],
+) -> Option<Mmio> {
+    let node = fdt::enabled_compatible(tree, compatible)?;
+    let (start, length) = node.reg_entries().next()?;
+    let virt = probe
+        .map_window(PhysicalRange::from_start_length(start, length))
+        .ok()?;
+    // SAFETY: `map_window` mapped the node's register block as device memory for good.
+    Some(unsafe { Mmio::new(virt, length as usize) })
+}
+
+fn rockchip_hdmi(probe: &mut dyn Probe) -> Option<RockchipHdmi<Mmio>> {
+    let tree = probe.device_tree()?;
+    let hdmi = mapped_node(probe, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[0])?;
+    let cru = mapped_node(probe, tree, rockchip_cru::COMPATIBLE)?;
+    let grf = mapped_node(probe, tree, rockchip_display::GRF_COMPATIBLE)?;
+    Some(RockchipHdmi {
+        hdmi: DwHdmi::new(hdmi, 4),
+        cru: Cru::new(cru),
+        grf,
+    })
+}
+
+static HDMI_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Lights the VOP on HDMI at the screen's own mode (#197): when the firmware left it dark or
+/// lit HDMI itself, the HDMI encoder is still free and a screen answers on it.
+fn light_rockchip_hdmi(
+    probe: &mut dyn Probe,
+    vop: &Vop<Mmio>,
+    little: bool,
+) -> Option<Result<(u32, u32, u32, [Buffer; 2]), ProbeError>> {
+    if !matches!(vop.lit_output(), None | Some(Output::Hdmi)) {
+        return None;
+    }
+    let hdmi = rockchip_hdmi(probe)?;
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    let timing = hdmi.preferred_timing(&mut || deadline.keep_waiting())?;
+    if HDMI_TAKEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    let lit = (|| -> Result<(u32, u32, u32, [Buffer; 2]), ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, true)?,
+            own_buffer(probe, bytes, true)?,
+        ];
+        let mut deadline = probe.deadline(MODE_SET_MS);
+        hdmi.light(
+            vop,
+            little,
+            &timing,
+            (buffers[0].address, stride),
+            &mut || deadline.keep_waiting(),
+        )
+        .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers))
+    })();
+    if lit.is_err() {
+        HDMI_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+    }
+    Some(lit)
+}
+
 fn probe_rockchip(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
-    let vop = Vop::new(registers(probe, id)?);
+    let compatible = first_compatible(probe, id);
+    let little = compatible == rockchip_vop::COMPATIBLE[1];
+    let vop = Vop::for_compatible(registers(probe, id)?, compatible);
+    let cursor = DmaRegion::allocate(CURSOR_BYTES)
+        .ok()
+        .filter(|region| region.physical() + CURSOR_BYTES as u64 <= FOUR_GIGABYTES);
+    if let Some(lit) = light_rockchip_hdmi(probe, &vop, little) {
+        let (width, height, stride, buffers) = lit?;
+        let engine = VopEngine { vop, cursor };
+        return install_flipping(engine, (width, height, stride), buffers);
+    }
     let lit = vop
         .lit_window()
         .ok_or(ProbeError::Refused("the firmware lit no 32-bit window"))?;
     let plane = (lit.address, lit.width, lit.height, lit.stride);
-    crate::display::flipping::take_over(probe, VopEngine(vop), plane, true)
+    crate::display::flipping::take_over(probe, VopEngine { vop, cursor }, plane, true)
 }
 
 fn probe_allwinner(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {

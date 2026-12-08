@@ -912,6 +912,25 @@ impl crate::display::flipping::FlipEngine for ModuleFlipEngine {
     fn flipped(&mut self) -> bool {
         (self.port.flipped)(self.port.context)
     }
+
+    fn cursor_image(&mut self) -> Option<&mut [u32]> {
+        let image = (self.port.cursor_image)(self.port.context);
+        let side = abi::CURSOR_SIDE_PIXELS as usize;
+        // SAFETY: a non-null image is the module's own cursor memory of `side` by `side` pixels.
+        (!image.is_null()).then(|| unsafe { core::slice::from_raw_parts_mut(image, side * side) })
+    }
+
+    fn show_cursor(&mut self, at: (i32, i32)) {
+        (self.port.cursor)(self.port.context, abi::CURSOR_SHOW, at.0, at.1);
+    }
+
+    fn move_cursor(&mut self, at: (i32, i32)) {
+        (self.port.cursor)(self.port.context, abi::CURSOR_MOVE, at.0, at.1);
+    }
+
+    fn hide_cursor(&mut self) {
+        (self.port.cursor)(self.port.context, abi::CURSOR_HIDE, 0, 0);
+    }
 }
 
 extern "C" fn probe_install_flipping_display(
@@ -929,11 +948,35 @@ extern "C" fn probe_install_flipping_display(
     let port = unsafe { *port };
     let plane = (port.address, port.width, port.height, port.stride);
     let engine = ModuleFlipEngine { port };
-    match crate::display::flipping::take_over(probe, engine, plane, port.below_4_gib) {
+    let taken = match port.own_buffers {
+        true => light_own_buffers(probe, engine),
+        false => crate::display::flipping::take_over(probe, engine, plane, port.below_4_gib),
+    };
+    match taken {
         Ok(()) => abi::Outcome::bound(),
         Err(super::ProbeError::Refused(reason)) => abi::Outcome::refused(reason),
         Err(super::ProbeError::Absent) => abi::Outcome::refused("the display is not there"),
     }
+}
+
+fn light_own_buffers(
+    probe: &mut dyn super::Probe,
+    engine: ModuleFlipEngine,
+) -> Result<(), super::ProbeError> {
+    use crate::display::flipping::{install_flipping, own_buffer};
+    let port = engine.port;
+    let bytes = u64::from(port.stride) * u64::from(port.height);
+    if port.stride < port.width * 4 || bytes == 0 {
+        return Err(super::ProbeError::Refused("the frame's rows are shorter than its width"));
+    }
+    let buffers = [
+        own_buffer(probe, bytes, port.below_4_gib)?,
+        own_buffer(probe, bytes, port.below_4_gib)?,
+    ];
+    if !(port.light)(port.context, buffers[0].address) {
+        return Err(super::ProbeError::Refused("the module could not light its display"));
+    }
+    install_flipping(engine, (port.width, port.height, port.stride), buffers)
 }
 
 extern "C" fn probe_map_write_combining(context: usize, physical: u64, bytes: u64) -> usize {
