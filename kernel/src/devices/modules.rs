@@ -1327,6 +1327,33 @@ fn offer(
     }
 }
 
+/// The boot self-test of the module check (#221): every module in the embedded initramfs
+/// passes its hash check, and a copy with one bit flipped is refused before anything is linked.
+pub fn tampered_objects_are_refused<P: Platform>() -> Result<(), &'static str> {
+    let Some(index) = modules() else {
+        return Err("the kernel's module index is damaged");
+    };
+    let host = host::<P>();
+    for entry in index.entries() {
+        let Some(object) = embedded_object(entry.name) else {
+            continue;
+        };
+        if !hash_matches(&entry, object) {
+            return Err("a module in the initramfs fails its own hash check");
+        }
+        let mut tampered = object.to_vec();
+        let middle = tampered.len() / 2;
+        tampered[middle] ^= 1;
+        if hash_matches(&entry, &tampered) {
+            return Err("a tampered module passed the hash check");
+        }
+        if link(entry.name, &tampered, host, (0, 0, 0)).is_ok() {
+            return Err("a tampered module was linked");
+        }
+    }
+    Ok(())
+}
+
 /// `/proc/driver/modules`: one line per module of the index, its name, whether it is
 /// `loaded`, `wanted`, `failed` (with why) or `idle`, and its layout's bytes.
 pub fn modules_text() -> Vec<u8> {

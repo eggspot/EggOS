@@ -65,7 +65,7 @@ fn virtio_rng_returns_bytes<P: Platform>(_memory: &mut Memory<P>) -> Result<(), 
 }
 
 /// Every boot self-test for platform `P`, in run order.
-pub fn all<P: Platform>() -> [SelfTest<Memory<P>>; 54] {
+pub fn all<P: Platform>() -> [SelfTest<Memory<P>>; 55] {
     [
         ("bss_is_zeroed", |_| bss_is_zeroed()),
         ("breakpoint_resumes", |_| breakpoint_resumes::<P>()),
@@ -94,6 +94,9 @@ pub fn all<P: Platform>() -> [SelfTest<Memory<P>>; 54] {
             crate::devices::selftest::devices_are_discovered::<P>,
         ),
         ("virtio_rng_returns_bytes", virtio_rng_returns_bytes::<P>),
+        ("tampered_driver_modules_are_refused", |_| {
+            crate::devices::modules::tampered_objects_are_refused::<P>()
+        }),
         (
             "dma_regions_are_zeroed_and_freed_after_reset",
             crate::devices::selftest::dma_regions_are_zeroed_and_freed_after_reset::<P>,
