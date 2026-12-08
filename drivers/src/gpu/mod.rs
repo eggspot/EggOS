@@ -1,6 +1,10 @@
 //! Vendors' graphics engines (M13): Intel's display engine first ([`intel`], D268).
 
+pub mod allwinner_ccu;
 pub mod allwinner_de2;
+pub mod allwinner_display;
+pub mod allwinner_hdmi_phy;
+pub mod allwinner_tcon;
 
 /// The devices the `soc-display` driver module takes (#221): Rockchip's VOP and VOP2,
 /// Allwinner's DE2 mixers and Qualcomm's MDP5.

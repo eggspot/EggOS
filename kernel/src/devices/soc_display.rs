@@ -6,14 +6,20 @@
 //! HDMI, is lit on HDMI at the screen's own mode instead, from two framebuffers of the
 //! kernel's (#197); the VOP's cursor window shows the pointer. An RK3568's or RK3588's VOP2
 //! is taken over the same way, and an RK3568's VOP2 left dark, or feeding HDMI, is lit on HDMI
-//! at the screen's own mode.
+//! at the screen's own mode. The DE2 mixer that feeds HDMI (the H3's and H5's first, the A64's
+//! second) is lit on HDMI at the screen's own mode when a screen answers; every mixer shows the
+//! pointer on its video channel.
 
 use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
 use crate::display::flipping::{Buffer, FlipEngine, install_flipping, own_buffer};
 use eggos_drivers::desktop::CURSOR_SIDE;
 use eggos_drivers::dma::DmaMemory;
+use eggos_drivers::gpu::allwinner_ccu::{self, Ccu, DisplayEngineClocks};
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
+use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
+use eggos_drivers::gpu::allwinner_hdmi_phy::{self, HdmiPhy};
+use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, Mdp5, Pipe};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
@@ -55,7 +61,6 @@ pub static QUALCOMM_DISPLAY_DRIVER: DriverDescriptor = DriverDescriptor {
     matches: &[Match::Compatible(qualcomm_mdp5::COMPATIBLE)],
     probe: probe_qualcomm,
 };
-
 
 struct VopEngine {
     vop: Vop<Mmio>,
@@ -102,6 +107,7 @@ impl FlipEngine for VopEngine {
 struct MixerEngine {
     mixer: Mixer<Mmio>,
     channel: usize,
+    cursor: Option<DmaRegion>,
 }
 
 impl FlipEngine for MixerEngine {
@@ -111,6 +117,31 @@ impl FlipEngine for MixerEngine {
 
     fn flipped(&mut self) -> bool {
         self.mixer.flipped()
+    }
+
+    fn cursor_image(&mut self) -> Option<&mut [u32]> {
+        let cursor = self.cursor.as_ref()?;
+        let pixels = (CURSOR_SIDE * CURSOR_SIDE) as usize;
+        // SAFETY: the region is this engine's own, `CURSOR_BYTES` long and direct-mapped.
+        Some(unsafe { core::slice::from_raw_parts_mut(cursor.as_mut_ptr().cast::<u32>(), pixels) })
+    }
+
+    fn show_cursor(&mut self, at: (i32, i32)) {
+        let Some(cursor) = self.cursor.as_ref() else {
+            return;
+        };
+        // SAFETY: the region is this engine's own memory, `CURSOR_BYTES` long.
+        unsafe { eggos_hal::cache::write_back_for_device(cursor.as_mut_ptr(), CURSOR_BYTES) };
+        self.mixer
+            .show_cursor(cursor.physical(), CURSOR_SIDE, at.0, at.1);
+    }
+
+    fn move_cursor(&mut self, at: (i32, i32)) {
+        self.mixer.move_cursor(CURSOR_SIDE, at.0, at.1);
+    }
+
+    fn hide_cursor(&mut self) {
+        self.mixer.hide_cursor();
     }
 }
 
@@ -239,8 +270,93 @@ fn probe_rockchip(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
     crate::display::flipping::take_over(probe, VopEngine { vop, cursor }, plane, true)
 }
 
+fn first_mapped(
+    probe: &mut dyn Probe,
+    tree: &'static [u8],
+    compatibles: &[&'static [u8]],
+) -> Option<(Mmio, &'static [u8])> {
+    compatibles.iter().find_map(|&compatible| {
+        mapped_node(probe, tree, compatible).map(|regs| (regs, compatible))
+    })
+}
+
+fn allwinner_hdmi(probe: &mut dyn Probe) -> Option<AllwinnerHdmi<Mmio>> {
+    let tree = probe.device_tree()?;
+    let (ccu, ccu_compatible) = first_mapped(probe, tree, &allwinner_ccu::COMPATIBLE)?;
+    let chip = allwinner_ccu::Chip::of_compatible(ccu_compatible)?;
+    let engine_clocks =
+        first_mapped(probe, tree, &allwinner_ccu::DISPLAY_ENGINE_COMPATIBLE)?.0;
+    let (phy, _) = first_mapped(probe, tree, &allwinner_hdmi_phy::COMPATIBLE)?;
+    Some(AllwinnerHdmi {
+        hdmi: DwHdmi::new(mapped_node(probe, tree, dw_hdmi::ALLWINNER_COMPATIBLE)?, 1),
+        phy: HdmiPhy::new(phy),
+        tcon: Tcon::new(mapped_node(probe, tree, allwinner_tcon::COMPATIBLE)?),
+        ccu: Ccu::new(ccu, chip),
+        engine_clocks: DisplayEngineClocks {
+            regs: engine_clocks,
+        },
+    })
+}
+
+fn pause_on(probe: &dyn Probe, microseconds: u32) {
+    let mut deadline = probe.deadline(u64::from(microseconds.div_ceil(1000)));
+    while deadline.keep_waiting() {
+        core::hint::spin_loop();
+    }
+}
+
+/// Lights the mixer that feeds HDMI at the screen's own mode (#197), when a screen answers.
+fn light_allwinner_hdmi(
+    probe: &mut dyn Probe,
+    mixer: &Mixer<Mmio>,
+    compatible: &[u8],
+) -> Option<Result<(u32, u32, u32, [Buffer; 2], usize), ProbeError>> {
+    if !allwinner_de2::HDMI_MIXERS.contains(&compatible) {
+        return None;
+    }
+    let mixer_index = usize::from(compatible == allwinner_de2::HDMI_MIXERS[1]);
+    let mut hdmi = allwinner_hdmi(probe)?;
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    let timing = hdmi.preferred_timing(&mut || deadline.keep_waiting(), &mut |microseconds| {
+        pause_on(&*probe, microseconds)
+    })?;
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    Some((|| -> Result<(u32, u32, u32, [Buffer; 2], usize), ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, false)?,
+            own_buffer(probe, bytes, false)?,
+        ];
+        let mut deadline = probe.deadline(MODE_SET_MS);
+        let channel = hdmi
+            .light(
+                mixer,
+                mixer_index,
+                &timing,
+                (buffers[0].address, stride),
+                &mut || deadline.keep_waiting(),
+                &mut |microseconds| pause_on(&*probe, microseconds),
+            )
+            .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers, channel))
+    })())
+}
+
 fn probe_allwinner(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
-    let mixer = Mixer::new(registers(probe, id)?);
+    let compatible = first_compatible(probe, id);
+    let mixer = Mixer::for_compatible(registers(probe, id)?, compatible);
+    let cursor = DmaRegion::allocate(CURSOR_BYTES)
+        .ok()
+        .filter(|region| region.physical() + CURSOR_BYTES as u64 <= FOUR_GIGABYTES);
+    if let Some(lit) = light_allwinner_hdmi(probe, &mixer, compatible) {
+        let (width, height, stride, buffers, channel) = lit?;
+        let engine = MixerEngine {
+            mixer,
+            channel,
+            cursor,
+        };
+        return install_flipping(engine, (width, height, stride), buffers);
+    }
     let lit = mixer
         .lit_layer()
         .ok_or(ProbeError::Refused("the firmware lit no UI channel"))?;
@@ -248,6 +364,7 @@ fn probe_allwinner(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError
     let engine = MixerEngine {
         mixer,
         channel: lit.channel,
+        cursor,
     };
     crate::display::flipping::take_over(probe, engine, plane, false)
 }

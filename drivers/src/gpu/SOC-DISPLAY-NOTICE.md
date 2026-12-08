@@ -1,4 +1,4 @@
-# Notices for the display controllers beside Arm Mali GPUs (`drivers/src/gpu/rockchip_vop.rs`, `allwinner_de2.rs`)
+# Notices for the display controllers beside Arm Mali GPUs (`drivers/src/gpu/rockchip_*.rs`, `allwinner_*.rs`, `dw_hdmi.rs`)
 
 The RK3399 VOP's window registers, frame-address register, configuration-done register and
 frame-start interrupt (`rockchip_vop.rs`, D548) are taken from FreeBSD's `rk_vop.c`,
@@ -19,6 +19,15 @@ are the hardware's register values for each pixel clock.
 The VOP2 (`rockchip_vop2.rs`) and the RK3568's HDMI PLL, display clocks and GRF were learned
 the same way from the RK3568 and RK3588 TRMs and from Linux's `rockchip_drm_vop2.c`,
 `rockchip_drm_vop2.h`, `rockchip_vop2_reg.c` and `drivers/clk/rockchip/clk-rk3568.c` (GPL-2.0).
+The DE2 mixer's mode setting, blender and video-channel cursor, the TV TCON, the video PLL and
+display clocks and the H3/A64 HDMI PHY (`allwinner_de2.rs`, `allwinner_tcon.rs`,
+`allwinner_ccu.rs`, `allwinner_hdmi_phy.rs`, `allwinner_display.rs`, #197) were learned the
+same way from the H3 and A64 user manuals and from Linux's `drivers/gpu/drm/sun4i/`
+(`sun8i_mixer.c`, `sun8i_mixer.h`, `sun8i_ui_layer.c`, `sun8i_ui_layer.h`, `sun8i_vi_layer.c`,
+`sun8i_vi_layer.h`, `sun4i_tcon.c`, `sun4i_tcon.h`, `sun8i_dw_hdmi.c`, `sun8i_dw_hdmi.h`,
+`sun8i_hdmi_phy.c`) and `drivers/clk/sunxi-ng/` (`ccu-sun8i-h3.c`, `ccu-sun50i-a64.c`,
+`ccu-sun8i-de2.c`) (GPL-2.0); the PHY's per-band values are the hardware's register values
+for each pixel clock.
 
 ## Rockchip VOP
 

@@ -5,7 +5,9 @@
 //! port: the kernel adds a second framebuffer and flips the plane between the two. An RK3399
 //! VOP the firmware left dark, or lit on HDMI, is lit on HDMI at the screen's own mode from two
 //! framebuffers the kernel gives it, and its cursor window shows the pointer (#197); an RK3568's
-//! or RK3588's VOP2 is taken over the same way, the RK3568's lit on HDMI when it is dark.
+//! or RK3588's VOP2 is taken over the same way, the RK3568's lit on HDMI when it is dark. The
+//! DE2 mixer that feeds HDMI is lit on HDMI at the screen's own mode when a screen answers, and
+//! every mixer shows the pointer on its video channel.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -15,7 +17,11 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use eggos_drivers::edid::Timing;
+use eggos_drivers::gpu::allwinner_ccu::{self, Ccu, DisplayEngineClocks};
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
+use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
+use eggos_drivers::gpu::allwinner_hdmi_phy::{self, HdmiPhy};
+use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, Mdp5, Pipe};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks};
@@ -76,6 +82,13 @@ struct HdmiScreen {
     little: bool,
 }
 
+/// An HDMI screen the module lights a DE2 mixer on: the pieces, the timing and which mixer.
+struct MixerScreen {
+    hdmi: AllwinnerHdmi<Mmio>,
+    timing: Timing,
+    mixer_index: usize,
+}
+
 enum Engine {
     Vop {
         vop: Vop<Mmio>,
@@ -90,6 +103,8 @@ enum Engine {
     Mixer {
         mixer: Mixer<Mmio>,
         channel: usize,
+        cursor: Option<abi::DmaBlock>,
+        screen: Option<MixerScreen>,
     },
     Mdp5 {
         mdp: Mdp5<Mmio>,
@@ -116,11 +131,18 @@ fn waiting(milliseconds: u64) -> impl FnMut() -> bool {
     move || host().is_some_and(|host| (host.ticks)() < end)
 }
 
+fn pause(microseconds: u32) {
+    let mut keep_waiting = waiting(u64::from(microseconds.div_ceil(1000)));
+    while keep_waiting() {
+        core::hint::spin_loop();
+    }
+}
+
 extern "C" fn flip(context: usize, address: u64) {
     match engine(context) {
         Engine::Vop { vop, .. } => vop.flip(address),
         Engine::Vop2 { vop, .. } => vop.flip(address),
-        Engine::Mixer { mixer, channel } => mixer.flip(*channel, address),
+        Engine::Mixer { mixer, channel, .. } => mixer.flip(*channel, address),
         Engine::Mdp5 { mdp, pipe } => mdp.flip(*pipe, address),
     }
 }
@@ -162,6 +184,23 @@ extern "C" fn light(context: usize, address: u64) -> bool {
             hdmi.light(vop, timing, (address, stride), &mut waiting(MODE_SET_MS))
                 .is_ok()
         }
+        Engine::Mixer {
+            mixer,
+            channel,
+            screen: Some(screen),
+            ..
+        } => {
+            let stride = screen.timing.width * 4;
+            let lit = screen.hdmi.light(
+                mixer,
+                screen.mixer_index,
+                &screen.timing,
+                (address, stride),
+                &mut waiting(MODE_SET_MS),
+                &mut pause,
+            );
+            lit.map(|lit_channel| *channel = lit_channel).is_ok()
+        }
         _ => false,
     }
 }
@@ -177,6 +216,10 @@ extern "C" fn cursor_image(context: usize) -> *mut u32 {
             cursor: Some(cursor),
             ..
         } if vop.has_cursor() => cursor.cpu.cast::<u32>(),
+        Engine::Mixer {
+            cursor: Some(cursor),
+            ..
+        } => cursor.cpu.cast::<u32>(),
         _ => core::ptr::null_mut(),
     }
 }
@@ -216,6 +259,19 @@ extern "C" fn cursor(context: usize, action: u32, x: i32, y: i32) {
         }
         (Engine::Vop2 { vop, .. }, abi::CURSOR_MOVE) => vop.move_cursor(x, y),
         (Engine::Vop2 { vop, .. }, _) => vop.hide_cursor(),
+        (
+            Engine::Mixer {
+                mixer,
+                cursor: Some(cursor),
+                ..
+            },
+            abi::CURSOR_SHOW,
+        ) => {
+            write_back_cursor(cursor);
+            mixer.show_cursor(cursor.physical, side, x, y);
+        }
+        (Engine::Mixer { mixer, .. }, abi::CURSOR_MOVE) => mixer.move_cursor(side, x, y),
+        (Engine::Mixer { mixer, .. }, _) => mixer.hide_cursor(),
         _ => {}
     }
 }
@@ -293,6 +349,44 @@ fn rk3568_screen(
     Some((hdmi, timing))
 }
 
+fn first_mapped(
+    calls: &ProbeCalls,
+    tree: &'static [u8],
+    compatibles: &[&'static [u8]],
+) -> Option<(Mmio, &'static [u8])> {
+    compatibles.iter().find_map(|&compatible| {
+        mapped_node(calls, tree, compatible).map(|regs| (regs, compatible))
+    })
+}
+
+fn mixer_screen(calls: &ProbeCalls, identifier: &[u8]) -> Option<MixerScreen> {
+    if !allwinner_de2::HDMI_MIXERS.contains(&identifier) {
+        return None;
+    }
+    let tree = device_tree(calls)?;
+    let (ccu, ccu_compatible) = first_mapped(calls, tree, &allwinner_ccu::COMPATIBLE)?;
+    let chip = allwinner_ccu::Chip::of_compatible(ccu_compatible)?;
+    let engine_clocks =
+        first_mapped(calls, tree, &allwinner_ccu::DISPLAY_ENGINE_COMPATIBLE)?.0;
+    let (phy, _) = first_mapped(calls, tree, &allwinner_hdmi_phy::COMPATIBLE)?;
+    let mut hdmi = AllwinnerHdmi {
+        hdmi: DwHdmi::new(mapped_node(calls, tree, dw_hdmi::ALLWINNER_COMPATIBLE)?, 1),
+        phy: HdmiPhy::new(phy),
+        tcon: Tcon::new(mapped_node(calls, tree, allwinner_tcon::COMPATIBLE)?),
+        ccu: Ccu::new(ccu, chip),
+        engine_clocks: DisplayEngineClocks {
+            regs: engine_clocks,
+        },
+    };
+    let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS), &mut pause)?;
+    let mixer_index = usize::from(identifier == allwinner_de2::HDMI_MIXERS[1]);
+    Some(MixerScreen {
+        hdmi,
+        timing,
+        mixer_index,
+    })
+}
+
 fn cursor_block(host: &Host) -> Option<abi::DmaBlock> {
     let mut block = abi::DmaBlock {
         cpu: core::ptr::null_mut(),
@@ -349,11 +443,28 @@ fn found(
         return Ok((Engine::Vop { vop, cursor, screen }, plane, true, false));
     }
     if allwinner_de2::COMPATIBLE.contains(&identifier) {
-        let mixer = Mixer::new(regs);
+        let mixer = Mixer::for_compatible(regs, identifier);
+        let cursor = cursor_block(host);
+        if let Some(screen) = mixer_screen(calls, identifier) {
+            let (width, height) = (screen.timing.width, screen.timing.height);
+            let plane = (0, width, height, width * 4);
+            let engine = Engine::Mixer {
+                mixer,
+                channel: 0,
+                cursor,
+                screen: Some(screen),
+            };
+            return Ok((engine, plane, false, true));
+        }
         let lit = mixer.lit_layer().ok_or("the firmware lit no UI channel")?;
         let plane = (lit.address, lit.width, lit.height, lit.stride);
-        let channel = lit.channel;
-        return Ok((Engine::Mixer { mixer, channel }, plane, false, false));
+        let engine = Engine::Mixer {
+            mixer,
+            channel: lit.channel,
+            cursor,
+            screen: None,
+        };
+        return Ok((engine, plane, false, false));
     }
     if identifier == qualcomm_mdp5::COMPATIBLE {
         let mdp = Mdp5::new(regs).ok_or("the display processor is not an MDP5")?;

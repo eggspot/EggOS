@@ -15,6 +15,9 @@ use crate::io::RegisterIo;
 pub const ROCKCHIP_COMPATIBLE: [&[u8]; 2] =
     [b"rockchip,rk3399-dw-hdmi", b"rockchip,rk3568-dw-hdmi"];
 
+/// The device tree `compatible` string every Allwinner H3, H5 and A64 transmitter carries.
+pub const ALLWINNER_COMPATIBLE: &[u8] = b"allwinner,sun8i-a83t-dw-hdmi";
+
 const IH_I2CM_STAT0: usize = 0x0105;
 const IH_I2CMPHY_STAT0: usize = 0x0108;
 const IH_MUTE_I2CM_STAT0: usize = 0x0185;
