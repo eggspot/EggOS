@@ -173,6 +173,8 @@ fn reserve_pages<P: Platform>(
 }
 
 struct Services {
+    spawn: fn(extern "C" fn(usize), usize) -> bool,
+    sleep: fn(u64),
     write_log: fn(&[u8]),
     ticks: fn() -> u64,
     make_instructions_visible: fn(usize, usize),
@@ -234,6 +236,75 @@ extern "C" fn host_write_back(at: *const u8, bytes: usize) {
     }
     // SAFETY: a module passes `bytes` of its own memory at `at` for the call.
     unsafe { eggos_hal::cache::write_back_for_device(at, bytes) };
+}
+
+fn spawn_for<P: Platform>(run: extern "C" fn(usize), context: usize) -> bool {
+    crate::thread::spawn::<P, _>(move || run(context)).is_ok()
+}
+
+fn sleep_for<P: Platform>(microseconds: u64) {
+    crate::thread::sleep::<P>(core::time::Duration::from_micros(microseconds));
+}
+
+extern "C" fn host_spawn(run: extern "C" fn(usize), context: usize) -> bool {
+    let spawn = SERVICES.lock().as_ref().map(|services| services.spawn);
+    spawn.is_some_and(|spawn| spawn(run, context))
+}
+
+extern "C" fn host_sleep(microseconds: u64) {
+    let sleep = SERVICES.lock().as_ref().map(|services| services.sleep);
+    if let Some(sleep) = sleep {
+        sleep(microseconds);
+    }
+}
+
+extern "C" fn host_read_file(
+    path: *const u8,
+    path_bytes: usize,
+    largest: u64,
+    file: *mut abi::FileBytes,
+) -> bool {
+    if path.is_null() || file.is_null() {
+        return false;
+    }
+    // SAFETY: a module passes `path_bytes` readable bytes of path at `path` for the call.
+    let path = unsafe { core::slice::from_raw_parts(path, path_bytes) };
+    let Ok(path) = core::str::from_utf8(path) else {
+        return false;
+    };
+    let Some(bytes) = super::read_firmware(path, largest) else {
+        return false;
+    };
+    let data = host_allocate(bytes.len(), 8);
+    if data.is_null() {
+        return false;
+    }
+    // SAFETY: `data` is fresh heap memory of `bytes.len()` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    // SAFETY: the module passed a writable `FileBytes` for the answer.
+    unsafe {
+        file.write(abi::FileBytes {
+            data,
+            bytes: bytes.len(),
+        })
+    };
+    true
+}
+
+static SUMMARY: SpinLock<String> = SpinLock::new(String::new());
+
+extern "C" fn host_summary(text: *const u8, bytes: usize) {
+    if text.is_null() {
+        return;
+    }
+    // SAFETY: a module passes `bytes` readable bytes at `text` for the call.
+    let text = unsafe { core::slice::from_raw_parts(text, bytes) };
+    SUMMARY.lock().push_str(&String::from_utf8_lossy(text));
+}
+
+/// What the modules' GPU drivers said, one line each, for `/proc/driver/display`.
+pub fn summary() -> String {
+    SUMMARY.lock().clone()
 }
 
 extern "C" fn host_ticks() -> u64 {
@@ -733,6 +804,34 @@ impl crate::display::Scanout for ModuleScanout {
             false => Err("the display could not hide the pointer"),
         }
     }
+
+    fn can_change_mode(&self) -> bool {
+        self.port.can_change_mode
+    }
+
+    fn preferred_mode(&mut self, _deadline: &mut super::Deadline) -> Option<Mode> {
+        let (mut width, mut height) = (0u32, 0u32);
+        (self.port.preferred_mode)(self.port.context, &mut width, &mut height)
+            .then(|| Mode::new(width, height))
+    }
+
+    fn change_mode(
+        &mut self,
+        mode: Mode,
+        deadline: &mut super::Deadline,
+    ) -> Result<(), &'static str> {
+        let changed = (self.port.change_mode)(
+            self.port.context,
+            mode.width,
+            mode.height,
+            deadline_keep_waiting,
+            deadline as *mut super::Deadline as usize,
+        );
+        match changed {
+            true => Ok(()),
+            false => Err("the display could not change to the mode"),
+        }
+    }
 }
 
 extern "C" fn probe_install_scanout(context: usize, port: *const abi::ScanoutPort) -> abi::Outcome {
@@ -762,6 +861,32 @@ extern "C" fn probe_install_scanout(context: usize, port: *const abi::ScanoutPor
     }
 }
 
+extern "C" fn probe_boot_framebuffer(
+    context: usize,
+    framebuffer: *mut abi::BootFramebuffer,
+) -> bool {
+    let context = context_of(context);
+    let given = context
+        .probe
+        .as_deref()
+        .and_then(|probe| probe.boot_framebuffer());
+    let Some(given) = given.filter(|_| !framebuffer.is_null()) else {
+        return false;
+    };
+    // SAFETY: the module passed a writable `BootFramebuffer` for the answer.
+    unsafe {
+        framebuffer.write(abi::BootFramebuffer {
+            address: given.address,
+            size: given.size,
+            width: given.width,
+            height: given.height,
+            stride_pixels: given.stride_pixels,
+            format: given.format,
+        })
+    };
+    true
+}
+
 static HOST: SpinLock<Option<&'static Host>> = SpinLock::new(None);
 
 /// The kernel's services to modules, made once.
@@ -771,6 +896,8 @@ fn host<P: Platform>() -> &'static Host {
         return host;
     }
     *SERVICES.lock() = Some(Services {
+        spawn: spawn_for::<P>,
+        sleep: sleep_for::<P>,
         write_log: crate::console::write::<P>,
         ticks: P::clock_ticks,
         make_instructions_visible: P::make_instructions_visible,
@@ -786,6 +913,10 @@ fn host<P: Platform>() -> &'static Host {
         install_network: host_install_network,
         install_sound: host_install_sound,
         write_back: host_write_back,
+        spawn: host_spawn,
+        sleep: host_sleep,
+        read_file: host_read_file,
+        summary: host_summary,
         direct_map_offset: FRAMES
             .lock()
             .as_ref()
@@ -1093,6 +1224,7 @@ fn offer_with(
         install_framebuffer_display: probe_install_framebuffer_display,
         connect_display_interrupt: probe_connect_display_interrupt,
         install_scanout: probe_install_scanout,
+        boot_framebuffer: probe_boot_framebuffer,
     };
     let mut binding = Binding::Unbound;
     *PROBING.lock() = address;

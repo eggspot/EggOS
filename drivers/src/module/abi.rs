@@ -47,6 +47,42 @@ pub struct Host {
     pub direct_map_offset: usize,
     /// Writes `bytes` at `at` back from the CPU's caches, for a device that does not snoop.
     pub write_back: extern "C" fn(at: *const u8, bytes: usize),
+    /// Starts a kernel thread running `run(context)`; false when it could not.
+    pub spawn: extern "C" fn(run: extern "C" fn(context: usize), context: usize) -> bool,
+    /// Puts the calling thread to sleep for `microseconds`.
+    pub sleep: extern "C" fn(microseconds: u64),
+    /// The regular file at the `path_bytes` of path at `path`, whole, when it is there and at
+    /// most `largest` bytes, into `file` (heap memory the module gives back with `release`,
+    /// alignment 8); false otherwise.
+    pub read_file: extern "C" fn(
+        path: *const u8,
+        path_bytes: usize,
+        largest: u64,
+        file: *mut FileBytes,
+    ) -> bool,
+    /// Adds a line to what `/proc/driver/display` says about the GPUs.
+    pub summary: extern "C" fn(text: *const u8, bytes: usize),
+}
+
+/// A file's bytes the host read.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FileBytes {
+    pub data: *mut u8,
+    pub bytes: usize,
+}
+
+/// The framebuffer the firmware left lit.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BootFramebuffer {
+    pub address: u64,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride_pixels: u32,
+    /// The handoff's pixel format code.
+    pub format: u32,
 }
 
 /// DMA memory: where the CPU reaches it, the device's address of it, and its bytes.
@@ -136,6 +172,8 @@ pub struct ProbeCalls {
     pub connect_display_interrupt: extern "C" fn(context: usize) -> bool,
     /// Installs `port` as the kernel's display.
     pub install_scanout: extern "C" fn(context: usize, port: *const ScanoutPort) -> Outcome,
+    /// The framebuffer the firmware lit, into `framebuffer`; false without one.
+    pub boot_framebuffer: extern "C" fn(context: usize, framebuffer: *mut BootFramebuffer) -> bool,
 }
 
 /// A rectangle of a frame, in pixels.
@@ -186,6 +224,18 @@ pub struct ScanoutPort {
     pub sinks: extern "C" fn(context: usize, out: *mut u8, capacity: usize) -> usize,
     /// The firmware file it wants once the file systems are mounted, zero-padded; empty for none.
     pub firmware: [u8; PATH_BYTES],
+    /// Whether [`Self::change_mode`] can work.
+    pub can_change_mode: bool,
+    /// Shows a new, blank frame of `width` by `height`, polling while `keep_waiting(deadline)`.
+    pub change_mode: extern "C" fn(
+        context: usize,
+        width: u32,
+        height: u32,
+        keep_waiting: extern "C" fn(deadline: usize) -> bool,
+        deadline: usize,
+    ) -> bool,
+    /// The size the screen prefers, into `width` and `height`; false when it has no say.
+    pub preferred_mode: extern "C" fn(context: usize, width: *mut u32, height: *mut u32) -> bool,
 }
 
 /// The call installing a framebuffer display: the context, where the pixels are mapped, the

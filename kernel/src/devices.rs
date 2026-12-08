@@ -387,9 +387,9 @@ pub fn wifi_status() -> alloc::string::String {
 /// What the GPUs without a display driver of their own said at probe (D448): one line each.
 pub fn display_hardware_text() -> alloc::string::String {
     #[cfg(any(test, feature = "vendor-gpus"))]
-    return vendor_gpus::summary();
+    return vendor_gpus::summary() + &modules::summary();
     #[cfg(not(any(test, feature = "vendor-gpus")))]
-    return alloc::string::String::new();
+    return modules::summary();
 }
 
 /// Starts loading the Intel display's firmware (D444), or AMD's display microcontroller's

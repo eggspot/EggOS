@@ -329,6 +329,20 @@ extern "C" fn port_sinks(context: usize, out: *mut u8, capacity: usize) -> usize
     count
 }
 
+extern "C" fn port_change_mode(
+    _context: usize,
+    _width: u32,
+    _height: u32,
+    _keep_waiting: extern "C" fn(usize) -> bool,
+    _deadline: usize,
+) -> bool {
+    false
+}
+
+extern "C" fn port_preferred_mode(_context: usize, _width: *mut u32, _height: *mut u32) -> bool {
+    false
+}
+
 /// Where the driver puts its surfaces in a global GTT translating `span` bytes, below its top:
 /// the cursor, then the two buffers of `buffer_bytes` each, all aligned for the planes; `None`
 /// when they would reach the firmware's surface, which ends at `firmware_end`.
@@ -471,6 +485,9 @@ fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outc
         load_firmware: port_load_firmware,
         sinks: port_sinks,
         firmware,
+        can_change_mode: false,
+        change_mode: port_change_mode,
+        preferred_mode: port_preferred_mode,
     };
     Ok((calls.install_scanout)(calls.context, &port))
 }
