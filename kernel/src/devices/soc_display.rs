@@ -10,7 +10,8 @@
 //! second) is lit on HDMI at the screen's own mode when a screen answers; every mixer shows the
 //! pointer on its video channel. An MSM8996's MDP5 whose other interfaces are idle is lit on
 //! HDMI at the screen's own mode, split across two layer mixers when one does not reach. The
-//! DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over the same way (#199).
+//! DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over the same way, and
+//! a later DPU the firmware left dark lights its eDP panel at the panel's own mode (#199).
 
 use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
@@ -24,7 +25,11 @@ use eggos_drivers::gpu::allwinner_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::qualcomm_display::Msm8996Hdmi;
+use eggos_drivers::gpu::qualcomm_dispcc::{self, DisplayClocks, EdpClocks};
+use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
+use eggos_drivers::gpu::qualcomm_edp::{self, EdpOutput};
+use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
@@ -381,7 +386,10 @@ fn mapped_entries<const N: usize>(
     tree: &'static [u8],
     compatible: &[u8],
 ) -> Option<[Mmio; N]> {
-    let node = fdt::enabled_compatible(tree, compatible)?;
+    node_entries(probe, fdt::enabled_compatible(tree, compatible)?)
+}
+
+fn node_entries<const N: usize>(probe: &mut dyn Probe, node: fdt::Node<'_>) -> Option<[Mmio; N]> {
     let mut mapped = alloc::vec::Vec::with_capacity(N);
     for (start, length) in node.reg_entries().take(N) {
         let virt = probe
@@ -508,10 +516,109 @@ impl FlipEngine for DpuEngine {
     }
 }
 
+fn edp_nodes(tree: &'static [u8]) -> Option<(fdt::Node<'static>, fdt::Node<'static>, usize)> {
+    let blob = fdt::Fdt::new(tree).ok()?;
+    blob.nodes().map_while(Result::ok).find_map(|controller| {
+        let known = qualcomm_dp::COMPATIBLE
+            .iter()
+            .any(|compatible| controller.is_compatible(compatible));
+        if !controller.enabled || !known {
+            return None;
+        }
+        let phandle = u32::from_be_bytes(controller.phys.get(0..4)?.try_into().ok()?);
+        let phy = fdt::node_with_phandle(tree, phandle).filter(|phy| phy.enabled)?;
+        let (start, _) = controller.reg_entries().next()?;
+        Some((controller, phy, qualcomm_edp::controller_of_address(start)?))
+    })
+}
+
+fn edp_output(probe: &mut dyn Probe) -> Option<EdpOutput<Mmio>> {
+    let tree = probe.device_tree()?;
+    let (controller, phy_node, controller_number) = edp_nodes(tree)?;
+    let version = if phy_node.is_compatible(qualcomm_edp_phy::VERSION_6_COMPATIBLE) {
+        PllVersion::Six
+    } else if qualcomm_edp_phy::VERSION_4_COMPATIBLE
+        .iter()
+        .any(|compatible| phy_node.is_compatible(compatible))
+    {
+        PllVersion::Four
+    } else {
+        return None;
+    };
+    let embedded = version == PllVersion::Six
+        || controller
+            .compatible_strings()
+            .any(|compatible| compatible.ends_with(b"-edp"));
+    let (clocks, places) = qualcomm_dispcc::COMPATIBLE.iter().find_map(|&compatible| {
+        let places = EdpClocks::of_compatible(compatible)?;
+        Some((mapped_node(probe, tree, compatible)?, places))
+    })?;
+    let [ahb, aux, link, pixel] = node_entries::<4>(probe, controller)?;
+    let [phy, tx_0, tx_1, pll] = node_entries::<4>(probe, phy_node)?;
+    Some(EdpOutput {
+        dp: QualcommDp {
+            ahb,
+            aux,
+            link,
+            pixel,
+        },
+        phy: EdpPhy {
+            phy,
+            tx: [tx_0, tx_1],
+            pll,
+            version,
+            embedded,
+        },
+        clocks: DisplayClocks {
+            regs: clocks,
+            places,
+        },
+        interface: qualcomm_edp::INTERFACE_OF_CONTROLLER[controller_number],
+    })
+}
+
+/// Lights a later DPU's eDP panel at its own mode (#199) when the firmware left the DPU dark.
+fn light_qualcomm_edp(
+    probe: &mut dyn Probe,
+    dpu: &Dpu<Mmio>,
+) -> Option<Result<(u32, u32, u32, [Buffer; 2], qualcomm_dpu::Scanout), ProbeError>> {
+    let output = edp_output(probe)?;
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    let mut keep_waiting = || deadline.keep_waiting();
+    let mut pause = |microseconds| pause_on(&*probe, microseconds);
+    let (timing, link) = output.preferred_timing(&mut keep_waiting, &mut pause)?;
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    type Lit = (u32, u32, u32, [Buffer; 2], qualcomm_dpu::Scanout);
+    Some((|| -> Result<Lit, ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, true)?,
+            own_buffer(probe, bytes, true)?,
+        ];
+        let mut deadline = probe.deadline(MODE_SET_MS);
+        let scanout = output
+            .light(
+                dpu,
+                (&timing, link),
+                (buffers[0].address, stride),
+                &mut || deadline.keep_waiting(),
+                &mut |microseconds| pause_on(&*probe, microseconds),
+            )
+            .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers, scanout))
+    })())
+}
+
 fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let generation = Generation::of_compatible(first_compatible(probe, id))
         .ok_or(ProbeError::Refused("not a DPU this driver knows"))?;
     let dpu = Dpu::new(registers(probe, id)?, generation);
+    if dpu.lit_pipe().is_none()
+        && let Some(lit) = light_qualcomm_edp(probe, &dpu)
+    {
+        let (width, height, stride, buffers, scanout) = lit?;
+        return install_flipping(DpuEngine { dpu, scanout }, (width, height, stride), buffers);
+    }
     let lit = dpu
         .lit_pipe()
         .ok_or(ProbeError::Refused("the firmware lit no 32-bit pipe"))?;

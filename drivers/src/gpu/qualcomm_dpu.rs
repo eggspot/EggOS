@@ -7,6 +7,12 @@
 //! `0x15000` (`0x1000` apart). A flip writes the pipe's frame address and flushes the pipe, its
 //! layer mixer and the control path through that control path's `CTL_FLUSH`, whose bits clear
 //! once the next frame took them.
+//!
+//! A later DPU is also set to a screen's own mode on a DisplayPort interface: DMA pipe 0 at
+//! the base stage of layer mixer 0, control path 0 made active on the interface (its fetch,
+//! layer and interface registers), the interface fed from ping-pong 0, and the interface's
+//! timing generator at the screen's timing with DisplayPort's porches folded into the back
+//! porch; the flush covers the pipe, the mixer, the interface and the DisplayPort peripheral.
 
 use crate::io::RegisterIo;
 
@@ -45,6 +51,65 @@ const LAYER_EXTENSION_2: usize = 0x70;
 const LAYER_EXTENSION_4: usize = 0xb8;
 const CONTROL_FLUSH: usize = 0x18;
 const FLUSH_CONTROL: u32 = 1 << 17;
+const FLUSH_PERIPHERAL: u32 = 1 << 30;
+const FLUSH_INTERFACE: u32 = 1 << 31;
+const LAYER_EXTENSION: usize = 0x40;
+const LAYER_EXTENSION_3: usize = 0xa0;
+const BORDER_OUT: u32 = 1 << 24;
+const BASE_STAGE: u32 = 1;
+const CONTROL_TOP: usize = 0x14;
+const DEFAULT_GROUP: u32 = 0xf << 28;
+const MERGE_ACTIVE: usize = 0xe4;
+const INTERFACE_ACTIVE: usize = 0xf4;
+const FETCH_ACTIVE: usize = 0xfc;
+const INTERFACE_FLUSH: usize = 0x110;
+const PERIPHERAL_FLUSH: usize = 0x128;
+
+const SOURCE_POSITION: usize = 0x08;
+const OUTPUT_SIZE: usize = 0x0c;
+const OUTPUT_POSITION: usize = 0x10;
+const SOURCE_STRIDE_1: usize = 0x28;
+const XRGB8888_FORMAT: u32 = 0xff | FOUR_BYTES << BYTES_SHIFT | 3 << 12 | 1 << 17;
+const SOURCE_UNPACK: usize = 0x34;
+const BLUE_GREEN_RED_ALPHA: u32 = 3 << 24 | 2 << 16 | 1;
+const SOURCE_OPERATION: usize = 0x38;
+const ADDRESS_STATUS: usize = 0x70;
+
+const MIXER_BASE: usize = 0x44000;
+const MIXER_OPERATION: usize = 0x00;
+const MIXER_OUTPUT_SIZE: usize = 0x04;
+const MIXER_BORDER_0: usize = 0x08;
+const MIXER_BORDER_1: usize = 0x10;
+
+const INTERFACE_BASE: usize = 0x34000;
+const INTERFACE_STRIDE: usize = 0x1000;
+const TIMING_ENGINE: usize = 0x000;
+const INTERFACE_CONFIG: usize = 0x004;
+const ACTIVE_H_ENABLED: u32 = 1 << 29;
+const ACTIVE_V_ENABLED: u32 = 1 << 30;
+const HSYNC_CONTROL: usize = 0x008;
+const VSYNC_PERIOD: usize = 0x00c;
+const VSYNC_WIDTH: usize = 0x014;
+const DISPLAY_VSTART: usize = 0x01c;
+const DISPLAY_VEND: usize = 0x024;
+const ACTIVE_VSTART: usize = 0x02c;
+const ACTIVE_VEND: usize = 0x034;
+const DISPLAY_HCONTROL: usize = 0x03c;
+const ACTIVE_HCONTROL: usize = 0x040;
+const INTERFACE_BORDER: usize = 0x044;
+const UNDERFLOW_COLOR: usize = 0x048;
+const HSYNC_SKEW: usize = 0x04c;
+const SYNC_POLARITY: usize = 0x050;
+const INTERFACE_CONFIG_2: usize = 0x060;
+const DATA_TIMING: u32 = 1 << 4;
+const DISPLAY_DATA_HCONTROL: usize = 0x064;
+const ACTIVE_DATA_HCONTROL: usize = 0x068;
+const PANEL_FORMAT: usize = 0x090;
+const EIGHT_BITS_A_COMPONENT: u32 = 0x213f;
+const FRAME_AND_LINE_COUNTS: usize = 0x0a8;
+const INTERFACE_MUX: usize = 0x25c;
+const PING_PONG_MASK: u32 = 0xf;
+const UNDERFLOW_BLUE: u32 = 0xff;
 
 /// Where the control paths sit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +313,130 @@ impl<R: RegisterIo> Dpu<R> {
         let (register, bits) = self.flush(scanout);
         self.regs.read32(register) & bits == 0
     }
+
+    fn set_interface_timing(&self, base: usize, timing: &crate::edid::Timing) {
+        let back_porch = timing.horizontal_blank - timing.horizontal_sync_width;
+        let vertical_back_porch = timing.vertical_blank - timing.vertical_sync_width;
+        let h_period = timing.width + timing.horizontal_blank;
+        let v_period = timing.height + timing.vertical_blank;
+        let hsync_start = back_porch + timing.horizontal_sync_width;
+        let display_v_start =
+            (timing.vertical_sync_width + vertical_back_porch) * h_period + hsync_start;
+        let display_v_end = v_period * h_period - 1;
+        let active_h = (hsync_start + timing.width - 1) << 16 | hsync_start;
+        let active_v_end = display_v_start + timing.height * h_period - 1;
+        let mut polarity = 0;
+        if !timing.horizontal_sync_positive {
+            polarity |= 1 << 0;
+        }
+        if !timing.vertical_sync_positive {
+            polarity |= 1 << 1;
+        }
+        let configuration = self.regs.read32(base + INTERFACE_CONFIG);
+        let writes = [
+            (TIMING_ENGINE, 0),
+            (HSYNC_CONTROL, h_period << 16 | timing.horizontal_sync_width),
+            (VSYNC_PERIOD, v_period * h_period),
+            (VSYNC_WIDTH, timing.vertical_sync_width * h_period),
+            (DISPLAY_HCONTROL, active_h),
+            (DISPLAY_VSTART, display_v_start),
+            (DISPLAY_VEND, display_v_end),
+            (ACTIVE_HCONTROL, active_h),
+            (ACTIVE_VSTART, display_v_start),
+            (ACTIVE_VEND, active_v_end),
+            (INTERFACE_BORDER, 0),
+            (UNDERFLOW_COLOR, UNDERFLOW_BLUE),
+            (HSYNC_SKEW, 0),
+            (SYNC_POLARITY, polarity),
+            (FRAME_AND_LINE_COUNTS, 3),
+            (
+                INTERFACE_CONFIG,
+                configuration | ACTIVE_H_ENABLED | ACTIVE_V_ENABLED,
+            ),
+            (PANEL_FORMAT, EIGHT_BITS_A_COMPONENT),
+            (INTERFACE_CONFIG_2, DATA_TIMING),
+            (DISPLAY_DATA_HCONTROL, active_h),
+            (ACTIVE_DATA_HCONTROL, 0),
+        ];
+        for (register, value) in writes {
+            self.regs.write32(base + register, value);
+        }
+    }
+
+    /// Lights DisplayPort interface `interface` at `timing`, showing the frame at `address`
+    /// (below 4 GiB, rows `stride` bytes apart) through control path 0: the scanout to flip,
+    /// or `None` on an early DPU, whose control paths are not active ones.
+    pub fn set_mode(
+        &self,
+        interface: usize,
+        timing: &crate::edid::Timing,
+        address: u64,
+        stride: u32,
+    ) -> Option<Scanout> {
+        if self.generation != Generation::Later {
+            return None;
+        }
+        let scanout = Scanout {
+            pipe: Pipe::Dma(0),
+            mixer: 0,
+            control_path: 0,
+        };
+        let size = timing.height << 16 | timing.width;
+        let pipe = scanout.pipe.base();
+        let pipe_writes = [
+            (SOURCE_SIZE, size),
+            (SOURCE_POSITION, 0),
+            (OUTPUT_SIZE, size),
+            (OUTPUT_POSITION, 0),
+            (SOURCE_ADDRESS, address as u32),
+            (SOURCE_STRIDE, stride & HALF_MASK),
+            (SOURCE_STRIDE_1, 0),
+            (SOURCE_FORMAT, XRGB8888_FORMAT),
+            (SOURCE_UNPACK, BLUE_GREEN_RED_ALPHA),
+            (SOURCE_OPERATION, 0),
+            (ADDRESS_STATUS, 0),
+        ];
+        for (register, value) in pipe_writes {
+            self.regs.write32(pipe + register, value);
+        }
+        for (register, value) in [
+            (MIXER_OPERATION, 0),
+            (MIXER_OUTPUT_SIZE, size),
+            (MIXER_BORDER_0, 0),
+            (MIXER_BORDER_1, 0),
+        ] {
+            self.regs.write32(MIXER_BASE + register, value);
+        }
+        let control = self.generation.control_path(0);
+        let interface_bit = 1u32 << interface;
+        let control_writes = [
+            (layer_register(0), BASE_STAGE << 18 | BORDER_OUT),
+            (LAYER_EXTENSION, 0),
+            (LAYER_EXTENSION_2, 0),
+            (LAYER_EXTENSION_3, 0),
+            (LAYER_EXTENSION_4, 0),
+            (CONTROL_TOP, DEFAULT_GROUP),
+            (INTERFACE_ACTIVE, interface_bit),
+            (MERGE_ACTIVE, 0),
+            (FETCH_ACTIVE, 1 << 0),
+        ];
+        for (register, value) in control_writes {
+            self.regs.write32(control + register, value);
+        }
+        let base = INTERFACE_BASE + interface * INTERFACE_STRIDE;
+        let mux = self.regs.read32(base + INTERFACE_MUX) & !PING_PONG_MASK;
+        self.regs.write32(base + INTERFACE_MUX, mux);
+        self.set_interface_timing(base, timing);
+        self.regs
+            .write32(control + INTERFACE_FLUSH, interface_bit);
+        self.regs
+            .write32(control + PERIPHERAL_FLUSH, interface_bit);
+        let (flush, bits) = self.flush(scanout);
+        self.regs
+            .write32(flush, bits | FLUSH_INTERFACE | FLUSH_PERIPHERAL);
+        self.regs.write32(base + TIMING_ENGINE, 1);
+        Some(scanout)
+    }
 }
 
 #[cfg(test)]
@@ -304,5 +493,42 @@ mod tests {
         assert_eq!((lit.scanout.mixer, lit.scanout.control_path), (5, 1));
         assert_eq!(mixer_flush_bit(5), 1 << 20);
         assert_eq!(Generation::of_compatible(b"qcom,mdp5"), None);
+        assert!(dpu.set_mode(5, &edp_timing(), 0, 0).is_none());
+    }
+
+    fn edp_timing() -> crate::edid::Timing {
+        crate::edid::Timing {
+            clock_khz: 347_710,
+            width: 2880,
+            height: 1800,
+            horizontal_blank: 160,
+            vertical_blank: 106,
+            horizontal_sync_offset: 48,
+            horizontal_sync_width: 32,
+            vertical_sync_offset: 3,
+            vertical_sync_width: 6,
+            horizontal_sync_positive: true,
+            vertical_sync_positive: false,
+        }
+    }
+
+    #[test]
+    fn snapdragon_x_s_edp_interface_is_lit_through_an_active_control_path() {
+        let dpu = Dpu::new(FakeRegs::default(), Generation::Later);
+        let scanout = dpu
+            .set_mode(5, &edp_timing(), 0x9000_0000, 11520)
+            .unwrap();
+        assert_eq!(scanout.pipe, Pipe::Dma(0));
+        let writes = dpu.regs.writes();
+        let interface = 0x34000 + 5 * 0x1000;
+        assert!(writes.contains(&(0x24030, XRGB8888_FORMAT)));
+        assert!(writes.contains(&(0x44004, 1800 << 16 | 2880)));
+        assert!(writes.contains(&(0x15000, 1 << 18 | 1 << 24)));
+        assert!(writes.contains(&(0x15000 + 0xf4, 1 << 5)));
+        assert!(writes.contains(&(interface + HSYNC_CONTROL, 3040 << 16 | 32)));
+        assert!(writes.contains(&(interface + DISPLAY_HCONTROL, (160 + 2879) << 16 | 160)));
+        let flush = 1 << 11 | 1 << 6 | 1 << 17 | 1 << 30 | 1 << 31;
+        assert!(writes.contains(&(0x15018, flush)));
+        assert_eq!(writes.last(), Some(&(interface + TIMING_ENGINE, 1)));
     }
 }

@@ -144,6 +144,8 @@ pub struct Node<'a> {
     /// An Apple display coprocessor's `apple,dcp-index`: which of the display subsystem's
     /// `iommus` entries is its display pipe's DART (0 when absent).
     pub dcp_index: Option<u32>,
+    /// The node's `phys`: each PHY's phandle and specifier cells (empty when absent).
+    pub phys: &'a [u8],
 }
 
 impl<'a> Node<'a> {
@@ -188,6 +190,7 @@ impl<'a> Node<'a> {
             own_address_cells: None,
             iommu_cells: None,
             dcp_index: None,
+            phys: &[],
         }
     }
 
@@ -554,6 +557,7 @@ enum Property {
     InterruptMapMask,
     IommuCells,
     DcpIndex,
+    Phys,
 }
 
 fn property(name: &[u8]) -> Option<Property> {
@@ -592,6 +596,7 @@ fn property(name: &[u8]) -> Option<Property> {
         b"interrupt-map-mask" => InterruptMapMask,
         b"#iommu-cells" => IommuCells,
         b"apple,dcp-index" => DcpIndex,
+        b"phys" => Phys,
         _ => return None,
     })
 }
@@ -638,6 +643,7 @@ fn apply<'a>(node: &mut Node<'a>, own: &mut Level<'a>, name: &[u8], value: &'a [
         Property::InterruptMapMask => node.interrupt_map_mask = value,
         Property::IommuCells => node.iommu_cells = cell,
         Property::DcpIndex => node.dcp_index = cell,
+        Property::Phys => node.phys = value,
     }
 }
 

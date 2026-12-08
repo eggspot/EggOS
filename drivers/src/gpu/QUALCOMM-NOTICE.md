@@ -19,6 +19,13 @@ The PHY's drive levels and fixed PLL values are the hardware's register values.
 The DPU's pipe, control-path and layer-mixer layout and blend-stage fields (`qualcomm_dpu.rs`,
 #199) were learned the same way from Linux's `disp/dpu1/` (`dpu_hw_ctl.c`, `dpu_hw_sspp.c` and
 the catalogs `dpu_4_0_sdm845.h` to `dpu_9_2_x1e80100.h`).
+The DPU's mode setting, the DisplayPort controller (`qualcomm_dp.rs`), the eDP/DP PHY
+(`qualcomm_edp_phy.rs`), the display clocks (`qualcomm_dispcc.rs`) and their glue
+(`qualcomm_edp.rs`) were learned the same way from Linux's `disp/dpu1/dpu_hw_intf.c`,
+`dpu_hw_lm.c`, `dpu_encoder_phys_vid.c`, `dp/dp_aux.c`, `dp_catalog.c`, `dp_ctrl.c`,
+`dp_panel.c`, `dp_display.c` and `dp_reg.h`, `drivers/phy/qualcomm/phy-qcom-edp.c` and its
+QSERDES headers, and `drivers/clk/qcom/dispcc-sc8280xp.c`, `dispcc-x1e80100.c` and
+`clk-rcg2.c`. The PHY's per-rate PLL values and drive tables are the hardware's register values.
 
 ## Qualcomm Little Kernel
 
