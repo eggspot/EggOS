@@ -352,6 +352,18 @@ impl Endpoint {
         self.receive.ok_or(EpicError::Malformed)?.read_entry()
     }
 
+    /// Takes a mailbox message that came between commands and reads every entry it left in
+    /// the receive ring: how many there were (notifications the service sent by itself).
+    pub fn take_unasked(&mut self, link: &mut dyn Link, payload: u64) -> Result<usize, EpicError> {
+        self.handle(link, payload)?;
+        let mut read = 0;
+        while let Some(ring) = self.receive.filter(|ring| ring.has_entry()) {
+            ring.read_entry()?;
+            read += 1;
+        }
+        Ok(read)
+    }
+
     /// Writes an entry and tells the coprocessor the new write pointer.
     pub fn transmit(
         &mut self,

@@ -87,6 +87,9 @@ pub struct Host {
         extern "C" fn(status: extern "C" fn(out: *mut u8, capacity: usize) -> usize),
     /// Installs one of the kernel's input devices; false when there is no room for another.
     pub install_input: extern "C" fn(port: *const InputPort) -> bool,
+    /// Gives back DMA memory [`Self::dma_allocate`] gave, by the block's physical address,
+    /// once no device reaches it; false when the host gave no such block.
+    pub dma_release: extern "C" fn(physical: u64) -> bool,
 }
 
 /// A file's bytes the host read.

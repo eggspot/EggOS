@@ -241,9 +241,25 @@ extern "C" fn host_dma_allocate(bytes: usize, block: *mut abi::DmaBlock) -> bool
         bytes: DmaMemory::len(&region),
         physical: region.physical(),
     };
-    core::mem::forget(region);
+    MODULE_DMA.lock().push(region);
     // SAFETY: the module passed a writable `DmaBlock` for the answer.
     unsafe { block.write(given) };
+    true
+}
+
+/// The DMA memory modules were given, until they give it back.
+static MODULE_DMA: SpinLock<Vec<super::dma::DmaRegion>> = SpinLock::new(Vec::new());
+
+extern "C" fn host_dma_release(physical: u64) -> bool {
+    let region = {
+        let mut given = MODULE_DMA.lock();
+        let Some(index) = given.iter().position(|region| region.physical() == physical) else {
+            return false;
+        };
+        given.swap_remove(index)
+    };
+    // SAFETY: the module gives a block back once no device it drives reaches it.
+    unsafe { region.free() };
     true
 }
 
@@ -1291,6 +1307,7 @@ pub(crate) fn host<P: Platform>() -> &'static Host {
         install_wireless: host_install_wireless,
         publish_wireless_status: host_publish_wireless_status,
         install_input: host_install_input,
+        dma_release: host_dma_release,
         direct_map_offset: FRAMES
             .lock()
             .as_ref()

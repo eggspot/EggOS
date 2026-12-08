@@ -9,6 +9,9 @@ pub mod mailbox;
 pub mod properties;
 pub mod rtkit;
 
-/// The devices the `apple-display` driver module takes (#221): Apple's display coprocessor.
-pub const DISPLAY_MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] =
-    &[crate::module::index::ModuleMatch::Compatible(b"apple,dcp")];
+/// The devices the `apple-display` driver module takes (#221): Apple's display coprocessors,
+/// the built-in screen's and the external ports' (`dcpext`).
+pub const DISPLAY_MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] = &[
+    crate::module::index::ModuleMatch::Compatible(b"apple,dcp"),
+    crate::module::index::ModuleMatch::Compatible(b"apple,dcpext"),
+];

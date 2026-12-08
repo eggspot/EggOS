@@ -139,6 +139,11 @@ pub struct Node<'a> {
     /// The node's own `#address-cells`, which an `interrupt-map` entry naming it as the parent
     /// counts (none when absent).
     pub own_address_cells: Option<u32>,
+    /// An IOMMU's own `#iommu-cells`: the cells after its phandle in an `iommus` entry.
+    pub iommu_cells: Option<u32>,
+    /// An Apple display coprocessor's `apple,dcp-index`: which of the display subsystem's
+    /// `iommus` entries is its display pipe's DART (0 when absent).
+    pub dcp_index: Option<u32>,
 }
 
 impl<'a> Node<'a> {
@@ -181,6 +186,8 @@ impl<'a> Node<'a> {
             interrupt_map: &[],
             interrupt_map_mask: &[],
             own_address_cells: None,
+            iommu_cells: None,
+            dcp_index: None,
         }
     }
 
@@ -545,6 +552,8 @@ enum Property {
     IommuMap,
     InterruptMap,
     InterruptMapMask,
+    IommuCells,
+    DcpIndex,
 }
 
 fn property(name: &[u8]) -> Option<Property> {
@@ -581,6 +590,8 @@ fn property(name: &[u8]) -> Option<Property> {
         b"iommu-map" => IommuMap,
         b"interrupt-map" => InterruptMap,
         b"interrupt-map-mask" => InterruptMapMask,
+        b"#iommu-cells" => IommuCells,
+        b"apple,dcp-index" => DcpIndex,
         _ => return None,
     })
 }
@@ -625,6 +636,8 @@ fn apply<'a>(node: &mut Node<'a>, own: &mut Level<'a>, name: &[u8], value: &'a [
         Property::IommuMap => node.iommu_map = value,
         Property::InterruptMap => node.interrupt_map = value,
         Property::InterruptMapMask => node.interrupt_map_mask = value,
+        Property::IommuCells => node.iommu_cells = cell,
+        Property::DcpIndex => node.dcp_index = cell,
     }
 }
 

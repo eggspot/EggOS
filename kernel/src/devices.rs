@@ -411,8 +411,11 @@ pub fn display_hardware_text() -> alloc::string::String {
 }
 
 /// Starts loading the Intel display's firmware (D444), or AMD's display microcontroller's
-/// (D514), or NVIDIA's GSP-RM (D522), once the file systems are mounted.
+/// (D514), or NVIDIA's GSP-RM (D522), once the file systems are mounted; and the thread that keeps
+/// Apple's DCPs answered (#196).
 pub fn start_display_firmware<P: eggos_hal::Platform>() {
+    #[cfg(any(test, feature = "apple-display"))]
+    let _ = apple_display::start::<P>();
     #[cfg(any(test, feature = "intel-display"))]
     let _ = intel_display::start_firmware::<P>();
     #[cfg(any(test, feature = "vendor-gpus"))]

@@ -163,6 +163,13 @@ impl DisplayService {
         self.call(link, SET_POWER, &[u8::from(on)]).map(|_| ())
     }
 
+    /// Takes a message for the service's endpoint that came while no call was waiting:
+    /// whether the service said something by itself (a screen plugged or unplugged), so the
+    /// hot-plug state is worth asking again.
+    pub fn take_unasked(&mut self, link: &mut dyn Link, payload: u64) -> Result<bool, EpicError> {
+        Ok(self.endpoint.take_unasked(link, payload)? > 0)
+    }
+
     /// Whether a screen is attached, and how many timing and color modes it reports.
     pub fn hot_plug(&mut self, link: &mut dyn Link) -> Result<Option<(u32, u32)>, EpicError> {
         let output = self.call(link, GET_HOT_PLUG, &[])?;
@@ -241,8 +248,20 @@ impl DisplayService {
 
     /// Shows `surface` on layer 0 at the next frame, whole, through a swap.
     pub fn swap(&mut self, link: &mut dyn Link, surface: &Surface) -> Result<(), EpicError> {
+        let whole = [surface.width, surface.height, 0, 0];
+        self.swap_into(link, surface, whole)
+    }
+
+    /// Shows `surface` on layer 0 at the next frame, whole, scaled into `destination` (its
+    /// width, height, left and top on the screen) through a swap: a mirror of another screen.
+    pub fn swap_into(
+        &mut self,
+        link: &mut dyn Link,
+        surface: &Surface,
+        destination: [u32; 4],
+    ) -> Result<(), EpicError> {
         self.call(link, SWAP_BEGIN, &[])?;
-        let rectangle = [surface.width, surface.height, 0, 0];
+        let source = [surface.width, surface.height, 0, 0];
         let mut input = Vec::new();
         input.extend_from_slice(&0u32.to_le_bytes());
         input.extend_from_slice(&0u32.to_le_bytes());
@@ -250,7 +269,7 @@ impl DisplayService {
         if self.firmware == Firmware::From13_3 {
             input.extend_from_slice(&[0; 8]);
         }
-        for _ in 0..2 {
+        for rectangle in [source, destination] {
             for word in rectangle {
                 input.extend_from_slice(&word.to_le_bytes());
             }
@@ -259,6 +278,16 @@ impl DisplayService {
         self.call(link, SWAP_SET_LAYER, &input)?;
         self.call(link, SWAP_END, &[0; SWAP_END_BYTES]).map(|_| ())
     }
+}
+
+/// The valid timing mode of `width` by `height`, the fastest of them; `None` when the screen
+/// takes no such size.
+pub fn mode_of_size(modes: &[TimingMode], width: u32, height: u32) -> Option<TimingMode> {
+    modes
+        .iter()
+        .copied()
+        .filter(|mode| mode.valid != 0 && mode.width == width && mode.height == height)
+        .max_by_key(|mode| mode.refresh)
 }
 
 /// The timing mode to light: valid first, then no larger than 1920 by 1200 at 60 Hz, then the
@@ -340,5 +369,23 @@ mod tests {
         };
         let colors = [color(30, 2), color(24, 1), color(30, 1), color(36, 1)];
         assert_eq!(choose_color(&colors), Some(color(30, 1)));
+    }
+
+    #[test]
+    fn a_size_picks_its_fastest_valid_mode() {
+        let mode = |valid, width, height, hertz: u32| TimingMode {
+            valid,
+            width,
+            height,
+            refresh: hertz << 16,
+        };
+        let modes = [
+            mode(1, 2560, 1440, 60),
+            mode(1, 2560, 1440, 120),
+            mode(0, 2560, 1440, 144),
+            mode(1, 1920, 1080, 60),
+        ];
+        assert_eq!(mode_of_size(&modes, 2560, 1440), Some(modes[1]));
+        assert_eq!(mode_of_size(&modes, 3840, 2160), None);
     }
 }
