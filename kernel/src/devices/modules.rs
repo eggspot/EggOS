@@ -362,6 +362,16 @@ extern "C" fn host_ticks() -> u64 {
         .map_or(0, |services| (services.ticks)())
 }
 
+/// The network stack's adapter over a module's `port`, as a module's install gets it.
+pub(crate) fn network_adapter(port: abi::NetworkPort) -> Box<dyn crate::net::NetDevice> {
+    Box::new(ModuleNetwork {
+        port,
+        function: None,
+        mtu: (port.mtu as usize).max(SMALLEST_MTU),
+        wake: false,
+    })
+}
+
 extern "C" fn host_install_network(port: *const abi::NetworkPort) -> bool {
     if port.is_null() {
         return false;
@@ -475,12 +485,7 @@ extern "C" fn host_install_wireless(port: *const abi::NetworkPort) -> bool {
     let Some(attach) = SERVICES.lock().as_ref().map(|services| services.attach_wireless) else {
         return false;
     };
-    attach(Box::new(ModuleNetwork {
-        port,
-        function: None,
-        mtu: (port.mtu as usize).max(SMALLEST_MTU),
-        wake: false,
-    }))
+    attach(network_adapter(port))
 }
 
 type StatusText = extern "C" fn(out: *mut u8, capacity: usize) -> usize;
@@ -1242,7 +1247,7 @@ extern "C" fn probe_boot_framebuffer(
 static HOST: SpinLock<Option<&'static Host>> = SpinLock::new(None);
 
 /// The kernel's services to modules, made once.
-fn host<P: Platform>() -> &'static Host {
+pub(crate) fn host<P: Platform>() -> &'static Host {
     let mut kept = HOST.lock();
     if let Some(host) = *kept {
         return host;

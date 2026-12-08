@@ -73,7 +73,7 @@ fn iterations_of(name: &str) -> (u64, u64) {
 pub type Benchmark<P> = (&'static str, fn(&mut Memory<P>, u64));
 
 /// Every benchmark for platform `P`, in run order.
-pub fn all<P: Platform>() -> [Benchmark<P>; 70] {
+pub fn all<P: Platform>() -> [Benchmark<P>; 73] {
     [
         ("empty_loop", |_, n| empty_loop(n)),
         ("clock_read", |_, n| clock_read::<P>(n)),
@@ -185,6 +185,9 @@ pub fn all<P: Platform>() -> [Benchmark<P>; 70] {
         ("text_area_wrap_64k", |_, n| text_area_wrap_64k(n)),
         ("block_read_4k_qd8", |_, n| block_read_4k_qd8::<P>(n)),
         ("net_rx_wakeup", |_, n| net_rx_wakeup::<P>(n)),
+        ("module_event_wakeup", |_, n| module_event_wakeup::<P>(n)),
+        ("net_transmit_builtin_fake", |_, n| net_transmit_builtin_fake(n)),
+        ("net_transmit_module_fake", |_, n| net_transmit_module_fake(n)),
         ("math_sin_f64", |_, n| math_sin_f64(n)),
         ("math_exp_f64", |_, n| math_exp_f64(n)),
         ("gfx_zoom_full_frame", |_, n| gfx_zoom_full_frame(n)),
@@ -302,6 +305,125 @@ fn net_rx_wakeup<P: Platform>(n: u64) {
     if let Err(problem) = raise_and_wake_round_trips::<P>(&FRAMES, &TAKEN, n) {
         panic!("net_rx_wakeup: {problem}");
     }
+}
+
+fn module_event_wakeup<P: Platform>(n: u64) {
+    static FRAMES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static TAKEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let host = crate::devices::modules::host::<P>();
+    let handle = |kept: &core::sync::atomic::AtomicUsize| match kept.load(Ordering::Acquire) {
+        0 => {
+            let made = (host.event_new)();
+            kept.store(made, Ordering::Release);
+            made
+        }
+        made => made,
+    };
+    let (frames, taken) = (handle(&FRAMES), handle(&TAKEN));
+    if frames == 0 || taken == 0 {
+        panic!("module_event_wakeup: the host had no events left");
+    }
+    let patience_us = WAKEUP_PATIENCE_SECONDS * 1_000_000;
+    let frames_seen = (host.event_raised)(frames);
+    let Ok(module_thread) = thread::spawn::<P, _>(move || {
+        let mut seen = frames_seen;
+        for _ in 0..n {
+            seen = (host.event_wait)(frames, seen, u64::MAX);
+            (host.event_raise)(taken);
+        }
+    }) else {
+        return;
+    };
+    let mut taken_seen = (host.event_raised)(taken);
+    for _ in 0..n {
+        (host.event_raise)(frames);
+        let raised = (host.event_wait)(taken, taken_seen, patience_us);
+        if raised == taken_seen {
+            panic!("module_event_wakeup: the module's thread did not answer within a second");
+        }
+        taken_seen = raised;
+    }
+    module_thread.join::<P>();
+    thread::disable_preemption::<P>();
+}
+
+static TRANSMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
+const BENCH_FRAME: [u8; 64] = [0x5a; 64];
+
+struct CountingAdapter;
+
+impl crate::net::NetDevice for CountingAdapter {
+    fn mac(&self) -> eggos_net::ethernet::MacAddress {
+        eggos_net::ethernet::MacAddress([2, 0, 0, 0, 0, 1])
+    }
+
+    fn mtu(&self) -> usize {
+        1500
+    }
+
+    fn is_link_up(&self) -> bool {
+        true
+    }
+
+    fn receive(&mut self, _frame: &mut [u8]) -> Option<usize> {
+        None
+    }
+
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+        TRANSMITTED_BYTES.fetch_add(frame.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+extern "C" fn counting_link_up(_context: usize) -> bool {
+    true
+}
+
+extern "C" fn counting_receive(_context: usize, _buffer: *mut u8, _capacity: usize) -> usize {
+    0
+}
+
+extern "C" fn counting_transmit(_context: usize, _frame: *const u8, bytes: usize) -> bool {
+    TRANSMITTED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    true
+}
+
+extern "C" fn counting_set_mtu(_context: usize, _mtu: u32) -> bool {
+    false
+}
+
+extern "C" fn counting_set_wake(_context: usize, _on: bool) -> bool {
+    false
+}
+
+fn transmit_frames(device: &mut dyn crate::net::NetDevice, n: u64) {
+    for _ in 0..n {
+        if device.transmit(black_box(&BENCH_FRAME)).is_err() {
+            panic!("the counting adapter refused a frame");
+        }
+    }
+}
+
+fn net_transmit_builtin_fake(n: u64) {
+    let mut device: Box<dyn crate::net::NetDevice> = Box::new(CountingAdapter);
+    transmit_frames(&mut *device, n);
+}
+
+fn net_transmit_module_fake(n: u64) {
+    let mut device = crate::devices::modules::network_adapter(
+        eggos_drivers::module::abi::NetworkPort {
+            context: 0,
+            mac: [2, 0, 0, 0, 0, 1],
+            mtu: 1500,
+            link_up: counting_link_up,
+            receive: counting_receive,
+            transmit: counting_transmit,
+            max_mtu: 1500,
+            set_mtu: counting_set_mtu,
+            set_wake: counting_set_wake,
+        },
+    );
+    transmit_frames(&mut *device, n);
 }
 
 fn raise_and_wake_round_trips<P: Platform>(
