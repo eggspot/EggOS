@@ -11,6 +11,11 @@
 //! driver's device; methods (`count << 18 | offset`) then go through the push buffer, the
 //! channel's PUT register in BAR 0 moved past them. Layouts and numbers are NVIDIA's r535 ABI
 //! (the MIT-licensed open GPU kernel modules, `NVIDIA-NOTICE.md`).
+//!
+//! Part 4 (D792): a window channel for any window, each head's cursor channel (a PIO channel,
+//! its instance the head), and video memory reserved in GSP-RM's heap at a fixed offset
+//! (`NV01_MEMORY_LOCAL_USER`, contiguous, 4 KiB pages), so the surfaces the kernel flips
+//! between are not handed to anyone else.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -85,6 +90,20 @@ const DP_TRAIN_REPEATERS: u32 = 1 << 13;
 const DP_LINK_RATE_SHIFT: u32 = 8;
 const DP_STREAM_BYTES: usize = 116;
 const TRANSFER_UNIT: u32 = 64;
+const CURSOR_CLASS: u32 = 0xc67a;
+const PIO_PARAMETERS_BYTES: usize = 16;
+const LOCAL_MEMORY_CLASS: u32 = 0x0040;
+const MEMORY_PARAMETERS_BYTES: usize = 120;
+const MEMORY_FLAGS_AT: usize = 8;
+const MEMORY_ATTRIBUTES_AT: usize = 24;
+const MEMORY_SIZE_AT: usize = 64;
+const MEMORY_ALIGNMENT_AT: usize = 72;
+const MEMORY_OFFSET_AT: usize = 80;
+const FIXED_ADDRESS: u32 = 0x10;
+const CONTIGUOUS_4_KIB_VIDEO_MEMORY: u32 = 2 << 27 | 1 << 23;
+const MEMORY_ALIGNMENT: u64 = 4096;
+/// The handle of the video memory reserved for the kernel's surfaces.
+pub const SURFACE_MEMORY: u32 = 0x5f00_0001;
 
 /// GSP-RM's internal client, device and subdevice handles in its static information `answer`.
 pub fn internal_handles(answer: &[u8]) -> Option<(u32, u32, u32)> {
@@ -215,12 +234,14 @@ pub fn configure_stream(
     ask(call, DP_STREAM, &question).map(|_| ())
 }
 
-/// Registers window 0's push buffer (device address and bytes in system memory) with GSP-RM's
-/// internal subdevice and makes window 0's channel under the display object (D530).
+/// Registers window `index`'s push buffer (device address and bytes in system memory) with
+/// GSP-RM's internal subdevice and makes the window's channel under the display object (D530,
+/// any window D792).
 pub fn bring_up_window(
     call: &mut RpcCall<'_>,
     setup: &CoreSetup,
     push_buffer: (u64, u64),
+    index: u32,
 ) -> Result<(), DisplayError> {
     let (root, _, window, _) = setup.classes;
     let mut push = [0u8; 40];
@@ -229,6 +250,7 @@ pub fn bring_up_window(
     push[16..24].copy_from_slice(&(push_buffer.1 - 1).to_le_bytes());
     put(&mut push, 24, 1);
     put(&mut push, 28, window);
+    put(&mut push, 32, index);
     push[36] = 1;
     let payload = control_call(
         setup.internal_client,
@@ -238,10 +260,63 @@ pub fn bring_up_window(
     );
     let answer = call(CONTROL, &payload).map_err(DisplayError::Call)?;
     answered(&answer, CONTROL_STATUS, CONTROL_HEADER_BYTES)?;
-    let parameters = [0u8; CHANNEL_PARAMETERS_BYTES];
-    let channel = alloc_call(CLIENT, root << 16, window << 16, window, &parameters);
+    let mut parameters = [0u8; CHANNEL_PARAMETERS_BYTES];
+    put(&mut parameters, 0, index);
+    let channel = alloc_call(CLIENT, root << 16, window << 16 | index, window, &parameters);
     let answer = call(ALLOC, &channel).map_err(DisplayError::Call)?;
     answered(&answer, ALLOC_STATUS, ALLOC_HEADER_BYTES).map(|_| ())
+}
+
+/// Makes head `head`'s cursor channel under the display object (D792).
+pub fn bring_up_cursor(
+    call: &mut RpcCall<'_>,
+    setup: &CoreSetup,
+    head: u32,
+) -> Result<(), DisplayError> {
+    let (root, _, _, _) = setup.classes;
+    let mut parameters = [0u8; PIO_PARAMETERS_BYTES];
+    put(&mut parameters, 0, head);
+    let channel = alloc_call(
+        CLIENT,
+        root << 16,
+        CURSOR_CLASS << 16 | head,
+        CURSOR_CLASS,
+        &parameters,
+    );
+    let answer = call(ALLOC, &channel).map_err(DisplayError::Call)?;
+    answered(&answer, ALLOC_STATUS, ALLOC_HEADER_BYTES).map(|_| ())
+}
+
+/// Reserves `bytes` of video memory at byte `offset` in GSP-RM's heap for the kernel's own
+/// surfaces (D792), as object [`SURFACE_MEMORY`] under the device; the offset GSP-RM gave.
+pub fn reserve_video_memory(
+    call: &mut RpcCall<'_>,
+    offset: u64,
+    bytes: u64,
+) -> Result<u64, DisplayError> {
+    let mut parameters = [0u8; MEMORY_PARAMETERS_BYTES];
+    put(&mut parameters, 0, CLIENT);
+    put(&mut parameters, MEMORY_FLAGS_AT, FIXED_ADDRESS);
+    put(&mut parameters, MEMORY_ATTRIBUTES_AT, CONTIGUOUS_4_KIB_VIDEO_MEMORY);
+    parameters[MEMORY_SIZE_AT..MEMORY_SIZE_AT + 8].copy_from_slice(&bytes.to_le_bytes());
+    parameters[MEMORY_ALIGNMENT_AT..MEMORY_ALIGNMENT_AT + 8]
+        .copy_from_slice(&MEMORY_ALIGNMENT.to_le_bytes());
+    parameters[MEMORY_OFFSET_AT..MEMORY_OFFSET_AT + 8].copy_from_slice(&offset.to_le_bytes());
+    let payload = alloc_call(
+        CLIENT,
+        DEVICE,
+        SURFACE_MEMORY,
+        LOCAL_MEMORY_CLASS,
+        &parameters,
+    );
+    let answer = call(ALLOC, &payload).map_err(DisplayError::Call)?;
+    let returned = answered(&answer, ALLOC_STATUS, ALLOC_HEADER_BYTES)?;
+    let given = returned
+        .get(MEMORY_OFFSET_AT..MEMORY_OFFSET_AT + 8)
+        .ok_or(DisplayError::ShortAnswer)?;
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(given);
+    Ok(u64::from_le_bytes(bytes))
 }
 
 /// Hands the display its instance memory, asks its heads and windows, makes the display
@@ -496,6 +571,26 @@ mod tests {
         assert_eq!(calls[2], (CONTROL, 0xc1e0_0004, CHANNEL_PUSH_BUFFER));
         assert_eq!(calls[4], (ALLOC, CLIENT, 0xc67d << 16));
         assert_eq!(method(CORE_UPDATE, 1), 1 << 18 | 0x200);
+    }
+
+    #[test]
+    fn the_kernel_s_surfaces_are_reserved_at_their_fixed_offset() {
+        let mut asked = Vec::new();
+        let given = reserve_video_memory(
+            &mut |function, payload| {
+                asked = payload.to_vec();
+                assert_eq!(function, ALLOC);
+                Ok(payload.to_vec())
+            },
+            0x80_0000,
+            0x100_0000,
+        )
+        .unwrap();
+        assert_eq!(given, 0x80_0000);
+        assert_eq!(word(&asked, 12), Some(LOCAL_MEMORY_CLASS));
+        let parameters = &asked[ALLOC_HEADER_BYTES..];
+        assert_eq!(word(parameters, MEMORY_FLAGS_AT), Some(FIXED_ADDRESS));
+        assert_eq!(word(parameters, MEMORY_SIZE_AT), Some(0x100_0000));
     }
 
     #[test]

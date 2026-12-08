@@ -720,6 +720,29 @@ pub fn install<S: Scanout + 'static>(scanout: S) -> Result<(), S> {
     Ok(())
 }
 
+/// Hands the display over to `scanout`, a driver that took the device the current scanout
+/// drew through (NVIDIA's after GSP-RM lit its screens, D792): the picture carries over when
+/// both modes match, and all of it is flushed again. Installs it when there is no display.
+pub fn hand_over<S: Scanout + 'static>(scanout: S) {
+    let mut display = DISPLAY.lock();
+    let mut scanout: Box<dyn Scanout> = Box::new(scanout);
+    let Some(current) = display.as_mut() else {
+        *display = Some(Box::new(Display::new(scanout)));
+        return;
+    };
+    if scanout.mode() == current.scanout.mode() {
+        let old = current.scanout.pixels();
+        let new = scanout.pixels();
+        let shared = old.len().min(new.len());
+        new[..shared].copy_from_slice(&old[..shared]);
+    }
+    current.scanout = scanout;
+    current.in_flight = Damage::new();
+    current.posted = false;
+    let whole = current.scanout.mode().rect();
+    current.damage.add(whole);
+}
+
 static ROTATION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// The rotation in force (D330).

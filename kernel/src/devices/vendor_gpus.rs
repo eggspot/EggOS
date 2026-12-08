@@ -18,11 +18,14 @@ use eggos_drivers::gpu::amd_discovery::{OFFSET_FROM_TOP, display_block, dmcub_fi
 use eggos_drivers::gpu::nvidia_bios::NvidiaBios;
 use eggos_drivers::gpu::nvidia_gsp::{self, Chip};
 use eggos_drivers::gpu::nvidia_gsp_boot::{self, SharedMemory, SystemImages, WprLayout};
+use eggos_drivers::gpu::nvidia_display_mode;
 use eggos_drivers::gpu::nvidia_gsp_display;
 use eggos_drivers::gpu::nvidia_gsp_queue::{self, Queues, SequencerStep, SystemInfo};
 use eggos_drivers::gpu::{nvidia_falcon, nvidia_fwsec};
 use eggos_drivers::io::RegisterIo;
 use eggos_hal::PhysicalRange;
+
+mod nvidia_scanout;
 
 const VENDOR_AMD: u16 = 0x1002;
 const VENDOR_NVIDIA: u16 = 0x10de;
@@ -45,10 +48,12 @@ const WPR2_LOW: usize = 0x1f_a824;
 const WPR2_HIGH: usize = 0x1f_a828;
 const FRTS_BYTES: u64 = 1 << 20;
 const AMPERE: u16 = 0x17;
+const TURING: u16 = 0x16;
 const GSP_FIRMWARE_FOLDER: &str = "/usr/lib/firmware/nvidia";
 const LARGEST_GSP_FILE: u64 = 64 << 20;
 const GSP_FILE_RETRY: core::time::Duration = core::time::Duration::from_secs(10);
 const GSP_POLLS: u32 = 50_000_000;
+const SPINS_PER_MICROSECOND: u64 = 1000;
 const PAGED_CHUNK_BYTES: usize = 4 << 20;
 const CONFIG_MIRROR: (u32, u32) = (0x8_8000, 0x1000);
 const USER_ADDRESS_TOP: u64 = 0x7fff_ffff_f000;
@@ -65,7 +70,25 @@ struct GspTarget {
     system: SystemInfo,
     architecture: u16,
     surface: Option<FirmwareSurface>,
+    fwsec_rom: Option<Vec<u8>>,
 }
+
+impl GspTarget {
+    fn legacy(&self) -> bool {
+        self.architecture < AMPERE
+    }
+}
+
+struct Shutdown {
+    registers: usize,
+    length: usize,
+    legacy: bool,
+    fwsec_rom: Option<Vec<u8>>,
+    loader: Option<Vec<u8>>,
+    unload_booter: Vec<u8>,
+}
+
+static SHUTDOWN: SpinLock<Option<Shutdown>> = SpinLock::new(None);
 
 #[derive(Clone, Copy)]
 struct FirmwareSurface {
@@ -73,6 +96,7 @@ struct FirmwareSurface {
     width: u32,
     height: u32,
     pitch: u32,
+    mapped: Option<usize>,
 }
 
 static GSP_TARGET: SpinLock<Option<GspTarget>> = SpinLock::new(None);
@@ -137,6 +161,7 @@ fn probe_nvidia_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), Probe
         );
     }
     let mut wpr2_ready = false;
+    let mut fwsec_rom = None;
     if let Some(rom) = read_prom(probe, node.regions[0])
         && let Some(fwsec) = nvidia_fwsec::find(&rom, false)
     {
@@ -145,21 +170,29 @@ fn probe_nvidia_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), Probe
             " fwsec {} + {} bytes, signature versions {:#06b}",
             fwsec.imem_bytes, fwsec.dmem_bytes, fwsec.signature_versions
         );
-        match run_fwsec(probe, node.regions[0], &fwsec) {
-            Ok(region) => {
-                wpr2_ready = true;
-                let _ = write!(line, " wpr2 at {:#x}", region.start);
-            }
-            Err(reason) => {
-                let _ = write!(line, " no wpr2: {reason}");
-            }
+        match fwsec.legacy {
+            Some(_) => line.push_str(" (version 2: runs once ACR's loader is read)"),
+            None => match run_fwsec(probe, node.regions[0], &fwsec) {
+                Ok(region) => {
+                    wpr2_ready = true;
+                    let _ = write!(line, " wpr2 at {:#x}", region.start);
+                }
+                Err(reason) => {
+                    let _ = write!(line, " no wpr2: {reason}");
+                }
+            },
         }
+        fwsec_rom = Some(rom);
     }
     if let Some(chip) = read_boot_0(probe, node.regions[0]).map(Chip::of_boot_0) {
         match (chip.name(), chip.signature_family()) {
             (Some(name), Some(family)) if chip.runs_gsp() => {
                 let _ = write!(line, " chip {name} gsp nvidia/{name}/gsp ({family})");
-                if wpr2_ready && chip.architecture() >= AMPERE {
+                let can_boot = match chip.architecture() {
+                    TURING => fwsec_rom.is_some(),
+                    architecture => wpr2_ready && architecture >= AMPERE,
+                };
+                if can_boot {
                     let a = function.address;
                     let system = SystemInfo {
                         registers: node.regions[0].start,
@@ -173,7 +206,13 @@ fn probe_nvidia_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), Probe
                     };
                     let chip_names = (name, family, chip.architecture());
                     let surface = firmware_surface(probe, node.regions[FRAMEBUFFER_BAR]);
-                    let kept = keep_gsp_target(probe, node.regions[0], chip_names, system, surface);
+                    let kept = keep_gsp_target(
+                        probe,
+                        node.regions[0],
+                        chip_names,
+                        system,
+                        (surface, fwsec_rom.take()),
+                    );
                     match kept {
                         Ok(()) => line.push_str(", gsp-rm boots once its firmware is there"),
                         Err(reason) => {
@@ -223,7 +262,7 @@ fn keep_gsp_target(
     registers: PhysicalRange,
     (chip, family, architecture): (&'static str, &'static str, u16),
     system: SystemInfo,
-    surface: Option<FirmwareSurface>,
+    (surface, fwsec_rom): (Option<FirmwareSurface>, Option<Vec<u8>>),
 ) -> Result<(), &'static str> {
     let length = usize::try_from(registers.len()).map_err(|_| "BAR 0 is too large")?;
     let base = probe
@@ -243,6 +282,7 @@ fn keep_gsp_target(
         system,
         architecture,
         surface,
+        fwsec_rom,
     });
     Ok(())
 }
@@ -253,11 +293,22 @@ fn firmware_surface(probe: &mut dyn Probe, bar: PhysicalRange) -> Option<Firmwar
     if framebuffer.address < bar.start || end > bar.end {
         return None;
     }
+    let pitch = framebuffer.stride_pixels * 4;
+    let run = nvidia_scanout::placement(u64::from(pitch) * u64::from(framebuffer.height)).total;
+    let mapped = framebuffer
+        .address
+        .checked_add(run)
+        .filter(|&run_end| run_end <= bar.end)
+        .and_then(|_| {
+            let range = PhysicalRange::from_start_length(framebuffer.address, run);
+            probe.map_write_combining(range).ok()
+        });
     Some(FirmwareSurface {
         offset: framebuffer.address - bar.start,
         width: framebuffer.width,
         height: framebuffer.height,
-        pitch: framebuffer.stride_pixels * 4,
+        pitch,
+        mapped,
     })
 }
 
@@ -305,9 +356,13 @@ fn paged_copy(bytes: &[u8], kept: &mut Vec<DmaRegion>) -> Result<Vec<u64>, &'sta
 
 fn boot_gsp(
     target: &GspTarget,
-    (gsp, boot_file, booter_file): (&[u8], &[u8], &[u8]),
+    (gsp, boot_file, booter_file, loader): (&[u8], &[u8], &[u8], Option<&[u8]>),
     delay: &mut dyn FnMut(u32),
+    later_delay: fn(u32),
 ) -> Result<String, &'static str> {
+    if target.legacy() {
+        run_legacy_frts(target, loader)?;
+    }
     let firmware = nvidia_gsp::gsp_firmware(gsp, target.family).ok_or("not a GSP firmware file")?;
     let (image_at, image_bytes) = firmware.image;
     let (signature_at, signature_bytes) = firmware
@@ -372,50 +427,22 @@ fn boot_gsp(
     let regs = unsafe { eggos_drivers::io::Mmio::new(target.registers, target.length) };
     // SAFETY: as above, for GSP's Falcon block.
     let gsp_regs = unsafe { eggos_drivers::io::Mmio::new(target.registers, target.length) };
-    // SAFETY: as above, for SEC2's Falcon block.
-    let sec2_regs = unsafe { eggos_drivers::io::Mmio::new(target.registers, target.length) };
     let gsp_falcon = nvidia_falcon::Falcon::new(gsp_regs, nvidia_falcon::GSP_BASE);
     gsp_falcon
         .reset(&mut polls())
         .map_err(nvidia_falcon::FalconError::description)?;
     gsp_falcon.prepare_riscv(device_address(&libos));
-    let (engines, ucode) =
-        nvidia_gsp_boot::booter_identity(booter_file).ok_or("not a booter file")?;
-    let fuse = nvidia_gsp_boot::booter_fuse(engines, ucode).map_or(0, |at| regs.read32(at));
-    let booter = nvidia_gsp_boot::booter(booter_file, fuse)
-        .ok_or("the booter has no signature for the fuse")?;
-    let booter_image = dma_copy(&booter.image)?;
-    let sec2 = nvidia_falcon::Falcon::new(sec2_regs, nvidia_falcon::SEC2_BASE);
-    sec2.reset(&mut polls())
-        .map_err(nvidia_falcon::FalconError::description)?;
-    let program = nvidia_falcon::SecureProgram {
-        image: device_address(&booter_image),
-        imem_physical: 0,
-        imem_virtual: booter.code_virtual,
-        imem_bytes: booter.code_bytes,
-        dmem_physical: 0,
-        dmem_bytes: booter.data_bytes,
-        signature_place: booter.signature_place,
-        engine_mask: booter.engine_mask,
-        ucode_id: booter.ucode_id,
-    };
     let meta_address = device_address(&meta);
     let mailboxes = (meta_address as u32, (meta_address >> 32) as u32);
-    let (status, _) = sec2
-        .run_secure(nvidia_falcon::SEC2_FBIF, &program, mailboxes, &mut polls())
-        .map_err(nvidia_falcon::FalconError::description)?;
-    kept.extend([
-        radix3,
-        bootloader,
-        signature,
-        meta,
-        queues,
-        rm_arguments,
-        libos,
-        booter_image,
-    ]);
+    let status = run_booter(
+        (target.registers, target.length),
+        booter_file,
+        target.legacy(),
+        mailboxes,
+    );
+    kept.extend([radix3, bootloader, signature, meta, queues, rm_arguments, libos]);
     GSP_MEMORY.lock().append(&mut kept);
-    if status != 0 {
+    if status? != 0 {
         return Err("the booter reported an error");
     }
     gsp_falcon.set_os_version(boot.app_version);
@@ -450,19 +477,12 @@ fn boot_gsp(
                 " display core up, {} heads, windows {:#x}",
                 core.engine.heads, core.engine.windows
             );
-            match light_screen(&mut gsp_rm, target, &mut core, &sinks, delay) {
-                Ok((display, timing)) => {
-                    let _ = write!(
-                        line,
-                        ", display {display} lit at {}x{}",
-                        timing.width, timing.height
-                    );
-                }
+            match nvidia_scanout::light(&mut gsp_rm, target, core, &sinks, (delay, later_delay)) {
+                Ok(lit) => line.push_str(&lit),
                 Err(reason) => {
                     let _ = write!(line, ", no screen lit: {reason}");
                 }
             }
-            GSP_MEMORY.lock().push(core.push);
         }
         Err(reason) => {
             let _ = write!(line, " display core not up: {reason}");
@@ -482,6 +502,7 @@ fn boot_gsp(
             }
         }
     }
+    nvidia_scanout::keep(gsp_rm);
     Ok(line)
 }
 
@@ -557,16 +578,21 @@ fn push_methods(
     (put, get): (usize, usize),
     (at, words): (u32, &[u32]),
 ) -> Result<u32, &'static str> {
-    let start = at as usize;
+    let mut start = at as usize;
     let bytes = dma_bytes(push);
-    if start + 4 * words.len() > bytes.len() {
-        return Err("a display push buffer is full");
+    if 4 * words.len() + 4 > bytes.len() {
+        return Err("a display push buffer is too small for its methods");
+    }
+    if start + 4 * words.len() + 4 > bytes.len() {
+        let jump = nvidia_display_mode::JUMP_TO_START.to_le_bytes();
+        bytes[start..start + 4].copy_from_slice(&jump);
+        start = 0;
     }
     for (index, word) in words.iter().enumerate() {
         bytes[start + 4 * index..start + 4 * index + 4].copy_from_slice(&word.to_le_bytes());
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let end = at + 4 * words.len() as u32;
+    let end = (start + 4 * words.len()) as u32;
     regs.write32(put, end);
     wait_for_channel(regs, get, end)?;
     Ok(end)
@@ -582,86 +608,15 @@ fn write_video_memory(regs: &eggos_drivers::io::Mmio, base: u64, offset: u32, wo
     }
 }
 
-fn light_screen(
-    gsp_rm: &mut GspRm,
-    target: &GspTarget,
-    core: &mut DisplayCore,
-    sinks: &[nvidia_gsp_display::Sink],
-    delay: &mut dyn FnMut(u32),
-) -> Result<(u32, eggos_drivers::edid::Timing), &'static str> {
-    use eggos_drivers::gpu::nvidia_display_mode as mode;
-    let surface = target.surface.ok_or("no firmware framebuffer to show")?;
-    let (display, timing) = sinks
-        .iter()
-        .find_map(|sink| {
-            let edid = eggos_drivers::edid::Edid::parse(sink.edid.as_deref()?)?;
-            Some((sink.display, edid.preferred?))
-        })
-        .ok_or("no screen with a preferred mode")?;
-    let refused = |_| "GSP-RM refused to light the screen";
-    let mut call = |function: u32, payload: &[u8]| gsp_rm.call(function, payload, delay);
-    let sor = nvidia_gsp_display::assign_sor(&mut call, display).map_err(refused)?;
-    let dpcd = nvidia_gsp_display::read_dpcd(&mut call, display, 0, 3).map_err(refused)?;
-    let (rate, lanes, enhanced) = (dpcd[1], u32::from(dpcd[2] & 0x1f), dpcd[2] & 0x80 != 0);
-    let link_khz = u32::from(rate) * 27_000;
-    let symbols = mode::stream_symbols(&timing, link_khz, lanes, enhanced)
-        .ok_or("the mode does not fit the link")?;
-    nvidia_gsp_display::train_link(&mut call, display, (lanes, u32::from(rate)), enhanced)
-        .map_err(|_| "GSP-RM could not train the link")?;
-    nvidia_gsp_display::configure_stream(&mut call, (0, sor), enhanced, symbols)
-        .map_err(refused)?;
-    let instance = core.setup.instance_memory;
-    let bytes = u64::from(surface.pitch) * u64::from(surface.height);
-    let dma = mode::context_dma(surface.offset, bytes);
-    write_video_memory(&gsp_rm.regs, instance, mode::CONTEXT_DMA_OFFSET, &dma);
-    let slot = mode::hash_slot(mode::SURFACE_HANDLE, mode::WINDOW_CHANNEL);
-    let context = mode::hash_context(
-        mode::WINDOW_CHANNEL,
-        mode::CONTEXT_DMA_OFFSET,
-        nvidia_gsp_display::CLIENT,
-    );
-    write_video_memory(
-        &gsp_rm.regs,
-        instance,
-        slot * 8,
-        &[mode::SURFACE_HANDLE, context],
-    );
-    let mut window_push = allocate(nvidia_gsp_boot::PAGE_BYTES as usize)?;
-    let window_address = device_address(&window_push);
-    let setup = core.setup;
-    let mut call = |function: u32, payload: &[u8]| gsp_rm.call(function, payload, delay);
-    nvidia_gsp_display::bring_up_window(
-        &mut call,
-        &setup,
-        (window_address, nvidia_gsp_boot::PAGE_BYTES),
-    )
-    .map_err(refused)?;
-    let shown = (
-        surface.width.min(timing.width),
-        surface.height.min(timing.height),
-    );
-    let window = mode::window_methods((shown.0, shown.1, surface.pitch), mode::SURFACE_HANDLE);
-    let channel = (mode::WINDOW_PUT, mode::WINDOW_GET);
-    let pushed = push_methods(&gsp_rm.regs, &mut window_push, channel, (0, &window.words));
-    GSP_MEMORY.lock().push(window_push);
-    pushed?;
-    let methods = mode::core_methods(sor, &timing, shown);
-    let channel = (nvidia_gsp_display::CORE_PUT, nvidia_gsp_display::CORE_GET);
-    core.put = push_methods(
-        &gsp_rm.regs,
-        &mut core.push,
-        channel,
-        (core.put, &methods.words),
-    )?;
-    Ok((display, timing))
-}
-
 struct GspRm {
     channel: Queues<eggos_drivers::io::Mmio>,
     regs: eggos_drivers::io::Mmio,
     length: usize,
     falcon: nvidia_falcon::Falcon<eggos_drivers::io::Mmio>,
 }
+
+// SAFETY: GSP-RM's queues and registers belong to this one owner; its lock serializes every use.
+unsafe impl Send for GspRm {}
 
 impl GspRm {
     fn await_message(
@@ -706,6 +661,15 @@ impl GspRm {
             .map_err(nvidia_gsp_queue::QueueError::description)?;
         self.falcon.announce_command();
         Ok(self.await_message(function, delay)?.payload)
+    }
+}
+
+fn spin_microseconds<P: eggos_hal::Platform>(microseconds: u32) {
+    let ticks =
+        eggos_hal::time::mul_div_ceil(u64::from(microseconds), P::clock_frequency(), 1_000_000);
+    let end = P::clock_ticks().saturating_add(ticks);
+    while P::clock_ticks() < end {
+        core::hint::spin_loop();
     }
 }
 
@@ -780,18 +744,32 @@ pub fn start_gsp<P: eggos_hal::Platform>() -> bool {
             )
         };
         let read = |name: &str| super::read_firmware(&path(name), LARGEST_GSP_FILE);
-        let (gsp, boot, booter) = loop {
-            if let (Some(gsp), Some(boot), Some(booter)) =
-                (read("gsp"), read("bootloader"), read("booter_load"))
-            {
-                break (gsp, boot, booter);
+        let loader_path = alloc::format!("{GSP_FIRMWARE_FOLDER}/{}/acr/bl.bin", target.chip);
+        let read_loader = || match target.legacy() {
+            true => super::read_firmware(&loader_path, LARGEST_GSP_FILE).map(Some),
+            false => Some(None),
+        };
+        let (gsp, boot, booter, loader) = loop {
+            if let (Some(gsp), Some(boot), Some(booter), Some(loader)) = (
+                read("gsp"),
+                read("bootloader"),
+                read("booter_load"),
+                read_loader(),
+            ) {
+                break (gsp, boot, booter, loader);
             }
             crate::thread::sleep::<P>(GSP_FILE_RETRY);
         };
+        let unload_booter = read("booter_unload");
         let mut delay = |microseconds: u32| {
             crate::thread::sleep::<P>(core::time::Duration::from_micros(microseconds.into()));
         };
-        let line = match boot_gsp(&target, (&gsp, &boot, &booter), &mut delay) {
+        let line = match boot_gsp(
+            &target,
+            (&gsp, &boot, &booter, loader.as_deref()),
+            &mut delay,
+            spin_microseconds::<P>,
+        ) {
             Ok(sinks) => {
                 alloc::format!("nvidia {} gsp-rm {version} started{sinks}\n", target.chip)
             }
@@ -800,8 +778,60 @@ pub fn start_gsp<P: eggos_hal::Platform>() -> bool {
             }
         };
         SUMMARY.lock().push_str(&line);
+        if let Some(unload_booter) = unload_booter {
+            *SHUTDOWN.lock() = Some(Shutdown {
+                registers: target.registers,
+                length: target.length,
+                legacy: target.legacy(),
+                fwsec_rom: target.fwsec_rom,
+                loader,
+                unload_booter,
+            });
+        }
     })
     .is_ok()
+}
+
+/// Hands the GPU back as the firmware left it before the machine goes down (#194): GSP-RM is
+/// told the driver unloads and waited for, GSP's Falcon reset, FWSEC's secure-boot command
+/// run, and SEC2's unload booter takes WPR2 down. Nothing when GSP-RM never started. Polls
+/// only, so it may run with other CPUs about to stop.
+pub fn unload_gsp() {
+    let Some(shutdown) = SHUTDOWN.lock().take() else {
+        return;
+    };
+    let Some(mut gsp_rm) = nvidia_scanout::take() else {
+        return;
+    };
+    let mut delay = |microseconds: u32| {
+        for _ in 0..u64::from(microseconds) * SPINS_PER_MICROSECOND {
+            core::hint::spin_loop();
+        }
+    };
+    let _ = gsp_rm.call(
+        nvidia_gsp_queue::function::UNLOADING_GUEST_DRIVER,
+        &nvidia_gsp_queue::UNLOADING_PARAMETERS,
+        &mut delay,
+    );
+    let mut keep_waiting = polls();
+    while gsp_rm.falcon.mailboxes().0 & nvidia_falcon::UNLOADED == 0 && keep_waiting() {
+        core::hint::spin_loop();
+    }
+    let _ = gsp_rm.falcon.reset(&mut polls());
+    let bar = (shutdown.registers, shutdown.length);
+    if let Some(rom) = shutdown.fwsec_rom.as_deref()
+        && let Some(fwsec) = nvidia_fwsec::find(rom, false)
+    {
+        let version = nvidia_falcon::fuse_version(&gsp_rm.regs, fwsec.ucode_id);
+        if let Ok(dmem) = nvidia_fwsec::prepare_secure_boot(&fwsec, version) {
+            let _ = execute_fwsec(bar, &fwsec, &dmem, shutdown.loader.as_deref(), &mut polls());
+        }
+    }
+    if !wpr2_set(&gsp_rm.regs) {
+        return;
+    }
+    let mailboxes = (nvidia_falcon::UNLOAD_MAILBOX, nvidia_falcon::UNLOAD_MAILBOX);
+    let _ = run_booter(bar, &shutdown.unload_booter, shutdown.legacy, mailboxes);
 }
 
 fn run_fwsec(
@@ -835,45 +865,179 @@ fn run_fwsec(
     let version = nvidia_falcon::fuse_version(&regs, fwsec.ucode_id);
     let dmem = nvidia_fwsec::prepare_frts(fwsec, offset, version)
         .map_err(|_| "FWSEC has no interface or no signature for the fuse")?;
-    let imem_bytes = fwsec.imem_bytes as usize;
-    let image = super::dma::DmaRegion::allocate(imem_bytes + dmem.len())
-        .map_err(|_| "no memory for FWSEC")?;
-    let target = eggos_drivers::dma::DmaMemory::as_mut_ptr(&image);
-    // SAFETY: the region holds at least `imem_bytes + dmem.len()` bytes, mapped for the CPU
-    // and owned by this probe until FWSEC has run.
-    unsafe { core::ptr::copy_nonoverlapping(fwsec.ucode.as_ptr(), target, imem_bytes) };
-    // SAFETY: as above, for the bytes after the instructions.
-    unsafe {
-        core::ptr::copy_nonoverlapping(dmem.as_ptr(), target.wrapping_add(imem_bytes), dmem.len())
-    };
-    // SAFETY: as above, for the Falcon's own use of the same registers.
-    let falcon_regs = unsafe { eggos_drivers::io::Mmio::new(base, length) };
-    let falcon = nvidia_falcon::Falcon::new(falcon_regs, nvidia_falcon::GSP_BASE);
     let mut deadline = probe.deadline(FWSEC_MS);
-    falcon
-        .reset(&mut || deadline.keep_waiting())
-        .map_err(nvidia_falcon::FalconError::description)?;
-    let program = nvidia_falcon::SecureProgram {
-        image: eggos_drivers::dma::DmaMemory::dma_addr(&image).get(),
-        imem_physical: fwsec.imem_physical,
-        imem_virtual: fwsec.imem_virtual,
-        imem_bytes: fwsec.imem_bytes,
-        dmem_physical: fwsec.dmem_physical,
-        dmem_bytes: dmem.len() as u32,
-        signature_place: fwsec.signature_place,
-        engine_mask: fwsec.engine_mask,
-        ucode_id: fwsec.ucode_id,
-    };
-    let mut deadline = probe.deadline(FWSEC_MS);
-    falcon
-        .run_secure(nvidia_falcon::GSP_FBIF, &program, (0, 0), &mut || {
-            deadline.keep_waiting()
-        })
-        .map_err(nvidia_falcon::FalconError::description)?;
+    execute_fwsec((base, length), fwsec, &dmem, None, &mut || {
+        deadline.keep_waiting()
+    })?;
     if regs.read32(VBIOS_SCRATCH_FRTS) >> 16 != 0 {
         return Err("FWSEC reported an FRTS error");
     }
     wpr2(&regs).ok_or("FWSEC left no WPR2")
+}
+
+fn run_legacy_frts(target: &GspTarget, loader: Option<&[u8]>) -> Result<(), &'static str> {
+    // SAFETY: the probe mapped BAR 0, `length` bytes, as device memory for good.
+    let regs = unsafe { eggos_drivers::io::Mmio::new(target.registers, target.length) };
+    if wpr2_set(&regs) {
+        return Ok(());
+    }
+    let rom = target.fwsec_rom.as_deref().ok_or("the video BIOS has no FWSEC")?;
+    let fwsec = nvidia_fwsec::find(rom, false).ok_or("the video BIOS has no FWSEC")?;
+    let offset = nvidia_gsp_boot::frts_offset(target.bios_start).ok_or("no room for FRTS")?;
+    let dmem = nvidia_fwsec::prepare_frts(&fwsec, offset, 0)
+        .map_err(|_| "FWSEC has no interface for its command")?;
+    execute_fwsec(
+        (target.registers, target.length),
+        &fwsec,
+        &dmem,
+        loader,
+        &mut polls(),
+    )?;
+    if regs.read32(VBIOS_SCRATCH_FRTS) >> 16 != 0 {
+        return Err("FWSEC reported an FRTS error");
+    }
+    match wpr2_set(&regs) {
+        true => Ok(()),
+        false => Err("FWSEC left no WPR2"),
+    }
+}
+
+fn wpr2_set(regs: &eggos_drivers::io::Mmio) -> bool {
+    regs.read32(WPR2_HIGH) >> 4 != 0
+}
+
+/// Runs FWSEC on GSP's Falcon with `dmem` (its command prepared): a version 3 FWSEC through
+/// the boot ROM's PKC check, a version 2 one through ACR's non-secure loader `loader`.
+fn execute_fwsec(
+    (base, length): (usize, usize),
+    fwsec: &nvidia_fwsec::Fwsec<'_>,
+    dmem: &[u8],
+    loader: Option<&[u8]>,
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> Result<(), &'static str> {
+    let code_bytes = match fwsec.legacy {
+        Some(_) => fwsec.dmem_start as usize,
+        None => fwsec.imem_bytes as usize,
+    };
+    let mut image =
+        DmaRegion::allocate(code_bytes + dmem.len()).map_err(|_| "no memory for FWSEC")?;
+    let bytes = dma_bytes(&mut image);
+    bytes[..code_bytes].copy_from_slice(
+        fwsec
+            .ucode
+            .get(..code_bytes)
+            .ok_or("FWSEC's code is short")?,
+    );
+    bytes[code_bytes..code_bytes + dmem.len()].copy_from_slice(dmem);
+    let address = device_address(&image);
+    // SAFETY: `base` maps BAR 0, `length` bytes, as device memory for good.
+    let falcon_regs = unsafe { eggos_drivers::io::Mmio::new(base, length) };
+    let falcon = nvidia_falcon::Falcon::new(falcon_regs, nvidia_falcon::GSP_BASE);
+    falcon
+        .reset(keep_waiting)
+        .map_err(nvidia_falcon::FalconError::description)?;
+    let ran = match fwsec.legacy {
+        None => {
+            let program = nvidia_falcon::SecureProgram {
+                image: address,
+                imem_physical: fwsec.imem_physical,
+                imem_virtual: fwsec.imem_virtual,
+                imem_bytes: fwsec.imem_bytes,
+                dmem_physical: fwsec.dmem_physical,
+                dmem_bytes: dmem.len() as u32,
+                signature_place: fwsec.signature_place,
+                engine_mask: fwsec.engine_mask,
+                ucode_id: fwsec.ucode_id,
+            };
+            falcon.run_secure(nvidia_falcon::GSP_FBIF, &program, (0, 0), keep_waiting)
+        }
+        Some((secure_base, secure_bytes)) => {
+            let (loader_code, entry) = loader
+                .and_then(nvidia_gsp_boot::acr_loader)
+                .ok_or("ACR's loader is missing or damaged")?;
+            let descriptor = nvidia_falcon::loader_descriptor(&nvidia_falcon::LoaderRequest {
+                code: address,
+                non_secure: (
+                    fwsec.imem_physical,
+                    fwsec.imem_bytes.saturating_sub(secure_bytes),
+                ),
+                secure: (secure_base, secure_bytes),
+                data: address + code_bytes as u64,
+                data_bytes: dmem.len() as u32,
+            });
+            falcon.allow_physical_context(nvidia_falcon::GSP_FBIF, nvidia_falcon::LOADER_CONTEXT);
+            let program = nvidia_falcon::Program {
+                code: loader_code,
+                code_physical: entry,
+                code_virtual: entry,
+                secure: false,
+                data: &descriptor,
+                data_physical: 0,
+                entry,
+                mailboxes: (0, 0),
+            };
+            falcon.run(&program, keep_waiting)
+        }
+    };
+    GSP_MEMORY.lock().push(image);
+    ran.map(|_| ())
+        .map_err(nvidia_falcon::FalconError::description)
+}
+
+/// Runs a booter file on SEC2 with `mailboxes`: Turing's the older way, later chips' through
+/// the boot ROM's PKC check; its first mailbox, the booter's status.
+fn run_booter(
+    (base, length): (usize, usize),
+    booter_file: &[u8],
+    legacy: bool,
+    mailboxes: (u32, u32),
+) -> Result<u32, &'static str> {
+    // SAFETY: `base` maps BAR 0, `length` bytes, as device memory for good.
+    let regs = unsafe { eggos_drivers::io::Mmio::new(base, length) };
+    let fuse = nvidia_gsp_boot::booter_identity(booter_file)
+        .and_then(|(engines, ucode)| nvidia_gsp_boot::booter_fuse(engines, ucode))
+        .map_or(0, |at| regs.read32(at));
+    // SAFETY: as above, for SEC2's Falcon.
+    let sec2_regs = unsafe { eggos_drivers::io::Mmio::new(base, length) };
+    let sec2 = nvidia_falcon::Falcon::new(sec2_regs, nvidia_falcon::SEC2_BASE);
+    sec2.reset(&mut polls())
+        .map_err(nvidia_falcon::FalconError::description)?;
+    if legacy {
+        let booter = nvidia_gsp_boot::legacy_booter(booter_file, fuse)
+            .ok_or("the booter's headers are damaged")?;
+        let program = nvidia_falcon::Program {
+            code: &booter.non_secure,
+            code_physical: booter.non_secure_at,
+            code_virtual: booter.non_secure_at,
+            secure: false,
+            data: &booter.data,
+            data_physical: 0,
+            entry: booter.entry,
+            mailboxes,
+        };
+        let (status, _) = sec2
+            .run_legacy_secure(&program, (&booter.secure, booter.secure_at), &mut polls())
+            .map_err(nvidia_falcon::FalconError::description)?;
+        return Ok(status);
+    }
+    let booter = nvidia_gsp_boot::booter(booter_file, fuse)
+        .ok_or("the booter has no signature for the fuse")?;
+    let booter_image = dma_copy(&booter.image)?;
+    let program = nvidia_falcon::SecureProgram {
+        image: device_address(&booter_image),
+        imem_physical: 0,
+        imem_virtual: booter.code_virtual,
+        imem_bytes: booter.code_bytes,
+        dmem_physical: 0,
+        dmem_bytes: booter.data_bytes,
+        signature_place: booter.signature_place,
+        engine_mask: booter.engine_mask,
+        ucode_id: booter.ucode_id,
+    };
+    let ran = sec2.run_secure(nvidia_falcon::SEC2_FBIF, &program, mailboxes, &mut polls());
+    GSP_MEMORY.lock().push(booter_image);
+    ran.map(|(status, _)| status)
+        .map_err(nvidia_falcon::FalconError::description)
 }
 
 fn read_prom(probe: &mut dyn Probe, registers: PhysicalRange) -> Option<Vec<u8>> {

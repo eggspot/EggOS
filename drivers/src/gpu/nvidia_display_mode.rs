@@ -8,6 +8,13 @@
 //! formulas for single-stream transport. Methods and fields are from NVIDIA's MIT-licensed
 //! `clc67d.h` and `clc67e.h`; the rest as nouveau's MIT-licensed display code does it
 //! (`NVIDIA-NOTICE.md`).
+//!
+//! Part 4 (D792): any head (its window is `2 × head`, scaled from the surface to the head's
+//! raster), flips (the window's offset in 256-byte units and its update) that write a 16-byte
+//! notifier whose status turns to finished once the new surface is shown, and the cursor: the
+//! core channel takes its image (64×64 A8R8G8B8 behind its own context DMA, blended with
+//! straight alpha), and the head's cursor channel, which takes methods written straight into
+//! its user area (`clc67a.h`), its position.
 
 use crate::edid::Timing;
 use alloc::vec::Vec;
@@ -24,8 +31,47 @@ pub const WINDOW_CHANNEL: u32 = 1;
 pub const WINDOW_PUT: usize = 0x69_0000;
 /// Window 0's channel GET register in BAR 0.
 pub const WINDOW_GET: usize = 0x69_0004;
+/// The handle of the flip notifiers' context DMA.
+pub const NOTIFIER_HANDLE: u32 = 0xfb00_0002;
+/// The handle of the cursor image's context DMA.
+pub const CURSOR_HANDLE: u32 = 0xfb00_0003;
+/// Where the notifiers' and the cursor's context DMAs go in the instance memory.
+pub const NOTIFIER_DMA_OFFSET: u32 = CONTEXT_DMA_OFFSET + 0x20;
+pub const CURSOR_DMA_OFFSET: u32 = CONTEXT_DMA_OFFSET + 0x40;
+/// The core channel's id among the display's channels.
+pub const CORE_CHANNEL: u32 = 0;
+/// The bytes of one window's flip notifier.
+pub const NOTIFIER_BYTES: u32 = 16;
+/// The cursor's side in pixels and its image's bytes (A8R8G8B8).
+pub const CURSOR_SIDE: u32 = 64;
+pub const CURSOR_BYTES: u32 = CURSOR_SIDE * CURSOR_SIDE * 4;
+/// The word that sends a DMA channel back to its push buffer's start.
+pub const JUMP_TO_START: u32 = 0x2000_0000;
+/// The cursor channel's free-space register, its position and its update, in its user area.
+pub const CURSOR_FREE: usize = 0x0008;
+pub const CURSOR_POINT: usize = 0x0208;
+pub const CURSOR_UPDATE: usize = 0x0200;
 
 const HASH_BITS: u32 = 10;
+const USER_AREA_BYTES: usize = 0x1000;
+const CURSOR_FIRST_USER_AREA: usize = 72;
+const WINDOW_STRIDE: u32 = 0x80;
+const HEAD_STRIDE: u32 = 0x400;
+const WINDOW_NOTIFIER_DMA: u32 = 0x021c;
+const WINDOW_NOTIFIER_CONTROL: u32 = 0x0220;
+const NOTIFIER_UNIT_SHIFT: u32 = 4;
+const NOTIFIER_STATUS_SHIFT: u32 = 30;
+const NOTIFIER_FINISHED: u32 = 2;
+const SURFACE_UNIT_SHIFT: u32 = 8;
+const HEAD_CURSOR_DMA: u32 = 0x2088;
+const HEAD_CURSOR_OFFSET: u32 = 0x2090;
+const HEAD_CURSOR_CONTROL: u32 = 0x209c;
+const CURSOR_ENABLE: u32 = 1 << 31;
+const CURSOR_FORMAT_A8R8G8B8: u32 = 0xcf;
+const CURSOR_SIZE_64: u32 = 1 << 8;
+const CURSOR_HOT_X_SHIFT: u32 = 12;
+const CURSOR_HOT_Y_SHIFT: u32 = 20;
+const CURSOR_STRAIGHT_ALPHA: u32 = 0xff | 5 << 8 | 7 << 12;
 const CORE_UPDATE: u32 = 0x0200;
 const SOR_CONTROL: u32 = 0x0300;
 const SOR_STRIDE: u32 = 0x20;
@@ -112,9 +158,29 @@ pub fn raster(timing: &Timing) -> [u32; 4] {
     ]
 }
 
-/// The core channel's methods lighting head 0 at `timing` on SOR `sor` over DisplayPort, window
-/// 0 owned by it and showing `surface` (width, height), then the core's update.
-pub fn core_methods(sor: u32, timing: &Timing, surface: (u32, u32)) -> Push {
+/// The window head `head` shows its surface in.
+pub fn window_of(head: u32) -> u32 {
+    2 * head
+}
+
+/// Window `window`'s channel id among the display's channels (the core's is 0).
+pub fn window_channel(window: u32) -> u32 {
+    1 + window
+}
+
+/// Window `window`'s channel PUT register in BAR 0; its GET register follows it.
+pub fn window_put(window: u32) -> usize {
+    WINDOW_PUT + window as usize * USER_AREA_BYTES
+}
+
+/// Head `head`'s cursor channel's user area in BAR 0, where its methods are written.
+pub fn cursor_area(head: u32) -> usize {
+    WINDOW_PUT + (CURSOR_FIRST_USER_AREA + head as usize) * USER_AREA_BYTES
+}
+
+/// The core channel's methods lighting head `head` at `timing` on SOR `sor` over DisplayPort,
+/// its window owned by it with `surface` (width, height) wide lines, then the core's update.
+pub fn core_methods(head: u32, sor: u32, timing: &Timing, surface: (u32, u32)) -> Push {
     let mut push = Push::default();
     let polarity = if timing.horizontal_sync_positive {
         0
@@ -127,26 +193,78 @@ pub fn core_methods(sor: u32, timing: &Timing, surface: (u32, u32)) -> Push {
     };
     let hertz = timing.clock_khz * 1000;
     let size = pair(timing.width, timing.height);
-    push.methods(SOR_CONTROL + sor * SOR_STRIDE, &[1 | PROTOCOL_DP_A]);
-    push.methods(WINDOW_CONTROL, &[0, PACKED_4_BYTES]);
-    push.methods(WINDOW_USAGE_BOUNDS, &[surface.0 | SCALER_TWO_TAPS]);
-    push.methods(HEAD_OUTPUT_RESOURCE, &[polarity | DEPTH_24_444]);
-    push.methods(HEAD_PIXEL_CLOCK, &[hertz]);
-    push.methods(HEAD_PIXEL_CLOCK_MAX, &[hertz]);
-    push.methods(HEAD_USAGE_BOUNDS, &[OUTPUT_SCALER_TWO_TAPS]);
-    push.methods(HEAD_VIEWPORT_POINT_IN, &[0, size]);
-    push.methods(HEAD_VIEWPORT_SIZE_OUT, &[size]);
-    push.methods(HEAD_RASTER, &raster(timing));
+    let window = window_of(head) * WINDOW_STRIDE;
+    let head_at = head * HEAD_STRIDE;
+    push.methods(SOR_CONTROL + sor * SOR_STRIDE, &[1 << head | PROTOCOL_DP_A]);
+    push.methods(WINDOW_CONTROL + window, &[head, PACKED_4_BYTES]);
+    push.methods(WINDOW_USAGE_BOUNDS + window, &[surface.0 | SCALER_TWO_TAPS]);
+    push.methods(HEAD_OUTPUT_RESOURCE + head_at, &[polarity | DEPTH_24_444]);
+    push.methods(HEAD_PIXEL_CLOCK + head_at, &[hertz]);
+    push.methods(HEAD_PIXEL_CLOCK_MAX + head_at, &[hertz]);
+    push.methods(HEAD_USAGE_BOUNDS + head_at, &[OUTPUT_SCALER_TWO_TAPS]);
+    push.methods(HEAD_VIEWPORT_POINT_IN + head_at, &[0, size]);
+    push.methods(HEAD_VIEWPORT_SIZE_OUT + head_at, &[size]);
+    push.methods(HEAD_RASTER + head_at, &raster(timing));
     push.methods(CORE_UPDATE, &[0]);
     push
 }
 
-/// Window 0's methods showing the pitch surface (width, height, row bytes) behind context DMA
-/// `handle`, then the window's update.
-pub fn window_methods(surface: (u32, u32, u32), handle: u32) -> Push {
+/// The core channel's methods showing head `head`'s cursor, its image `offset` bytes into the
+/// cursor's context DMA with its hot spot at `hot`, or hiding it with `None`; then the update.
+pub fn cursor_methods(head: u32, shown: Option<(u64, (u32, u32))>) -> Push {
+    let mut push = Push::default();
+    let head_at = head * HEAD_STRIDE;
+    match shown {
+        Some((offset, (x, y))) => {
+            let control = CURSOR_ENABLE
+                | CURSOR_FORMAT_A8R8G8B8
+                | CURSOR_SIZE_64
+                | x.min(CURSOR_SIDE - 1) << CURSOR_HOT_X_SHIFT
+                | y.min(CURSOR_SIDE - 1) << CURSOR_HOT_Y_SHIFT;
+            push.methods(HEAD_CURSOR_DMA + head_at, &[CURSOR_HANDLE]);
+            push.methods(
+                HEAD_CURSOR_OFFSET + head_at,
+                &[(offset >> SURFACE_UNIT_SHIFT) as u32],
+            );
+            push.methods(HEAD_CURSOR_CONTROL + head_at, &[control, CURSOR_STRAIGHT_ALPHA]);
+        }
+        None => push.methods(HEAD_CURSOR_CONTROL + head_at, &[0]),
+    }
+    push.methods(CORE_UPDATE, &[0]);
+    push
+}
+
+/// The cursor channel's position word for a hot spot at (`x`, `y`) on the head's raster.
+pub fn cursor_point(x: u32, y: u32) -> u32 {
+    pair(x & 0xffff, y & 0xffff)
+}
+
+/// A window's methods flipping to the surface `offset` bytes into its context DMA, with its
+/// notifier `notifier` bytes into the notifiers' context DMA written when the flip is done.
+pub fn flip_methods(offset: u64, notifier: u32) -> Push {
+    let mut push = Push::default();
+    push.methods(WINDOW_NOTIFIER_DMA, &[NOTIFIER_HANDLE]);
+    push.methods(
+        WINDOW_NOTIFIER_CONTROL,
+        &[(notifier >> NOTIFIER_UNIT_SHIFT) << NOTIFIER_UNIT_SHIFT],
+    );
+    push.methods(WINDOW_OFFSET, &[(offset >> SURFACE_UNIT_SHIFT) as u32]);
+    push.methods(WINDOW_UPDATE, &[RELEASE_ELV]);
+    push
+}
+
+/// Whether a notifier's first word says its flip finished.
+pub fn notifier_finished(first_word: u32) -> bool {
+    first_word >> NOTIFIER_STATUS_SHIFT == NOTIFIER_FINISHED
+}
+
+/// A window's methods showing the pitch surface (width, height, row bytes) at the start of
+/// context DMA `handle`, stretched to `out` (the head's raster size), then the window's update.
+pub fn window_methods(surface: (u32, u32, u32), out: (u32, u32), handle: u32) -> Push {
     let mut push = Push::default();
     let (width, height, pitch) = surface;
     let size = pair(width, height);
+    let out = pair(out.0, out.1);
     push.methods(WINDOW_PRESENT, &[0]);
     push.methods(
         WINDOW_SIZE,
@@ -156,7 +274,7 @@ pub fn window_methods(surface: (u32, u32, u32), handle: u32) -> Push {
     push.methods(WINDOW_OFFSET, &[0]);
     push.methods(WINDOW_POINT_IN, &[0]);
     push.methods(WINDOW_SIZE_IN, &[size]);
-    push.methods(WINDOW_SIZE_OUT, &[size]);
+    push.methods(WINDOW_SIZE_OUT, &[out]);
     push.methods(WINDOW_UPDATE, &[RELEASE_ELV]);
     push
 }
@@ -284,13 +402,46 @@ mod tests {
 
     #[test]
     fn methods_carry_their_counts_and_end_in_an_update() {
-        let push = core_methods(2, &hd(), (1920, 1080));
+        let push = core_methods(0, 2, &hd(), (1920, 1080));
         assert_eq!(push.words[0], 1 << 18 | 0x340);
         assert_eq!(push.words[1], 1 | PROTOCOL_DP_A);
         assert_eq!(&push.words[push.words.len() - 2..], &[1 << 18 | 0x200, 0]);
-        let window = window_methods((1920, 1080, 7680), SURFACE_HANDLE);
+        let second = core_methods(1, 0, &hd(), (1920, 1080));
+        assert_eq!(second.words[1], 2 | PROTOCOL_DP_A);
+        assert_eq!(second.words[2], 2 << 18 | (0x1000 + 2 * 0x80));
+        assert_eq!(second.words[3], 1);
+        let window = window_methods((1920, 1080, 7680), (1920, 1080), SURFACE_HANDLE);
         assert_eq!(window.words[2], 4 << 18 | 0x224);
         assert_eq!(window.words[6], 7680 >> 6);
+    }
+
+    #[test]
+    fn a_flip_names_its_notifier_and_offset_and_ends_in_an_update() {
+        let flip = flip_methods(0x80_0000, 32);
+        assert_eq!(flip.words[1], NOTIFIER_HANDLE);
+        assert_eq!(flip.words[3], 32);
+        assert_eq!(flip.words[4], 1 << 18 | 0x260);
+        assert_eq!(flip.words[5], 0x8000);
+        assert_eq!(&flip.words[6..], &[1 << 18 | 0x200, RELEASE_ELV]);
+        assert!(notifier_finished(2 << 30));
+        assert!(!notifier_finished(1 << 30));
+    }
+
+    #[test]
+    fn the_cursor_takes_its_image_hot_spot_and_blending_on_its_head() {
+        let shown = cursor_methods(1, Some((0x1_0000, (3, 70))));
+        assert_eq!(shown.words[0], 1 << 18 | (0x2088 + 0x400));
+        assert_eq!(shown.words[3], 0x100);
+        let control = shown.words[5];
+        assert_eq!(control & 0xff, 0xcf);
+        assert_eq!(control >> 12 & 0xff, 3);
+        assert_eq!(control >> 20 & 0xff, 63);
+        assert_eq!(shown.words[6], CURSOR_STRAIGHT_ALPHA);
+        let hidden = cursor_methods(0, None);
+        assert_eq!(&hidden.words[..2], &[1 << 18 | 0x209c, 0]);
+        assert_eq!(cursor_area(0), 0x69_0000 + 72 * 0x1000);
+        assert_eq!(window_put(2), 0x69_2000);
+        assert_eq!(cursor_point(10, 20), 20 << 16 | 10);
     }
 
     #[test]

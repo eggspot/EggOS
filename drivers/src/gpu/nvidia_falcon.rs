@@ -11,6 +11,12 @@
 //! system memory, IMEM blocks marked secure, after the boot ROM is told where the code's
 //! RSA-3K signature sits in DMEM, which engines it may run on and its ucode id
 //! (`dev_falcon_second_pri.h`, `dev_fbif_v4.h`, `dev_fuse.h`).
+//!
+//! Turing's heavy-secure code (#194) predates the boot ROM's PKC check: its signature already
+//! sits in its data, its non-secure part is copied in plainly and its secure part with the
+//! secure bit ([`Falcon::run_legacy_secure`]); or ACR's non-secure loader runs first and DMAs
+//! the code itself, told where by the descriptor [`loader_descriptor`] lays out in DMEM (the
+//! layout of nouveau's MIT-licensed `flcn_bl_dmem_desc_v2`).
 
 use crate::io::RegisterIo;
 
@@ -65,6 +71,42 @@ const FBIF_CONTROL: usize = 0x24;
 const TARGET_COHERENT_SYSTEM_MEMORY: u32 = 1;
 const PHYSICAL: u32 = 1 << 2;
 const ALLOW_PHYSICAL_WITHOUT_CONTEXT: u32 = 1 << 7;
+const CONTEXT_STRIDE: usize = 4;
+/// The DMA context ACR's loader reads coherent system memory through, physically.
+pub const LOADER_CONTEXT: u32 = 4;
+/// The bytes of the loader's descriptor in DMEM.
+pub const LOADER_DESCRIPTOR_BYTES: usize = 84;
+/// The mailbox value an unload booter takes when nothing is to be kept.
+pub const UNLOAD_MAILBOX: u32 = 0xff;
+/// GSP-RM's mailbox 0 bit that says its RISC-V core finished unloading.
+pub const UNLOADED: u32 = 1 << 31;
+
+/// Where ACR's non-secure loader finds legacy heavy-secure code in system memory: the code's
+/// device address, its non-secure and secure parts (offsets from it and bytes), and its data
+/// (device address and bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoaderRequest {
+    pub code: u64,
+    pub non_secure: (u32, u32),
+    pub secure: (u32, u32),
+    pub data: u64,
+    pub data_bytes: u32,
+}
+
+/// The loader's DMEM descriptor for `request`, reading through [`LOADER_CONTEXT`].
+pub fn loader_descriptor(request: &LoaderRequest) -> [u8; LOADER_DESCRIPTOR_BYTES] {
+    let mut out = [0u8; LOADER_DESCRIPTOR_BYTES];
+    let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
+    put(32, &LOADER_CONTEXT.to_le_bytes());
+    put(36, &request.code.to_le_bytes());
+    put(44, &request.non_secure.0.to_le_bytes());
+    put(48, &request.non_secure.1.to_le_bytes());
+    put(52, &request.secure.0.to_le_bytes());
+    put(56, &request.secure.1.to_le_bytes());
+    put(64, &request.data.to_le_bytes());
+    put(72, &request.data_bytes.to_le_bytes());
+    out
+}
 
 /// GSP's interface to memory (FBIF) in BAR 0.
 pub const GSP_FBIF: usize = 0x11_0600;
@@ -200,6 +242,59 @@ impl<R: RegisterIo> Falcon<R> {
             core::hint::spin_loop();
         }
         Ok(())
+    }
+
+    /// The two mailboxes as they are now.
+    pub fn mailboxes(&self) -> (u32, u32) {
+        (self.read(MAILBOX_0), self.read(MAILBOX_1))
+    }
+
+    /// Lets DMA context `context` of the engine's memory interface at `fbif` read coherent
+    /// system memory physically, as ACR's loader asks.
+    pub fn allow_physical_context(&self, fbif: usize, context: u32) {
+        let at = fbif + TRANSFER_CONFIG + context as usize * CONTEXT_STRIDE;
+        let config = self.regs.read32(at) & !0x7;
+        self.regs
+            .write32(at, config | TARGET_COHERENT_SYSTEM_MEMORY | PHYSICAL);
+        let control = self.regs.read32(fbif + FBIF_CONTROL);
+        self.regs.write32(
+            fbif + FBIF_CONTROL,
+            control | ALLOW_PHYSICAL_WITHOUT_CONTEXT,
+        );
+    }
+
+    /// Copies legacy heavy-secure code in (#194): `non_secure` as it says, with its data,
+    /// entry and mailboxes, then `secure` (its bytes to IMEM at `secure_physical`, the virtual
+    /// address the same) with the secure bit; starts it and waits, while `keep_waiting`
+    /// allows, for it to halt; its mailboxes then.
+    pub fn run_legacy_secure(
+        &self,
+        non_secure: &Program<'_>,
+        (secure, secure_physical): (&[u8], u32),
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(u32, u32), FalconError> {
+        let (imem, dmem) = self.memory_bytes();
+        let code_end = non_secure.code_physical as usize + non_secure.code.len();
+        let secure_end = secure_physical as usize + secure.len();
+        let data_end = non_secure.data_physical as usize + non_secure.data.len();
+        if code_end > imem || secure_end > imem || data_end > dmem {
+            return Err(FalconError::TooLarge);
+        }
+        self.load_code(non_secure);
+        self.load_code(&Program {
+            code: secure,
+            code_physical: secure_physical,
+            code_virtual: secure_physical,
+            secure: true,
+            ..*non_secure
+        });
+        self.load_data(non_secure.data, non_secure.data_physical);
+        self.write(MAILBOX_0, non_secure.mailboxes.0);
+        self.write(MAILBOX_1, non_secure.mailboxes.1);
+        self.write(BOOT_VECTOR, non_secure.entry);
+        self.start();
+        self.wait_for_halt(keep_waiting)?;
+        Ok(self.mailboxes())
     }
 
     /// Rings GSP's command queue doorbell (D523): a new command waits.
@@ -524,5 +619,20 @@ mod tests {
             Err(FalconError::TooLarge)
         );
         assert!(regs.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_loader_descriptor_names_its_context_code_parts_and_data() {
+        let descriptor = loader_descriptor(&LoaderRequest {
+            code: 0x1_2345_6700,
+            non_secure: (0, 0x100),
+            secure: (0x100, 0x800),
+            data: 0x1_2345_8000,
+            data_bytes: 0x400,
+        });
+        assert_eq!(&descriptor[32..36], &LOADER_CONTEXT.to_le_bytes());
+        assert_eq!(&descriptor[36..44], &0x1_2345_6700u64.to_le_bytes());
+        assert_eq!(&descriptor[52..60], &[0, 1, 0, 0, 0, 8, 0, 0]);
+        assert_eq!(&descriptor[72..76], &0x400u32.to_le_bytes());
     }
 }

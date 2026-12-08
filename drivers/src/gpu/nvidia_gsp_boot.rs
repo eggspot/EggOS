@@ -438,10 +438,110 @@ pub fn booter(file: &[u8], fuse: u32) -> Option<Booter> {
     })
 }
 
+/// Turing's booter (#194), loaded the older way, without the boot ROM's PKC check: its
+/// non-secure code (the OS part) copied to IMEM at its offset, its first application's code to
+/// IMEM at the application's offset with the secure bit, its data (the signature patched in) to
+/// DMEM from 0, then started at the OS code's offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyBooter {
+    pub non_secure: Vec<u8>,
+    pub non_secure_at: u32,
+    pub secure: Vec<u8>,
+    pub secure_at: u32,
+    pub data: Vec<u8>,
+    pub entry: u32,
+}
+
+/// The Turing booter file `file` (`booter_load-` or `booter_unload-<version>.bin`) with the
+/// signature for fuse value `fuse` (its only one when it has one); `None` when its headers
+/// point outside it.
+pub fn legacy_booter(file: &[u8], fuse: u32) -> Option<LegacyBooter> {
+    let (header, data, data_bytes) = file_header(file)?;
+    let field = |at: usize| word(file, header.checked_add(at)?);
+    let (signatures, signatures_bytes) = (field(0)? as usize, field(4)? as usize);
+    let place = word(file, field(8)? as usize)? as usize;
+    let first_signature = word(file, field(12)? as usize)? as usize;
+    let count = (word(file, field(24)? as usize)? as usize).max(1);
+    let load = field(28)? as usize;
+    let signature_bytes = signatures_bytes / count;
+    let index = match (count, fuse) {
+        (1, _) | (_, 0) => count - 1,
+        (_, value) => {
+            let meta = field(16)? as usize;
+            let version = word(file, meta)?;
+            (version.checked_sub(32 - value.leading_zeros())? as usize).min(count - 1)
+        }
+    };
+    let source = signatures
+        .checked_add(first_signature)?
+        .checked_add(index * signature_bytes)?;
+    let signature = file.get(source..source.checked_add(signature_bytes)?)?;
+    let mut body = file.get(data..data + data_bytes)?.to_vec();
+    body.get_mut(place..place.checked_add(signature_bytes)?)?
+        .copy_from_slice(signature);
+    let load_field = |at: usize| word(file, load.checked_add(at)?).map(|value| value as usize);
+    let (code_at, code_size) = (load_field(0)?, load_field(4)?);
+    let (data_start, data_size) = (load_field(8)?, load_field(12)?);
+    let (app_at, app_size) = (load_field(20)?, load_field(24)?);
+    let piece = |start: usize, bytes: usize| {
+        Some(body.get(start..start.checked_add(bytes)?)?.to_vec())
+    };
+    Some(LegacyBooter {
+        non_secure: piece(0, code_size)?,
+        non_secure_at: code_at as u32,
+        secure: piece(code_size, app_size)?,
+        secure_at: app_at as u32,
+        data: piece(data_start, data_size)?,
+        entry: code_at as u32,
+    })
+}
+
+/// ACR's non-secure loader file (`acr/bl.bin`): its code, the IMEM block it is tagged at and
+/// so its entry; `None` when its headers point outside it.
+pub fn acr_loader(file: &[u8]) -> Option<(&[u8], u32)> {
+    let (header, data, _) = file_header(file)?;
+    let start_tag = word(file, header)?;
+    let code_at = word(file, header.checked_add(8)?)? as usize;
+    let code_bytes = word(file, header.checked_add(12)?)? as usize;
+    let start = data.checked_add(code_at)?;
+    Some((file.get(start..start.checked_add(code_bytes)?)?, start_tag << 8))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+
+    fn put(file: &mut [u8], at: usize, value: u32) {
+        file[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn turing_s_booter_splits_into_its_plain_secure_and_data_parts_signed() {
+        let mut file = vec![0u8; 0x400];
+        put(&mut file, 12, 0x40);
+        put(&mut file, 16, 0x200);
+        put(&mut file, 20, 0x180);
+        put(&mut file, 0x40, 0x100);
+        put(&mut file, 0x44, 8);
+        put(&mut file, 0x48, 0x80);
+        put(&mut file, 0x4c, 0x84);
+        put(&mut file, 0x58, 0x88);
+        put(&mut file, 0x5c, 0xa0);
+        put(&mut file, 0x80, 0x110);
+        put(&mut file, 0x84, 0);
+        put(&mut file, 0x88, 1);
+        file[0x100..0x108].copy_from_slice(&[9; 8]);
+        for (at, value) in [(0, 0), (4, 0x40), (8, 0x100), (12, 0x80), (20, 0x40), (24, 0xc0)] {
+            put(&mut file, 0xa0 + at, value);
+        }
+        let booter = legacy_booter(&file, 0).unwrap();
+        assert_eq!(booter.non_secure.len(), 0x40);
+        assert_eq!((booter.secure_at, booter.secure.len()), (0x40, 0xc0));
+        assert_eq!(booter.data.len(), 0x80);
+        assert_eq!(&booter.data[0x10..0x18], &[9; 8]);
+        assert_eq!(booter.entry, 0);
+    }
 
     #[test]
     fn the_layout_stacks_down_from_the_vga_workspace() {

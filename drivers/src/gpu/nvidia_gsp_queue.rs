@@ -35,7 +35,14 @@ pub mod function {
     pub const SET_SYSTEM_INFO: u32 = 72;
     /// Sets GSP-RM's registry keys.
     pub const SET_REGISTRY: u32 = 73;
+    /// Tells GSP-RM the driver unloads, so it stops (#194); its parameters are
+    /// [`super::UNLOADING_PARAMETERS`].
+    pub const UNLOADING_GUEST_DRIVER: u32 = 47;
 }
+
+/// The unloading call's parameters for a shutdown: no power-management transition, no GC6,
+/// power level 0.
+pub const UNLOADING_PARAMETERS: [u8; 8] = [0; 8];
 
 /// The events GSP-RM sends.
 pub mod event {

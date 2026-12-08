@@ -69,3 +69,15 @@ MIT); the DisplayPort controls' layouts from the same r535 headers (`ctrl0073dfp
 counting and the single-stream watermark and blank symbol formulas as nouveau's MIT-licensed
 `nvkm/engine/dma/usergv100.c`, `nvkm/core/ramht.c`, `dispnv50/headc37d.c`, `dispnv50/wndwc67e.c`
 and `dispnv50/disp.c` (copyright Red Hat Inc.) use them.
+
+## Turing, flips, the cursor and the unload (#194)
+
+Turing's FWSEC version 2 descriptor, the order in which ACR's non-secure loader is given the
+code (the `flcn_bl_dmem_desc_v2` layout), Turing's booter split into its OS code, its first
+application's secure code and its data, and the shutdown sequence (the unloading call, FWSEC's
+secure-boot command, the unload booter with `0xff` mailboxes) are learned from nouveau's
+MIT-licensed `nvkm/subdev/gsp/fwsec.c`, `nvkm/subdev/gsp/tu102.c` and `include/nvfw/flcn.h`,
+`hs.h` and `fw.h`. The window channel's notifier, offset and update methods, the core channel's
+cursor methods and the cursor channel's position are from NVIDIA's MIT-licensed `clc67d.h`,
+`clc67e.h` and `clc67a.h`; the video memory allocation's parameters and flags from NVIDIA's
+MIT-licensed `nvos.h` (535.113.01). All of it is written in EggOS's own code.

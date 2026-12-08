@@ -11,6 +11,13 @@
 //! place in 4 KiB units and its 1 MiB size), and the signature that matches the fuse's ucode
 //! version goes where the descriptor says. Layouts are from NVIDIA's open GPU kernel modules
 //! (`kern_vbios.c`, `kern_vbios_tu102.c`, `pci_exp_table.h`, MIT, `NVIDIA-NOTICE.md`).
+//!
+//! Turing (#194): its FWSEC has a version 2 descriptor, signed the older way with no signatures
+//! to pick: a non-secure part at the IMEM's physical base, the heavy-secure part at its own
+//! base, the data at its own offset in the ucode. It runs through ACR's non-secure loader
+//! ([`super::nvidia_falcon::loader_descriptor`]), as nouveau's MIT-licensed `fwsec.c` and
+//! `tu102.c` show. The secure-boot command (`0x19`) is prepared the same way as FRTS, for the
+//! shutdown that hands WPR2 back.
 
 use alloc::vec::Vec;
 
@@ -44,7 +51,9 @@ const FALCON_DATA_VERSION: u8 = 2;
 const APPLICATION_FIRMWARE_SECURITY: u8 = 0x05;
 const APPLICATION_FWSEC_DEBUG: u8 = 0x45;
 const APPLICATION_FWSEC: u8 = 0x85;
+const DESCRIPTOR_VERSION_2: u32 = 2;
 const DESCRIPTOR_VERSION_3: u32 = 3;
+const DESCRIPTOR_V2_BYTES: usize = 60;
 const DESCRIPTOR_V3_BYTES: usize = 44;
 /// The bytes of one RSA-3K signature.
 pub const SIGNATURE_BYTES: usize = 384;
@@ -57,6 +66,8 @@ const MAPPER_INIT_COMMAND: usize = 44;
 const MAPPER_BYTES: usize = 64;
 /// FWSEC's command that sets up the FRTS region.
 pub const COMMAND_FRTS: u32 = 0x15;
+/// FWSEC's secure-boot command, run before the unload booter takes WPR2 down.
+pub const COMMAND_SECURE_BOOT: u32 = 0x19;
 const READ_VBIOS_FLAGS: u32 = 2;
 const MEDIA_FRAMEBUFFER: u32 = 2;
 /// The FRTS region's size in 4 KiB units: 1 MiB.
@@ -120,11 +131,16 @@ fn bit_header(rom: &[u8]) -> Option<usize> {
         .find(|&at| half(rom, at) == Some(BIT_ID) && word(rom, at + 2) == Some(BIT_SIGNATURE))
 }
 
-/// FWSEC as the video BIOS carries it, with a version 3 descriptor.
+/// FWSEC as the video BIOS carries it, with a version 3 descriptor (or Turing's version 2,
+/// with `legacy` set and no signatures).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fwsec<'a> {
     /// The ucode: its IMEM bytes, then its DMEM bytes.
     pub ucode: &'a [u8],
+    /// Where its DMEM bytes start in the ucode.
+    pub dmem_start: u32,
+    /// A version 2 descriptor's heavy-secure part: its IMEM base and bytes.
+    pub legacy: Option<(u32, u32)>,
     pub imem_physical: u32,
     pub imem_bytes: u32,
     pub imem_virtual: u32,
@@ -193,15 +209,23 @@ fn descriptor(rom: &[u8], at: usize) -> Option<Fwsec<'_>> {
     let header = word(rom, at)?;
     let version = header >> 8 & 0xff;
     let size = (header >> 16) as usize;
-    if header & 1 == 0 || version != DESCRIPTOR_VERSION_3 || size < DESCRIPTOR_V3_BYTES {
+    if header & 1 == 0 {
         return None;
     }
     let field = |index: usize| word(rom, at + 4 * index);
     let stored = field(1)? as usize;
     let image = at + size;
     let ucode = rom.get(image..image + stored.next_multiple_of(256))?;
+    if version == DESCRIPTOR_VERSION_2 && size >= DESCRIPTOR_V2_BYTES {
+        return descriptor_v2(ucode, &field);
+    }
+    if version != DESCRIPTOR_VERSION_3 || size < DESCRIPTOR_V3_BYTES {
+        return None;
+    }
     let fwsec = Fwsec {
         ucode,
+        dmem_start: field(5)?,
+        legacy: None,
         signature_place: field(2)?,
         interface: field(3)?,
         imem_physical: field(4)?,
@@ -217,6 +241,29 @@ fn descriptor(rom: &[u8], at: usize) -> Option<Fwsec<'_>> {
     let data_end = (fwsec.imem_bytes as usize).checked_add(fwsec.dmem_bytes as usize)?;
     let signature_end = (fwsec.imem_bytes + fwsec.signature_place) as usize + SIGNATURE_BYTES;
     (data_end <= ucode.len() && signature_end <= ucode.len()).then_some(fwsec)
+}
+
+fn descriptor_v2<'a>(ucode: &'a [u8], field: &dyn Fn(usize) -> Option<u32>) -> Option<Fwsec<'a>> {
+    let (secure_base, secure_bytes) = (field(8)?, field(9)?);
+    let fwsec = Fwsec {
+        ucode,
+        dmem_start: field(10)?,
+        legacy: Some((secure_base, secure_bytes)),
+        signature_place: 0,
+        interface: field(4)?,
+        imem_physical: field(5)?,
+        imem_bytes: field(6)?,
+        imem_virtual: field(7)?,
+        dmem_physical: field(11)?,
+        dmem_bytes: field(12)?,
+        engine_mask: 0,
+        ucode_id: 0,
+        signature_versions: 0,
+        signatures: &[],
+    };
+    let data_end = (fwsec.dmem_start as usize).checked_add(fwsec.dmem_bytes as usize)?;
+    let code_end = (secure_base as usize).checked_add(secure_bytes as usize)?;
+    (data_end <= ucode.len() && code_end <= ucode.len()).then_some(fwsec)
 }
 
 /// Why FWSEC's command could not be prepared.
@@ -236,8 +283,26 @@ pub fn prepare_frts(
     offset: u64,
     fuse_version: u32,
 ) -> Result<Vec<u8>, PrepareError> {
-    let start = fwsec.imem_bytes as usize;
-    let mut dmem = fwsec.ucode[start..start + fwsec.dmem_bytes as usize].to_vec();
+    prepare(fwsec, COMMAND_FRTS, Some(&frts_command(offset)), fuse_version)
+}
+
+/// FWSEC's DMEM, ready to run the secure-boot command, signed as [`prepare_frts`] signs.
+pub fn prepare_secure_boot(fwsec: &Fwsec<'_>, fuse_version: u32) -> Result<Vec<u8>, PrepareError> {
+    prepare(fwsec, COMMAND_SECURE_BOOT, None, fuse_version)
+}
+
+fn prepare(
+    fwsec: &Fwsec<'_>,
+    command_id: u32,
+    arguments: Option<&[u8]>,
+    fuse_version: u32,
+) -> Result<Vec<u8>, PrepareError> {
+    let start = fwsec.dmem_start as usize;
+    let mut dmem = fwsec
+        .ucode
+        .get(start..start + fwsec.dmem_bytes as usize)
+        .ok_or(PrepareError::NoInterface)?
+        .to_vec();
     let interface = fwsec.interface as usize;
     let count = usize::from(*dmem.get(interface + 3).ok_or(PrepareError::NoInterface)?);
     if count < 2 {
@@ -250,12 +315,17 @@ pub fn prepare_frts(
         .map(|place| place as usize)
         .filter(|&place| place + MAPPER_BYTES <= dmem.len())
         .ok_or(PrepareError::NoInterface)?;
-    dmem[mapper + MAPPER_INIT_COMMAND..][..4].copy_from_slice(&COMMAND_FRTS.to_le_bytes());
-    let buffer = word(&dmem, mapper + MAPPER_COMMAND_BUFFER).ok_or(PrepareError::NoInterface)?;
-    let command = frts_command(offset);
-    dmem.get_mut(buffer as usize..buffer as usize + command.len())
-        .ok_or(PrepareError::NoInterface)?
-        .copy_from_slice(&command);
+    dmem[mapper + MAPPER_INIT_COMMAND..][..4].copy_from_slice(&command_id.to_le_bytes());
+    if let Some(command) = arguments {
+        let buffer =
+            word(&dmem, mapper + MAPPER_COMMAND_BUFFER).ok_or(PrepareError::NoInterface)?;
+        dmem.get_mut(buffer as usize..buffer as usize + command.len())
+            .ok_or(PrepareError::NoInterface)?
+            .copy_from_slice(command);
+    }
+    if fwsec.legacy.is_some() {
+        return Ok(dmem);
+    }
     let signature = signature_for(fwsec, fuse_version).ok_or(PrepareError::NoSignature)?;
     let place = fwsec.signature_place as usize;
     dmem.get_mut(place..place + SIGNATURE_BYTES)
@@ -383,5 +453,18 @@ mod tests {
         assert_eq!(word(&dmem, 0x300 + 36), Some(FRTS_SIZE_IN_4K));
         assert_eq!(dmem[0x100], 0x22);
         assert_eq!(prepare_frts(&fwsec, 0, 2), Err(PrepareError::NoSignature));
+    }
+
+    #[test]
+    fn a_version_2_descriptor_keeps_its_secure_part_and_data_offset() {
+        let ucode = vec![0u8; 0x3000];
+        let fields = [
+            0u32, 0x3000, 0x3000, 0, 0x40, 0, 0x2000, 0, 0x1000, 0x1000, 0x2000, 0, 0x800,
+        ];
+        let fwsec = descriptor_v2(&ucode, &|index| fields.get(index).copied()).unwrap();
+        assert_eq!(fwsec.legacy, Some((0x1000, 0x1000)));
+        assert_eq!(fwsec.dmem_start, 0x2000);
+        assert_eq!(fwsec.dmem_bytes, 0x800);
+        assert!(fwsec.signatures.is_empty());
     }
 }
