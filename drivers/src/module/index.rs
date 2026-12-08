@@ -1,11 +1,13 @@
 //! The module index the build writes into the kernel (#192), like Linux's `modules.alias`:
-//! for each module its name, the SHA-256 of its object, the bytes its layout takes, and the
+//! for each module its name, the SHA-256 of its object, the bytes its layout takes (and of
+//! them the executed run's, [`super::image::Plan`]), and the
 //! devices its drivers take (PCI ids, id ranges and classes, ACPI `_HID`s, device-tree
 //! `compatible` strings, virtio types). The kernel loads a module when a device no built-in
 //! driver took matches it, and refuses an object whose hash is not the index's.
 //!
 //! The format: `EGMI`, a version (u16) and the module count (u16); each module then its name
-//! (a length byte and the bytes), its 32-byte hash, its layout's bytes (u32), its match count
+//! (a length byte and the bytes), its 32-byte hash, its layout's and executed run's bytes (two
+//! u32s), its match count
 //! (u16) and its matches, each a kind byte and its fields, little-endian.
 
 use alloc::vec::Vec;
@@ -39,6 +41,7 @@ pub struct ModuleEntry<'a> {
     pub name: &'a str,
     pub hash: &'a [u8; HASH_BYTES],
     pub layout_bytes: u32,
+    pub executed_bytes: u32,
     match_count: u16,
     matches: &'a [u8],
 }
@@ -106,6 +109,7 @@ impl<'a> Reader<'a> {
         let name = core::str::from_utf8(self.short_text()?).ok()?;
         let hash = self.take(HASH_BYTES)?.try_into().ok()?;
         let layout_bytes = self.word()?;
+        let executed_bytes = self.word()?;
         let match_count = self.half()?;
         let start = self.at;
         for _ in 0..match_count {
@@ -115,6 +119,7 @@ impl<'a> Reader<'a> {
             name,
             hash,
             layout_bytes,
+            executed_bytes,
             match_count,
             matches: bytes.get(start..self.at)?,
         })
@@ -198,6 +203,7 @@ pub struct ModuleRecord<'a> {
     pub name: &'a str,
     pub hash: [u8; HASH_BYTES],
     pub layout_bytes: u32,
+    pub executed_bytes: u32,
     pub matches: Vec<ModuleMatch<'a>>,
 }
 
@@ -216,6 +222,7 @@ pub fn encode(modules: &[ModuleRecord<'_>]) -> Vec<u8> {
         push_text(&mut out, module.name.as_bytes());
         out.extend_from_slice(&module.hash);
         out.extend_from_slice(&module.layout_bytes.to_le_bytes());
+        out.extend_from_slice(&module.executed_bytes.to_le_bytes());
         out.extend_from_slice(&(module.matches.len() as u16).to_le_bytes());
         for one in &module.matches {
             match *one {
@@ -266,6 +273,7 @@ mod tests {
                 name: "ethernet",
                 hash: [1; HASH_BYTES],
                 layout_bytes: 0x2_0000,
+                executed_bytes: 0x1_8000,
                 matches: vec![ModuleMatch::PciClass {
                     class: 2,
                     subclass: 0,
@@ -275,6 +283,7 @@ mod tests {
                 name: "nvidia-display",
                 hash: [2; HASH_BYTES],
                 layout_bytes: 0x6_0000,
+                executed_bytes: 0x5_0000,
                 matches: vec![
                     ModuleMatch::PciIdRange {
                         vendor: 0x10de,

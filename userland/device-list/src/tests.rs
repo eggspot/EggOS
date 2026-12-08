@@ -16,7 +16,7 @@ fn a_line_has_ten_fields_with_dashes_for_none() {
     assert_eq!(device.kind(), "Input");
     assert_eq!(Device::parse(b"4\t2\tvirtio\n"), None);
     assert_eq!(Device::parse(b"x\t-\ta\tb\tc\td\te\tf\tg\th\n"), None);
-    assert_eq!(Device::parse(b"1\t-\ta\tb\tc\td\te\tf\tg\th\ti\n"), None);
+    assert_eq!(Device::parse(b"1\t-\ta\tb\tc\td\te\tf\tg\th\ti\tj\n"), None);
 }
 
 #[test]
@@ -57,4 +57,17 @@ fn short_buffers_keep_what_fits_and_say_the_rest_was_left_out() {
     let (count, _) = parse_all(EXAMPLE, &mut all);
     let mut order = [0; 2];
     assert_eq!(rows(&all[..count], true, &mut order), 2);
+}
+
+#[test]
+fn a_device_a_module_serves_names_the_module_in_its_driver_column() {
+    let line: &[u8] =
+        b"7\t-\tpci\tnetwork\t00:02.0\t8086:100e class 0200\te1000\tbound\tpolled\t-\tethernet\n";
+    let device = Device::parse(line).unwrap();
+    assert_eq!(device.module, Some(&b"ethernet"[..]));
+    let mut text = Vec::new();
+    device.write_driver(&mut |bytes| text.extend_from_slice(bytes));
+    assert_eq!(text, b"e1000 (module ethernet)");
+    let older: &[u8] = b"7\t-\tpci\tnetwork\t00:02.0\t8086:100e class 0200\t-\tunbound\t-\t-\n";
+    assert_eq!(Device::parse(older).unwrap().module, None);
 }

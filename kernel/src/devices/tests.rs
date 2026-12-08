@@ -316,7 +316,7 @@ fn a_device_prints_its_identity_registers_and_driver() {
 
 fn line_of(id: u16, node: &DeviceNode) -> String {
     let mut text = String::new();
-    write_device_line(&mut text, DeviceId(id), node).unwrap();
+    write_device_line(&mut text, DeviceId(id), node, None).unwrap();
     text
 }
 
@@ -354,14 +354,14 @@ fn a_device_s_line_has_ten_tab_separated_fields() {
     gpu.binding = Binding::Bound("virtio-gpu");
     assert_eq!(
         line_of(4, &gpu),
-        "4\t3\tvirtio\tdisplay\tgpu\tvirtio gpu\tvirtio-gpu\tbound\tpolled\t-\n"
+        "4\t3\tvirtio\tdisplay\tgpu\tvirtio gpu\tvirtio-gpu\tbound\tpolled\t-\t-\n"
     );
     gpu.delivery = Delivery::Interrupts;
-    assert!(line_of(4, &gpu).ends_with("\tbound\tinterrupts\t-\n"));
+    assert!(line_of(4, &gpu).ends_with("\tbound\tinterrupts\t-\t-\n"));
     let disk = DeviceNode::new(pci_device(0x8086, 0x2922, 0x01, 0x06));
     assert_eq!(
         line_of(1, &disk),
-        "1\t-\tpci\tdisk\t00:03.0\t8086:2922 class 0106\t-\tunbound\t-\t-\n"
+        "1\t-\tpci\tdisk\t00:03.0\t8086:2922 class 0106\t-\tunbound\t-\t-\t-\n"
     );
     let mut slot = DeviceNode::new(Identity::DeviceTree {
         name: b"virtio_mmio@a000000",
@@ -370,8 +370,8 @@ fn a_device_s_line_has_ten_tab_separated_fields() {
     slot.binding = Binding::Refused("virtio-mmio", "a legacy\tdevice");
     assert_eq!(
         line_of(0, &slot),
-        "0\t-\tdevicetree\tbus\tvirtio_mmio@a000000\tvirtio,mmio\tvirtio-mmio\trefused\t-\ta legacy?device\n"
+        "0\t-\tdevicetree\tbus\tvirtio_mmio@a000000\tvirtio,mmio\tvirtio-mmio\trefused\t-\ta legacy?device\t-\n"
     );
     slot.binding = Binding::Bound("virtio-mmio");
-    assert!(line_of(0, &slot).ends_with("\tvirtio-mmio\tbound\t-\t-\n"));
+    assert!(line_of(0, &slot).ends_with("\tvirtio-mmio\tbound\t-\t-\t-\n"));
 }

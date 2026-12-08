@@ -182,6 +182,8 @@ fn write_record<S: System>(output: &mut Output<S>, device: &Device<'_>) {
     }
     out.key("driver");
     text_or_null(&mut out, device.driver);
+    out.key("module");
+    text_or_null(&mut out, device.module);
     out.key("state");
     out.string_lossy(device.state);
     out.key("delivery");

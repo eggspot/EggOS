@@ -119,9 +119,24 @@ fn map_as<P: Platform>(
 /// contiguously while the device takes it in pieces. The mapping is for good. Must run where
 /// [`map`] may.
 pub fn map_ram<P: Platform>(memory: &mut Memory<P>, pieces: &[(u64, u64)]) -> Result<usize, MapError> {
+    let mut typed = alloc::vec::Vec::with_capacity(pieces.len());
+    typed.extend(
+        pieces
+            .iter()
+            .map(|&(phys, length)| (phys, length, Attributes::READ_WRITE)),
+    );
+    map_pieces_as::<P>(memory, &typed)
+}
+
+/// As [`map_ram`], each piece with its own attributes: a driver module's code read and
+/// executed, its data read and written, one after another (#192).
+pub fn map_pieces_as<P: Platform>(
+    memory: &mut Memory<P>,
+    pieces: &[(u64, u64, Attributes)],
+) -> Result<usize, MapError> {
     let total = pieces
         .iter()
-        .try_fold(0u64, |total, &(_, length)| total.checked_add(length))
+        .try_fold(0u64, |total, &(_, length, _)| total.checked_add(length))
         .ok_or(MapError::InvalidAddress)?;
     if total == 0 {
         return Err(MapError::InvalidAddress);
@@ -149,15 +164,13 @@ pub fn map_ram<P: Platform>(memory: &mut Memory<P>, pieces: &[(u64, u64)]) -> Re
     let mut allocator = FRAMES.lock();
     let allocator = allocator.as_mut().ok_or(MapError::OutOfMemory)?;
     let mut virt = start;
-    for &(phys, length) in pieces {
-        memory.page_tables.map_window_as(
-            &window,
-            virt,
-            phys,
-            length,
-            allocator,
-            Attributes::READ_WRITE,
-        )?;
+    for &(phys, length, attributes) in pieces {
+        if length == 0 {
+            continue;
+        }
+        memory
+            .page_tables
+            .map_window_as(&window, virt, phys, length, allocator, attributes)?;
         virt += length;
     }
     P::make_kernel_mappings_visible(start as usize, total as usize);

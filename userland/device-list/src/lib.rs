@@ -57,6 +57,8 @@ pub struct Device<'a> {
     pub state: &'a [u8],
     pub delivery: Option<&'a [u8]>,
     pub reason: Option<&'a [u8]>,
+    /// The driver module serving it, or wanted for it (#192); older files have no such field.
+    pub module: Option<&'a [u8]>,
 }
 
 fn present(field: &[u8]) -> Option<&[u8]> {
@@ -85,6 +87,7 @@ impl<'a> Device<'a> {
         state: b"",
         delivery: None,
         reason: None,
+        module: None,
     };
 
     /// The device a line of the file describes; `None` for a line that is not one.
@@ -95,6 +98,7 @@ impl<'a> Device<'a> {
         for field in &mut fields {
             *field = parts.next()?;
         }
+        let module = parts.next().and_then(present);
         if parts.next().is_some() {
             return None;
         }
@@ -124,6 +128,7 @@ impl<'a> Device<'a> {
             state,
             delivery: present(delivery),
             reason: present(reason),
+            module,
         })
     }
 
@@ -157,7 +162,8 @@ impl<'a> Device<'a> {
         out(self.description);
     }
 
-    /// The `Driver` column: the driver's name, `No driver`, or `Refused: <reason>`.
+    /// The `Driver` column: the driver's name, `No driver`, or `Refused: <reason>`, then
+    /// ` (module <name>)` when a driver module serves it or is wanted for it.
     pub fn write_driver(&self, out: &mut dyn FnMut(&[u8])) {
         match (self.is_refused(), self.driver) {
             (true, _) => {
@@ -166,6 +172,11 @@ impl<'a> Device<'a> {
             }
             (false, Some(driver)) if self.state == b"bound" => out(driver),
             _ => out(b"No driver"),
+        }
+        if let Some(module) = self.module {
+            out(b" (module ");
+            out(module);
+            out(b")");
         }
     }
 }

@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 eggos-acpi = { path = "../acpi" }
 eggos-calendar = { path = "../calendar" }
+eggos-crypto = { path = "../crypto" }
 eggos-drivers = { path = "../drivers" }
 eggos-eggfs = { path = "../eggfs" }
 eggos-gpt = { path = "../gpt" }

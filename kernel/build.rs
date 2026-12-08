@@ -15,6 +15,7 @@ fn main() {
     if env::var_os("EGGOS_VDSO").is_some() {
         println!("cargo::rustc-cfg=eggos_vdso");
     }
+    module_index();
     if env::var_os("CARGO_CFG_EGGOS_KERNEL").is_none() {
         return;
     }
@@ -32,6 +33,23 @@ fn main() {
     if arch == X86_64_WITH_ABSOLUTE_ENTRY_CODE {
         println!("cargo:rustc-link-arg-bins=--no-pie");
     }
+}
+
+/// Points `EGGOS_MODULE_INDEX_FILE` at the driver module index `cargo xtask` wrote (its path
+/// in `EGGOS_MODULE_INDEX`, #192), or at an empty one: a kernel built without modules.
+fn module_index() {
+    println!("cargo:rerun-if-env-changed=EGGOS_MODULE_INDEX");
+    let index = match env::var_os("EGGOS_MODULE_INDEX") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+            let empty = out.join("module-index.bin");
+            std::fs::write(&empty, []).expect("OUT_DIR is writable");
+            empty
+        }
+    };
+    println!("cargo:rerun-if-changed={}", index.display());
+    println!("cargo:rustc-env=EGGOS_MODULE_INDEX_FILE={}", index.display());
 }
 
 /// x86_64's 32-bit entry code uses absolute addresses, so its kernel is never linked as a PIE,

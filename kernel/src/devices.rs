@@ -42,6 +42,7 @@ pub mod intel_display;
 pub mod intel_wifi;
 pub mod interrupts;
 pub mod message_interrupts;
+pub mod modules;
 mod pci_bus;
 pub mod pci_hotplug;
 #[cfg(any(test, feature = "rtc"))]
@@ -396,12 +397,6 @@ pub fn start_display_firmware<P: eggos_hal::Platform>() {
 
 /// The regular file at `path` whole, when it is there and at most `largest` bytes: the
 /// firmware a driver loads once the file systems are mounted.
-#[cfg(any(
-    test,
-    feature = "vendor-gpus",
-    feature = "intel-wifi",
-    feature = "intel-display"
-))]
 pub(crate) fn read_firmware(path: &str, largest: u64) -> Option<alloc::vec::Vec<u8>> {
     let root = crate::vfs::root();
     let node = crate::vfs::resolve(root, root, path.as_bytes()).ok()?;
@@ -836,6 +831,7 @@ pub fn discover_and_probe<P: Platform>(memory: &mut Memory<P>) -> Report {
         report.discovery_error = Some(error);
     }
     probe_all(&mut probe, BUILTIN);
+    modules::note_wanted::<P>(probe.table, probe.memory);
     {
         let BootProbe {
             table,
@@ -985,12 +981,18 @@ fn device_tree_class(compatible: &[u8]) -> &'static str {
 /// [`class`], its name (the node's name, the PCI address, the virtio type), its description (the
 /// first `compatible` string, `vendor:device class cccc`, `virtio <type>`), its driver or `-`,
 /// its state (`bound`, `unbound`, `refused`), how its driver hears from it (`interrupts`,
-/// `polled`, or `-` when unbound or a bus) and why it was refused or `-`. Text that is not
-/// printable ASCII shows as `?`.
+/// `polled`, or `-` when unbound or a bus), why it was refused or `-`, and the driver module
+/// that serves it or is wanted for it, or `-` (#192). Text that is not printable ASCII shows
+/// as `?`.
 pub fn devices_text() -> Option<Vec<u8>> {
     let mut text = TextBuffer(Vec::new());
+    let assigned = modules::assignments();
     for_each(&mut |id, node| {
-        let _ = write_device_line(&mut text, id, node);
+        let module = assigned
+            .iter()
+            .find(|&&(device, _)| device == id)
+            .map(|&(_, module)| module);
+        let _ = write_device_line(&mut text, id, node, module);
     });
     Some(text.0)
 }
@@ -1012,6 +1014,7 @@ pub fn write_device_line(
     text: &mut dyn Write,
     id: DeviceId,
     node: &DeviceNode,
+    module: Option<&str>,
 ) -> core::fmt::Result {
     let class = class(&node.identity);
     write!(text, "{}\t", id.index())?;
@@ -1065,13 +1068,16 @@ pub fn write_device_line(
         (Binding::Bound(_), Delivery::Polled) => "polled",
         _ => "-",
     };
+    let module = module.unwrap_or("-");
     match node.binding {
-        Binding::Unbound => writeln!(text, "\t-\tunbound\t-\t-"),
-        Binding::Bound(driver) => writeln!(text, "\t{driver}\tbound\t{delivery}\t-"),
+        Binding::Unbound => writeln!(text, "\t-\tunbound\t-\t-\t{module}"),
+        Binding::Bound(driver) => {
+            writeln!(text, "\t{driver}\tbound\t{delivery}\t-\t{module}")
+        }
         Binding::Refused(driver, reason) => {
             write!(text, "\t{driver}\trefused\t-\t")?;
             write_printable(text, reason.as_bytes())?;
-            text.write_str("\n")
+            writeln!(text, "\t{module}")
         }
     }
 }

@@ -166,6 +166,7 @@ pub fn boot<P: Platform, W: Write>(console: &mut W) -> ExitStatus {
                 devices::start_wifi::<P>();
                 devices::start_gpio::<P>();
                 devices::start_display_firmware::<P>();
+                let _ = devices::modules::start::<P>();
                 devices::pci_hotplug::start::<P>();
                 let wants_events = BOOT_MODE == BootMode::Init;
                 if wants_events && devices::acpi_namespace::start_events::<P>().is_ok() {

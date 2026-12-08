@@ -272,6 +272,7 @@ dependencies = [
  "eggos-android-properties",
  "eggos-app-manifest",
  "eggos-calendar",
+ "eggos-crypto",
  "eggos-drivers",
  "eggos-eggfs",
  "eggos-element-tree",
