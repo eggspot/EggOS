@@ -85,6 +85,8 @@ pub struct Host {
     /// `out`, at most `capacity`, and returns all of its bytes.
     pub publish_wireless_status:
         extern "C" fn(status: extern "C" fn(out: *mut u8, capacity: usize) -> usize),
+    /// Installs one of the kernel's input devices; false when there is no room for another.
+    pub install_input: extern "C" fn(port: *const InputPort) -> bool,
 }
 
 /// A file's bytes the host read.
@@ -199,7 +201,73 @@ pub struct ProbeCalls {
     pub install_scanout: extern "C" fn(context: usize, port: *const ScanoutPort) -> Outcome,
     /// The framebuffer the firmware lit, into `framebuffer`; false without one.
     pub boot_framebuffer: extern "C" fn(context: usize, framebuffer: *mut BootFramebuffer) -> bool,
+    /// The ACPI device's place on its I2C bus, into `target`; false when it names none.
+    pub i2c_target: extern "C" fn(context: usize, target: *mut I2cTarget) -> bool,
+    /// The I2C controller the ACPI device is on, its PCI function enabled, into `bus`.
+    pub i2c_bus: extern "C" fn(context: usize, bus: *mut I2cBus) -> bool,
+    /// Arms the GPIO pin the ACPI device interrupts through to raise the host event `event`
+    /// and wake the input thread; false when no GPIO controller serves the pin.
+    pub bind_pin_interrupt: extern "C" fn(context: usize, event: usize) -> bool,
 }
+
+/// What [`I2cTarget::descriptor_register`] holds when the firmware names no register.
+pub const NO_REGISTER: u32 = u32::MAX;
+
+/// A device's place on an I2C bus, as its ACPI `I2cSerialBus` connection says.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct I2cTarget {
+    pub address: u16,
+    pub ten_bit: bool,
+    pub speed_hz: u32,
+    /// The HID descriptor's register its `_DSM` returns, or [`NO_REGISTER`].
+    pub descriptor_register: u32,
+    /// Whether its resources name an interrupt through a GPIO pin.
+    pub has_pin_interrupt: bool,
+}
+
+/// The I2C controller a device is on: its registers, and whether it is one of Intel's LPSS
+/// controllers, whose reset the driver releases first.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct I2cBus {
+    pub physical: u64,
+    pub bytes: u64,
+    pub intel: bool,
+}
+
+/// What an input device reports: keys, the left button, relative motion, the wheel, and
+/// absolute X and Y with their ranges when `absolute` is set.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputCapabilities {
+    pub keyboard: bool,
+    pub buttons: bool,
+    pub relative: bool,
+    pub wheel: bool,
+    pub absolute: bool,
+    pub x_min: i32,
+    pub x_max: i32,
+    pub y_min: i32,
+    pub y_max: i32,
+}
+
+/// Takes one event a device reported: its type, code and value.
+pub type EventSink = extern "C" fn(sink_context: usize, kind: u16, code: u16, value: i32);
+
+/// An input device a module drives, as the kernel's input thread polls it; `context` goes back
+/// with each call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct InputPort {
+    pub context: usize,
+    pub capabilities: InputCapabilities,
+    pub poll: InputPoll,
+}
+
+/// Hands `sink` the device's new events, oldest first, at most `budget`; how many it took.
+pub type InputPoll =
+    extern "C" fn(context: usize, budget: usize, sink: EventSink, sink_context: usize) -> usize;
 
 /// A rectangle of a frame, in pixels.
 #[repr(C)]

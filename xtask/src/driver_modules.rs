@@ -46,6 +46,11 @@ const MODULES: &[Module] = &[
         matches: eggos_drivers::apple::DISPLAY_MODULE_MATCHES,
     },
     Module {
+        name: "i2c-hid",
+        package: "eggos-module-i2c-hid",
+        matches: eggos_drivers::input::i2c_hid::MODULE_MATCHES,
+    },
+    Module {
         name: "intel-display",
         package: "eggos-module-intel-display",
         matches: eggos_drivers::gpu::intel::MODULE_MATCHES,

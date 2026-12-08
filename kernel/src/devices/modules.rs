@@ -591,6 +591,185 @@ fn attach_wireless_for<P: Platform>(device: Box<dyn crate::net::NetDevice>) -> b
     crate::net::attach_wireless::<P>(device).is_ok()
 }
 
+const INTEL_VENDOR: u16 = 0x8086;
+
+fn identity_of(context: &mut ProbeContext<'_>) -> Option<Identity> {
+    let id = context.device;
+    match context.probe.as_deref_mut() {
+        Some(probe) => probe.table().get(id).map(|node| node.identity),
+        None => DEVICES
+            .lock()
+            .as_ref()
+            .and_then(|table| table.get(id))
+            .map(|node| node.identity),
+    }
+}
+
+fn i2c_target_of(context: &mut ProbeContext<'_>) -> Option<super::acpi_bus::I2cTarget> {
+    match identity_of(context)? {
+        Identity::Acpi { i2c, .. } => i2c,
+        _ => None,
+    }
+}
+
+extern "C" fn probe_i2c_target(context: usize, target: *mut abi::I2cTarget) -> bool {
+    let context = context_of(context);
+    let Some(found) = i2c_target_of(context).filter(|_| !target.is_null()) else {
+        return false;
+    };
+    let answer = abi::I2cTarget {
+        address: found.address,
+        ten_bit: found.ten_bit,
+        speed_hz: found.speed_hz,
+        descriptor_register: found
+            .descriptor_register
+            .map_or(abi::NO_REGISTER, u32::from),
+        has_pin_interrupt: found.interrupt.is_some(),
+    };
+    // SAFETY: the module passed a writable `I2cTarget` for the answer.
+    unsafe { target.write(answer) };
+    true
+}
+
+fn root_bus_function(
+    table: &super::DeviceTable,
+    device: u8,
+    function: u8,
+) -> Option<(eggos_drivers::pci::Function, PhysicalRange)> {
+    table.iter().find_map(|(_, node)| match node.identity {
+        Identity::Pci(found)
+            if found.address.bus == 0
+                && found.address.device == device
+                && found.address.function == function =>
+        {
+            Some((found, node.regions[0]))
+        }
+        _ => None,
+    })
+}
+
+fn i2c_pci_controller(
+    context: &mut ProbeContext<'_>,
+    device: u8,
+    function: u8,
+) -> Option<(PhysicalRange, bool)> {
+    let (found, region) = match context.probe.as_deref_mut() {
+        Some(probe) => root_bus_function(probe.table(), device, function),
+        None => DEVICES
+            .lock()
+            .as_ref()
+            .and_then(|table| root_bus_function(table, device, function)),
+    }?;
+    let config = match context.probe.as_deref() {
+        Some(probe) => probe.pci_config(),
+        None => context.config.map(|config| config as &dyn ConfigSpace),
+    }?;
+    eggos_drivers::pci::enable_memory_and_bus_master(config, found.address);
+    Some((region, found.vendor_id == INTEL_VENDOR))
+}
+
+extern "C" fn probe_i2c_bus(context: usize, bus: *mut abi::I2cBus) -> bool {
+    let context = context_of(context);
+    let Some(target) = i2c_target_of(context).filter(|_| !bus.is_null()) else {
+        return false;
+    };
+    let found = match target.controller {
+        super::acpi_bus::I2cController::Registers(region) => Some((region, false)),
+        super::acpi_bus::I2cController::PciSlot { device, function } => {
+            i2c_pci_controller(context, device, function)
+        }
+    };
+    let Some((region, intel)) = found.filter(|(region, _)| !region.is_empty()) else {
+        return false;
+    };
+    let answer = abi::I2cBus {
+        physical: region.start,
+        bytes: region.len(),
+        intel,
+    };
+    // SAFETY: the module passed a writable `I2cBus` for the answer.
+    unsafe { bus.write(answer) };
+    true
+}
+
+extern "C" fn probe_bind_pin_interrupt(context: usize, event: usize) -> bool {
+    let context = context_of(context);
+    let line = i2c_target_of(context).and_then(|target| target.interrupt);
+    match (line, module_events(event)) {
+        (Some(line), Some(events)) => bind_pin(line, events),
+        _ => false,
+    }
+}
+
+#[cfg(any(test, feature = "gpio"))]
+fn bind_pin(line: super::acpi_bus::GpioLine, events: &'static DeviceEvents) -> bool {
+    events.wake_input_waiters_too();
+    let trigger = eggos_drivers::gpio::Trigger {
+        edge: line.edge,
+        active_low: line.active_low,
+        both_edges: line.both_edges,
+    };
+    super::gpio::bind(&line.controller, line.pin, trigger, events)
+}
+
+#[cfg(not(any(test, feature = "gpio")))]
+fn bind_pin(_line: super::acpi_bus::GpioLine, _events: &'static DeviceEvents) -> bool {
+    false
+}
+
+/// An input device a module drives, as the kernel's input thread polls it.
+struct ModuleInput {
+    port: abi::InputPort,
+    capabilities: eggos_drivers::input::Capabilities,
+}
+
+type EventCallback<'a> = &'a mut dyn FnMut(eggos_drivers::input::RawEvent);
+
+extern "C" fn sink_event(sink_context: usize, kind: u16, code: u16, value: i32) {
+    // SAFETY: `sink_context` is the live callback of the poll that passed it, for that poll.
+    let sink = unsafe { &mut *(sink_context as *mut EventCallback<'_>) };
+    sink(eggos_drivers::input::RawEvent::new(kind, code, value));
+}
+
+impl crate::input::InputDevice for ModuleInput {
+    fn capabilities(&self) -> eggos_drivers::input::Capabilities {
+        self.capabilities
+    }
+
+    fn poll(
+        &mut self,
+        budget: usize,
+        event: &mut dyn FnMut(eggos_drivers::input::RawEvent),
+    ) -> usize {
+        let mut sink: EventCallback<'_> = event;
+        let sink_context = &mut sink as *mut EventCallback<'_> as usize;
+        (self.port.poll)(self.port.context, budget, sink_event, sink_context)
+    }
+}
+
+extern "C" fn host_install_input(port: *const abi::InputPort) -> bool {
+    if port.is_null() {
+        return false;
+    }
+    // SAFETY: the module passes a port valid for the call; it is copied.
+    let port = unsafe { *port };
+    let given = port.capabilities;
+    let range = |min, max| eggos_drivers::input::AxisRange { min, max };
+    let capabilities = eggos_drivers::input::Capabilities {
+        keyboard: given.keyboard,
+        buttons: given.buttons,
+        relative: given.relative,
+        wheel: given.wheel,
+        absolute: given.absolute.then(|| {
+            (
+                range(given.x_min, given.x_max),
+                range(given.y_min, given.y_max),
+            )
+        }),
+    };
+    crate::input::install(Box::new(ModuleInput { port, capabilities })).is_ok()
+}
+
 extern "C" fn host_install_sound(port: *const abi::SoundPort) -> bool {
     if port.is_null() {
         return false;
@@ -1106,6 +1285,7 @@ fn host<P: Platform>() -> &'static Host {
         network_received: host_network_received,
         install_wireless: host_install_wireless,
         publish_wireless_status: host_publish_wireless_status,
+        install_input: host_install_input,
         direct_map_offset: FRAMES
             .lock()
             .as_ref()
@@ -1422,6 +1602,9 @@ fn offer_with(
         connect_display_interrupt: probe_connect_display_interrupt,
         install_scanout: probe_install_scanout,
         boot_framebuffer: probe_boot_framebuffer,
+        i2c_target: probe_i2c_target,
+        i2c_bus: probe_i2c_bus,
+        bind_pin_interrupt: probe_bind_pin_interrupt,
     };
     let mut binding = Binding::Unbound;
     *PROBING.lock() = address;

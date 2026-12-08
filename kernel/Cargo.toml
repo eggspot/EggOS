@@ -36,7 +36,7 @@ eggos-math = { path = "../math" }
 workspace = true
 
 [features]
-default = ["desktop", "virtio-iommu", "virtio-gpu", "virtio-input", "virtio-blk", "virtio-console", "virtio-net", "rtc", "nvme", "ahci", "xhci", "i2c-hid", "virtio-sound"]
+default = ["desktop", "virtio-iommu", "virtio-gpu", "virtio-input", "virtio-blk", "virtio-console", "virtio-net", "rtc", "nvme", "ahci", "xhci", "gpio", "virtio-sound"]
 desktop = []
 virtio = []
 virtio-gpu = ["virtio"]
@@ -58,7 +58,8 @@ amd-display = ["vendor-gpus"]
 apple-display = []
 soc-display = []
 intel-wifi = []
-i2c-hid = []
+gpio = []
+i2c-hid = ["gpio"]
 hd-audio = []
 qemu-test = ["virtio-gpu", "virtio-input", "virtio-rng", "virtio-blk", "virtio-console", "virtio-net", "rtc", "nvme", "ahci", "xhci", "ethernet", "intel-display", "intel-wifi", "i2c-hid"]
 qemu-test-fatal-exception = ["qemu-test"]

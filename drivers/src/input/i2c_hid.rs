@@ -11,6 +11,13 @@ use super::{Capabilities, RawEvent};
 use crate::i2c::{I2cBus, I2cError};
 use alloc::vec::Vec;
 
+/// The devices the `i2c-hid` module takes: HID over I2C devices on the ACPI bus (`PNP0C50`, and
+/// `ACPI0C50` as some firmware writes it), as the kernel's module index lists them.
+pub const MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] = &[
+    crate::module::index::ModuleMatch::AcpiHid(b"PNP0C50"),
+    crate::module::index::ModuleMatch::AcpiHid(b"ACPI0C50"),
+];
+
 /// The HID descriptor's length.
 pub const DESCRIPTOR_BYTES: usize = 30;
 /// The registers the HID descriptor is looked for at when firmware names none that answers:

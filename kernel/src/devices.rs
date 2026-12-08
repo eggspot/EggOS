@@ -33,8 +33,9 @@ pub mod dma;
 pub mod ethernet;
 pub mod gic_its;
 mod fdt_bus;
-#[cfg(any(test, feature = "i2c-hid"))]
+#[cfg(any(test, feature = "gpio"))]
 pub mod gpio;
+#[cfg(any(test, feature = "i2c-hid"))]
 pub mod i2c;
 #[cfg(any(test, feature = "intel-display"))]
 pub mod intel_display;
@@ -375,7 +376,7 @@ pub const BUILTIN: &[&DriverDescriptor] = &[
     &intel_display::INTEL_DISPLAY_DRIVER,
     #[cfg(any(test, feature = "intel-wifi"))]
     &intel_wifi::INTEL_WIFI_DRIVER,
-    #[cfg(any(test, feature = "i2c-hid"))]
+    #[cfg(any(test, feature = "gpio"))]
     &gpio::GPIO_DRIVER,
     #[cfg(any(test, feature = "i2c-hid"))]
     &i2c::I2C_HID_DRIVER,
@@ -441,7 +442,7 @@ pub fn start_wifi<P: eggos_hal::Platform>() {
 
 /// Starts the GPIO controllers' interrupt threads (D789).
 pub fn start_gpio<P: eggos_hal::Platform>() {
-    #[cfg(any(test, feature = "i2c-hid"))]
+    #[cfg(any(test, feature = "gpio"))]
     gpio::start::<P>();
 }
 
