@@ -103,7 +103,10 @@ pub fn base_links(arch: &str) -> Vec<(String, String)> {
         let target = manager::installed_path(component.name, &folder);
         (folder, target)
     });
-    layers.chain(firmware).collect()
+    layers
+        .chain(firmware)
+        .chain(driver_modules_link(arch))
+        .collect()
 }
 
 /// The store's file name for `arch`.
@@ -173,6 +176,54 @@ fn fetch_firmware(file: &Pinned) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The component holding every driver module (#221): installed, it lets a disk moved to other
+/// hardware, or a device plugged in later, load a module the boot partition does not keep.
+pub const DRIVER_MODULES: &str = "driver-modules";
+
+fn driver_modules_link(arch: &str) -> Option<(String, String)> {
+    crate::driver_modules::runs_on(arch).then(|| {
+        (
+            crate::driver_modules::FOLDER.to_string(),
+            manager::installed_path(DRIVER_MODULES, crate::driver_modules::FOLDER),
+        )
+    })
+}
+
+/// The `driver-modules` component of `arch`: every module's object at the path the kernel reads
+/// it from once the file systems are mounted; `None` where the kernel links no modules.
+pub fn driver_modules_part(arch: &Arch) -> Result<Option<Packed>, String> {
+    if !crate::driver_modules::runs_on(arch.name) {
+        return Ok(None);
+    }
+    let built = crate::driver_modules::build(arch)?;
+    let mut files = Vec::new();
+    let mut contents = Vec::new();
+    for (path, object) in &built.objects {
+        let bytes = std::fs::read(object).map_err(|e| format!("{}: {e}", object.display()))?;
+        files.push(File {
+            path: path.clone(),
+            mode: 0o644,
+            offset: 0,
+            length: bytes.len() as u64,
+            sha256: index::sha256(&bytes),
+        });
+        contents.push(bytes);
+    }
+    Ok(Some(Packed {
+        component: Component {
+            name: DRIVER_MODULES.into(),
+            title: "Driver modules".into(),
+            summary: "Drivers for hardware this machine does not have yet".into(),
+            on_remove: "The hardware this machine has keeps its drivers on the boot partition; \
+                        other hardware has none until this is installed again."
+                .into(),
+            needs: Vec::new(),
+            files,
+        },
+        contents,
+    }))
+}
+
 /// The firmware components of `arch` (D265), each with its pinned files fetched from
 /// linux-firmware into `target/firmware/<tag>/` and checked.
 pub fn firmware_parts(arch: &str) -> Result<Vec<Packed>, String> {
@@ -207,6 +258,7 @@ pub fn build_store(arch: &Arch) -> Result<PathBuf, String> {
         }
         packed_parts.push(packed(offered, contents));
     }
+    packed_parts.extend(driver_modules_part(arch)?);
     packed_parts.extend(firmware_parts(arch.name)?);
     let image = index::store_image(&packed_parts, release::VERSION, arch.name);
     let dir = crate::target_directory().join("components");
@@ -352,15 +404,31 @@ mod tests {
                     "/var/lib/eggos/components/display-firmware/root/usr/lib/firmware/i915"
                         .to_string()
                 ),
+                (
+                    "usr/lib/eggos/modules".to_string(),
+                    "/var/lib/eggos/components/driver-modules/root/usr/lib/eggos/modules"
+                        .to_string()
+                ),
             ]
         );
         assert_eq!(
             base_links("riscv64"),
-            [(
-                "usr/libexec/builtin-apps".to_string(),
-                "/var/lib/eggos/components/builtin-apps/root/usr/libexec/builtin-apps".to_string()
-            )]
+            [
+                (
+                    "usr/libexec/builtin-apps".to_string(),
+                    "/var/lib/eggos/components/builtin-apps/root/usr/libexec/builtin-apps"
+                        .to_string()
+                ),
+                (
+                    "usr/lib/eggos/modules".to_string(),
+                    "/var/lib/eggos/components/driver-modules/root/usr/lib/eggos/modules"
+                        .to_string()
+                ),
+            ]
         );
+        assert!(base_links("loongarch64")
+            .iter()
+            .all(|(path, _)| path != "usr/lib/eggos/modules"));
         assert_eq!(
             offered("riscv64")
                 .map(|offered| offered.name)

@@ -204,6 +204,11 @@ pub fn build(arch: &Arch) -> Result<Built, String> {
     })
 }
 
+/// Whether the kernel links driver modules on `arch`: those whose relocations its linker applies.
+pub fn runs_on(arch: &str) -> bool {
+    matches!(arch, "x86_64" | "aarch64" | "riscv64")
+}
+
 /// The `MODULES.CPIO` a boot partition carries: every module's object for `arch`, as `<name>.o`.
 pub fn boot_archive(arch: &Arch) -> Result<Vec<u8>, String> {
     let built = build(arch)?;

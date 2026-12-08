@@ -1331,6 +1331,18 @@ fn object_at_hand<P: Platform>(name: &str) -> Option<&'static [u8]> {
     })
 }
 
+/// The object of module `name` an installation can keep: at hand while booting, or else in the
+/// `driver-modules` component, when the index's hash says it is the module.
+fn keepable_object<P: Platform>(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+    if let Some(object) = object_at_hand::<P>(name) {
+        return Some(alloc::borrow::Cow::Borrowed(object));
+    }
+    let entry = modules()?.find(name)?;
+    let path = alloc::format!("{MODULE_FOLDER}/{name}.o");
+    let object = super::read_firmware(&path, LARGEST_MODULE)?;
+    hash_matches(&entry, &object).then_some(alloc::borrow::Cow::Owned(object))
+}
+
 /// The driver modules this machine uses (linked, or wanted by a device and not yet at hand),
 /// as the `newc` archive an installation keeps as its `MODULES.CPIO` (#221); `None` when it
 /// uses none.
@@ -1339,16 +1351,16 @@ pub fn kept_archive<P: Platform>() -> Option<Vec<u8>> {
     names.extend(NOTED.lock().wanted.iter().map(|wanted| wanted.module));
     names.sort_unstable();
     names.dedup();
-    let files: Vec<(String, &'static [u8])> = names
+    let files: Vec<(String, alloc::borrow::Cow<'static, [u8]>)> = names
         .into_iter()
-        .filter_map(|name| Some((alloc::format!("{name}.o"), object_at_hand::<P>(name)?)))
+        .filter_map(|name| Some((alloc::format!("{name}.o"), keepable_object::<P>(name)?)))
         .collect();
     if files.is_empty() {
         return None;
     }
     let members: Vec<(&str, &[u8])> = files
         .iter()
-        .map(|(name, data)| (name.as_str(), *data))
+        .map(|(name, data)| (name.as_str(), data.as_ref()))
         .collect();
     Some(crate::vfs::cpio::archive_of(&members))
 }
