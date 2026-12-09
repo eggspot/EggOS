@@ -25,10 +25,13 @@ use eggos_drivers::edid::Timing;
 use eggos_drivers::gpu::allwinner_ccu::{self, Ccu, DisplayEngineClocks};
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
 use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
-use eggos_drivers::gpu::allwinner_hdmi_phy::{self, HdmiPhy};
+use eggos_drivers::gpu::allwinner_hdmi_phy;
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
-use eggos_drivers::gpu::qualcomm_display::Msm8996Hdmi;
+use eggos_drivers::gpu::adv7533;
+use eggos_drivers::gpu::qualcomm_display::{Msm8916Dsi, Msm8996Hdmi};
+use eggos_drivers::gpu::qualcomm_dsi::{self, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
+use eggos_drivers::i2c::qup::QupI2c;
 use eggos_drivers::gpu::qualcomm_dispcc::{self, DisplayClocks, EdpClocks};
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
@@ -36,7 +39,7 @@ use eggos_drivers::gpu::qualcomm_edp::{self, EdpOutput, LinkChoice};
 use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
-use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
+use eggos_drivers::gpu::qualcomm_mdp5::{self, DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Scanout};
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
 use alloc::vec::Vec;
@@ -266,8 +269,21 @@ enum Engine {
     Mdp5 {
         mdp: Mdp5<Mmio>,
         scanout: Scanout,
-        screen: Option<(Msm8996Hdmi<Mmio>, Timing)>,
+        screen: Option<Mdp5Screen>,
     },
+}
+
+enum Mdp5Screen {
+    Hdmi(Msm8996Hdmi<Mmio>, Timing),
+    Dsi(Msm8916Dsi<Mmio>, Timing),
+}
+
+impl Mdp5Screen {
+    fn timing(&self) -> Timing {
+        match self {
+            Self::Hdmi(_, timing) | Self::Dsi(_, timing) => *timing,
+        }
+    }
 }
 
 const SINK_ANSWER_MS: u64 = 100;
@@ -399,16 +415,25 @@ extern "C" fn light(context: usize, address: u64) -> bool {
         Engine::Mdp5 {
             mdp,
             scanout,
-            screen: Some((hdmi, timing)),
+            screen: Some(screen),
         } => {
-            let stride = timing.width * 4;
-            let lit = hdmi.light(
-                mdp,
-                timing,
-                (address, stride),
-                &mut waiting(MODE_SET_MS),
-                &mut pause,
-            );
+            let stride = screen.timing().width * 4;
+            let lit = match screen {
+                Mdp5Screen::Hdmi(hdmi, timing) => hdmi.light(
+                    mdp,
+                    timing,
+                    (address, stride),
+                    &mut waiting(MODE_SET_MS),
+                    &mut pause,
+                ),
+                Mdp5Screen::Dsi(dsi, timing) => dsi.light(
+                    mdp,
+                    timing,
+                    (address, stride),
+                    &mut waiting(PANEL_MS),
+                    &mut pause,
+                ),
+            };
             lit.map(|lit_scanout| *scanout = lit_scanout).is_ok()
         }
         _ => false,
@@ -598,7 +623,7 @@ fn mixer_screen(calls: &ProbeCalls, identifier: &[u8]) -> Option<MixerScreen> {
     let (phy, _) = first_mapped(calls, tree, &allwinner_hdmi_phy::COMPATIBLE)?;
     let mut hdmi = AllwinnerHdmi {
         hdmi: DwHdmi::new(mapped_node(calls, tree, dw_hdmi::ALLWINNER_COMPATIBLE)?, 1),
-        phy: HdmiPhy::new(phy),
+        phy: allwinner_hdmi_phy::HdmiPhy::new(phy),
         tcon: Tcon::new(mapped_node(calls, tree, allwinner_tcon::COMPATIBLE)?),
         ccu: Ccu::new(ccu, chip),
         engine_clocks: DisplayEngineClocks {
@@ -657,6 +682,47 @@ fn msm8996_screen(
     };
     let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
     Some((hdmi, timing))
+}
+
+const DEFAULT_BRIDGE_LANES: u8 = 4;
+
+fn msm8916_screen(calls: &ProbeCalls, mdp: &Mdp5<Mmio>) -> Option<(Msm8916Dsi<Mmio>, Timing)> {
+    if mdp.lit_pipe().is_some() || !mdp.interface_free(DSI_INTERFACE) {
+        return None;
+    }
+    let blob = device_tree(calls)?;
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let bridge = tree.compatible(adv7533::COMPATIBLE)?;
+    let bridge_address = device_tree::cell(tree.property(bridge, b"reg")?, 0)? as u8;
+    let lanes = tree
+        .property(bridge, b"adi,dsi-lanes")
+        .and_then(|value| device_tree::cell(value, 0))
+        .map_or(DEFAULT_BRIDGE_LANES, |lanes| lanes as u8);
+    let (start, length) = tree.registers(tree.parent(bridge)?)?;
+    let i2c = match (calls.map_window)(calls.context, start, length) {
+        0 => return None,
+        // SAFETY: the kernel mapped the bus's register block as device memory for good.
+        at => unsafe { Mmio::new(at, length as usize) },
+    };
+    let [pll, phy, regulator] = mapped_entries::<3>(calls, blob, qualcomm_dsi::PHY_COMPATIBLE)?;
+    let mut dsi = Msm8916Dsi {
+        host: DsiHost {
+            regs: mapped_node(calls, blob, qualcomm_dsi::HOST_COMPATIBLE)?,
+        },
+        phy: Dsi28nmPhy {
+            phy,
+            pll,
+            regulator,
+        },
+        clocks: Msm8916DisplayClocks {
+            regs: mapped_node(calls, blob, qualcomm_dsi::GCC_COMPATIBLE)?,
+        },
+        i2c: QupI2c::new(i2c),
+        bridge_address,
+        lanes,
+    };
+    let timing = dsi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
+    Some((dsi, timing))
 }
 
 fn node_entries<const N: usize>(calls: &ProbeCalls, node: fdt::Node<'_>) -> Option<[Mmio; N]> {
@@ -822,7 +888,12 @@ fn found(
     if identifier == qualcomm_mdp5::COMPATIBLE {
         let mmcc = powered_clocks(calls)?;
         let mdp = Mdp5::new(regs).ok_or("the display processor is not an MDP5")?;
-        if let Some((hdmi, timing)) = msm8996_screen(calls, &mdp, mmcc) {
+        let screen = match msm8996_screen(calls, &mdp, mmcc) {
+            Some((hdmi, timing)) => Some(Mdp5Screen::Hdmi(hdmi, timing)),
+            None => msm8916_screen(calls, &mdp).map(|(dsi, timing)| Mdp5Screen::Dsi(dsi, timing)),
+        };
+        if let Some(screen) = screen {
+            let timing = screen.timing();
             let plane = (0, timing.width, timing.height, timing.width * 4);
             let engine = Engine::Mdp5 {
                 mdp,
@@ -830,7 +901,7 @@ fn found(
                     pipe: qualcomm_mdp5::Pipe::Rgb0,
                     right: None,
                 },
-                screen: Some((hdmi, timing)),
+                screen: Some(screen),
             };
             return Ok((engine, plane, true, true));
         }

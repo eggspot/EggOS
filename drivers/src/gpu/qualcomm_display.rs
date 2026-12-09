@@ -3,12 +3,16 @@
 //! its DDC for the preferred timing; then the transmitter's timing, the PHY's PLL at the pixel
 //! clock, the pixel clock taken from that PLL, the MDP5's pipes, mixers and HDMI interface at
 //! the timing (split across two mixers when one does not reach), and the transmitter switched
-//! on in DVI mode.
+//! on in DVI mode. The DragonBoard 410c's HDMI port is lit the same way through its DSI host,
+//! 28 nm PHY and ADV7533 bridge on the MDP5's DSI interface (#224).
 
+use super::adv7533::{self, Adv7533};
+use super::qualcomm_dsi::{self, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
 use super::qualcomm_hdmi::QualcommHdmi;
 use super::qualcomm_hdmi_phy::{self, HdmiPhy};
-use super::qualcomm_mdp5::{HDMI_INTERFACE, Mdp5, Scanout};
+use super::qualcomm_mdp5::{DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Scanout};
 use super::qualcomm_mmcc::Mmcc;
+use crate::i2c::qup::QupI2c;
 use crate::io::RegisterIo;
 
 const LARGEST_WIDTH: u32 = 5120;
@@ -66,6 +70,80 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
             .set_mode(HDMI_INTERFACE, timing, address, stride)
             .ok_or("the MDP5 does not reach the mode")?;
         self.hdmi.enable_dvi();
+        Ok(scanout)
+    }
+}
+
+const MSM8916_MIXER_WIDTH: u32 = 2048;
+
+/// The pieces the DragonBoard 410c's HDMI port needs: the DSI host, its 28 nm PHY, the global
+/// clock controller, and the ADV7533 bridge on its QUP I2C bus.
+#[derive(Debug)]
+pub struct Msm8916Dsi<R: RegisterIo> {
+    pub host: DsiHost<R>,
+    pub phy: Dsi28nmPhy<R>,
+    pub clocks: Msm8916DisplayClocks<R>,
+    pub i2c: QupI2c<R>,
+    pub bridge_address: u8,
+    pub lanes: u8,
+}
+
+impl<R: RegisterIo> Msm8916Dsi<R> {
+    fn bridge(&mut self) -> Adv7533<'_, QupI2c<R>> {
+        Adv7533 {
+            bus: &mut self.i2c,
+            address: self.bridge_address,
+        }
+    }
+
+    /// The timing the screen behind the bridge prefers, when one answers and the bridge, the
+    /// DSI lanes and one layer mixer reach it.
+    pub fn preferred_timing(
+        &mut self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<crate::edid::Timing> {
+        let mut bridge = self.bridge();
+        bridge.power_up(keep_waiting).ok()?;
+        let mut block = [0u8; crate::edid::BLOCK_BYTES];
+        bridge.read_edid(&mut block, keep_waiting).ok()?;
+        let timing = crate::edid::Edid::parse(&block)?.preferred?;
+        let fits = timing.width <= MSM8916_MIXER_WIDTH
+            && timing.clock_khz <= adv7533::FASTEST_KHZ
+            && qualcomm_dsi::dsi_clocks(timing.clock_khz, u32::from(self.lanes)).is_some();
+        fits.then_some(timing)
+    }
+
+    /// Shows the frame at `address` (below 4 GiB, rows `stride` bytes apart) on the bridge's
+    /// screen at `timing` through `mdp`: the scanout to flip. `pause` waits the microseconds it
+    /// is given.
+    pub fn light<M: RegisterIo>(
+        &mut self,
+        mdp: &Mdp5<M>,
+        timing: &crate::edid::Timing,
+        (address, stride): (u64, u32),
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<Scanout, &'static str> {
+        let lanes = u32::from(self.lanes);
+        let clocks = qualcomm_dsi::dsi_clocks(timing.clock_khz, lanes)
+            .ok_or("the DSI PLL does not reach the mode")?;
+        let lane_timings = qualcomm_dsi::lane_timings(clocks.bit_hz);
+        self.host.reset(pause);
+        if !self.phy.start_pll(&clocks, keep_waiting, pause) {
+            return Err("the DSI PLL did not lock");
+        }
+        if !self.clocks.start(keep_waiting) {
+            return Err("the DSI clocks did not start");
+        }
+        self.phy.enable(&lane_timings);
+        self.host.start_video(timing, lanes, &lane_timings);
+        let scanout = mdp
+            .set_mode(DSI_INTERFACE, timing, address, stride)
+            .ok_or("the MDP5 does not reach the mode")?;
+        let lanes = self.lanes;
+        self.bridge()
+            .start(timing, lanes, keep_waiting)
+            .map_err(|_| "the DSI bridge did not answer")?;
         Ok(scanout)
     }
 }

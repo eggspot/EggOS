@@ -1,4 +1,4 @@
-# Notices for Qualcomm's MDP5, DPU and HDMI (`drivers/src/gpu/qualcomm_*.rs`)
+# Notices for Qualcomm's MDP5, DPU, HDMI and DSI (`drivers/src/gpu/qualcomm_*.rs`, `adv7533.rs`)
 
 The MDP5 source pipes' registers, the flush bits of control path 0 and the two block layouts
 (`qualcomm_mdp5.rs`, D549) are taken from Qualcomm's Little Kernel bootloader as kept in
@@ -26,6 +26,13 @@ The DPU's mode setting, the DisplayPort controller (`qualcomm_dp.rs`), the eDP/D
 `dp_panel.c`, `dp_display.c` and `dp_reg.h`, `drivers/phy/qualcomm/phy-qcom-edp.c` and its
 QSERDES headers, and `drivers/clk/qcom/dispcc-sc8280xp.c`, `dispcc-x1e80100.c` and
 `clk-rcg2.c`. The PHY's per-rate PLL values and drive tables are the hardware's register values.
+The MSM8916's DSI path (#224): the DSI host and 28 nm PHY (`qualcomm_dsi.rs`), the MDP5's
+shared-memory allocation, the QUP I2C controller (`../i2c/qup.rs`) and the ADV7533 bridge
+(`adv7533.rs`) were learned the same way from Linux's `disp/mdp5/mdp5_smp.c`, `dsi/dsi_host.c`,
+`dsi/phy/dsi_phy.c`, `dsi_phy_28nm.c` and the register descriptions `dsi.xml` and
+`dsi_phy_28nm.xml`, `drivers/clk/qcom/gcc-msm8916.c`, `drivers/i2c/busses/i2c-qup.c` and
+`drivers/gpu/drm/bridge/adv7511/adv7511_drv.c`, `adv7533.c` and `adv7511.h`. The bridge's fixed
+register values and the PHY's regulator and lane settings are the hardware's register values.
 
 ## Qualcomm Little Kernel
 

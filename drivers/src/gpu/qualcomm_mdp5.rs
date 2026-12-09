@@ -50,6 +50,15 @@ const SOURCE_OPERATION: usize = 0x38;
 const ADDRESS_STATUS: usize = 0x70;
 const DECIMATION: usize = 0xb4;
 const SCALER: usize = 0x204;
+const FIFO_WATERMARKS: [usize; 3] = [0x50, 0x54, 0x58];
+const SMP_WRITE_ALLOCATION: usize = 0x080;
+const SMP_READ_ALLOCATION: usize = 0x130;
+const SMP_CLIENTS_A_REGISTER: usize = 3;
+const SMP_ENTRIES_A_BLOCK: u32 = 512;
+const MSM8916_MINOR: u32 = 6;
+const MSM8916_SMP_BLOCKS: usize = 8;
+const MSM8916_RGB0_CLIENT: u32 = 7;
+const DSI_KIND: u32 = 1;
 const SIZE_MASK: u32 = 0xffff;
 
 const CONTROL_LAYERS: [usize; 6] = [0x000, 0x004, 0x008, 0x00c, 0x010, 0x024];
@@ -141,6 +150,12 @@ pub struct Interface {
 
 /// The HDMI transmitter's interface on the MSM8996 and its kin.
 pub const HDMI_INTERFACE: Interface = Interface { number: 3, kind: 3 };
+
+/// The first DSI host's interface on the MSM8916 and its kin.
+pub const DSI_INTERFACE: Interface = Interface {
+    number: 1,
+    kind: DSI_KIND,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
@@ -353,6 +368,30 @@ impl<R: RegisterIo> Mdp5<R> {
         self.regs.write32(base + MIXER_COLOR_OUT, color_out);
     }
 
+    fn allocate_shared_memory(&self) {
+        if self.minor != MSM8916_MINOR {
+            return;
+        }
+        let registers = MSM8916_SMP_BLOCKS / SMP_CLIENTS_A_REGISTER + 1;
+        for index in 0..registers {
+            let blocks = (MSM8916_SMP_BLOCKS - index * SMP_CLIENTS_A_REGISTER)
+                .min(SMP_CLIENTS_A_REGISTER);
+            let value = (0..blocks).fold(0, |value, field| {
+                value | MSM8916_RGB0_CLIENT << (8 * field)
+            });
+            self.regs
+                .write32(SMP_WRITE_ALLOCATION + 4 * index, value);
+            self.regs
+                .write32(SMP_READ_ALLOCATION + 4 * index, value);
+        }
+        let quarter = MSM8916_SMP_BLOCKS as u32 * SMP_ENTRIES_A_BLOCK / 4;
+        let base = self.pipe_base(Pipe::Rgb0);
+        for (step, register) in FIFO_WATERMARKS.into_iter().enumerate() {
+            self.regs
+                .write32(base + register, quarter * (step as u32 + 1));
+        }
+    }
+
     fn set_interface_timing(&self, interface: Interface, timing: &crate::edid::Timing) {
         let base = interface_base(interface.number);
         let h_total = timing.width + timing.horizontal_blank;
@@ -363,10 +402,11 @@ impl<R: RegisterIo> Mdp5<R> {
         let display_h_start = h_total - hsync_start;
         let display_h_end = h_total - timing.horizontal_sync_offset - 1;
         let mut polarity = 0;
-        if !timing.horizontal_sync_positive {
+        let dsi = interface.kind == DSI_KIND;
+        if !timing.horizontal_sync_positive && !dsi {
             polarity |= HSYNC_LOW;
         }
-        if !timing.vertical_sync_positive {
+        if !timing.vertical_sync_positive && !dsi {
             polarity |= VSYNC_LOW;
         }
         let writes = [
@@ -421,6 +461,7 @@ impl<R: RegisterIo> Mdp5<R> {
             false => timing.width,
         };
         let control = self.layout.control;
+        self.allocate_shared_memory();
         self.set_pipe(Pipe::Rgb0, timing, (0, half), stride);
         self.set_mixer(0, half, timing.height, false);
         let mut layers = [0u32; 2];
@@ -587,5 +628,20 @@ mod tests {
         let flush = 1 << 3 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 17;
         assert_eq!(writes.last(), Some(&(0x1018, flush)));
         assert!(mdp.set_mode(HDMI_INTERFACE, &timing(5200, 600_000), 0, 0).is_none());
+    }
+
+    #[test]
+    fn the_msm8916_gives_rgb0_its_shared_memory_and_drives_dsi_without_sync_polarity() {
+        let regs = FakeRegs::default();
+        regs.script_reads(0, &[1 << 28 | 6 << 16]);
+        let mdp = Mdp5::new(regs).unwrap();
+        let mode = timing(1280, 74_250);
+        mdp.set_mode(DSI_INTERFACE, &mode, 0x9000_0000, 5120).unwrap();
+        let writes = mdp.regs.writes();
+        assert!(writes.contains(&(0x080, 7 | 7 << 8 | 7 << 16)));
+        assert!(writes.contains(&(0x138, 7 | 7 << 8)));
+        assert!(writes.contains(&(0x14000 + 0x58, 3072)));
+        assert!(writes.contains(&(interface_base(1) + SYNC_POLARITY, 0)));
+        assert!(writes.contains(&(INTERFACE_SELECT, 1 << 8)));
     }
 }

@@ -10,7 +10,8 @@
 //! DE2 mixer that feeds HDMI (the H3's and H5's first, the A64's second) is lit on HDMI at the
 //! screen's own mode when a screen answers; every mixer shows the pointer on its video channel.
 //! An MSM8996's MDP5 whose other interfaces are idle is lit on HDMI at the screen's own mode,
-//! split across two layer mixers when one does not reach. The
+//! split across two layer mixers when one does not reach, and an MSM8916's left dark lights its
+//! DSI-to-HDMI bridge. The
 //! DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over the same way, and
 //! a later DPU the firmware left dark lights its eDP panel at the panel's own mode (#199). An
 //! RK3399 VOP left dark with no HDMI screen lights the board's built-in panel over eDP or DSI,
@@ -20,28 +21,30 @@ use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
 use crate::display::flipping::{Buffer, FlipEngine, install_flipping, own_buffer};
 use eggos_drivers::desktop::CURSOR_SIDE;
+use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::dma::DmaMemory;
+use eggos_drivers::gpu::adv7533;
 use eggos_drivers::gpu::allwinner_ccu::{self, Ccu, DisplayEngineClocks};
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
 use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
-use eggos_drivers::gpu::allwinner_hdmi_phy::{self, HdmiPhy};
+use eggos_drivers::gpu::allwinner_hdmi_phy;
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
+use eggos_drivers::gpu::analogix_dp;
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
-use eggos_drivers::gpu::qualcomm_display::Msm8996Hdmi;
+use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
+use eggos_drivers::gpu::dw_mipi_dsi;
 use eggos_drivers::gpu::qualcomm_dispcc::{self, DisplayClocks, EdpClocks};
+use eggos_drivers::gpu::qualcomm_display::{Msm8916Dsi, Msm8996Hdmi};
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
+use eggos_drivers::gpu::qualcomm_dsi::{self, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
 use eggos_drivers::gpu::qualcomm_edp::{self, EdpOutput};
 use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
-use eggos_drivers::gpu::qualcomm_mdp5::{self, HDMI_INTERFACE, Mdp5, Scanout};
+use eggos_drivers::gpu::qualcomm_mdp5::{self, DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Scanout};
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
-use eggos_drivers::device_tree::{self, Tree};
-use eggos_drivers::gpu::analogix_dp;
-use eggos_drivers::gpu::dw_mipi_dsi;
-use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::rockchip_display::{
     self, Rk3568Hdmi, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
 };
@@ -49,6 +52,7 @@ use eggos_drivers::gpu::rockchip_hdptx::{self, HdptxPhy};
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::gpu::rockchip_vop2::{self, Chip, Vop2};
+use eggos_drivers::i2c::qup::QupI2c;
 use eggos_drivers::io::Mmio;
 use eggos_hal::PhysicalRange;
 use eggos_hal::fdt;
@@ -416,7 +420,7 @@ fn allwinner_hdmi(probe: &mut dyn Probe) -> Option<AllwinnerHdmi<Mmio>> {
     let (phy, _) = first_mapped(probe, tree, &allwinner_hdmi_phy::COMPATIBLE)?;
     Some(AllwinnerHdmi {
         hdmi: DwHdmi::new(mapped_node(probe, tree, dw_hdmi::ALLWINNER_COMPATIBLE)?, 1),
-        phy: HdmiPhy::new(phy),
+        phy: allwinner_hdmi_phy::HdmiPhy::new(phy),
         tcon: Tcon::new(mapped_node(probe, tree, allwinner_tcon::COMPATIBLE)?),
         ccu: Ccu::new(ccu, chip),
         engine_clocks: DisplayEngineClocks {
@@ -563,6 +567,68 @@ fn light_qualcomm_hdmi(
     })())
 }
 
+const DEFAULT_BRIDGE_LANES: u8 = 4;
+
+fn msm8916_dsi(probe: &mut dyn Probe) -> Option<Msm8916Dsi<Mmio>> {
+    let blob = probe.device_tree()?;
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let bridge = tree.compatible(adv7533::COMPATIBLE)?;
+    let bridge_address = device_tree::cell(tree.property(bridge, b"reg")?, 0)? as u8;
+    let lanes = tree
+        .property(bridge, b"adi,dsi-lanes")
+        .and_then(|value| device_tree::cell(value, 0))
+        .map_or(DEFAULT_BRIDGE_LANES, |lanes| lanes as u8);
+    let i2c = map_node(probe, &tree, tree.parent(bridge)?)?;
+    let [pll, phy, regulator] = mapped_entries::<3>(probe, blob, qualcomm_dsi::PHY_COMPATIBLE)?;
+    Some(Msm8916Dsi {
+        host: DsiHost {
+            regs: mapped_node(probe, blob, qualcomm_dsi::HOST_COMPATIBLE)?,
+        },
+        phy: Dsi28nmPhy {
+            phy,
+            pll,
+            regulator,
+        },
+        clocks: Msm8916DisplayClocks {
+            regs: mapped_node(probe, blob, qualcomm_dsi::GCC_COMPATIBLE)?,
+        },
+        i2c: QupI2c::new(i2c),
+        bridge_address,
+        lanes,
+    })
+}
+
+fn light_msm8916_dsi(
+    probe: &mut dyn Probe,
+    mdp: &Mdp5<Mmio>,
+) -> Option<Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError>> {
+    if mdp.lit_pipe().is_some() || !mdp.interface_free(DSI_INTERFACE) {
+        return None;
+    }
+    let mut output = msm8916_dsi(probe)?;
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    let timing = output.preferred_timing(&mut || deadline.keep_waiting())?;
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    Some((|| -> Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, true)?,
+            own_buffer(probe, bytes, true)?,
+        ];
+        let mut deadline = probe.deadline(PANEL_MS);
+        let scanout = output
+            .light(
+                mdp,
+                &timing,
+                (buffers[0].address, stride),
+                &mut || deadline.keep_waiting(),
+                &mut |microseconds| pause_on(&*probe, microseconds),
+            )
+            .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers, scanout))
+    })())
+}
+
 fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let mmcc = probe
         .device_tree()
@@ -578,7 +644,11 @@ fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
     }
     let mdp = Mdp5::new(registers(probe, id)?)
         .ok_or(ProbeError::Refused("the display processor is not an MDP5"))?;
-    if let Some(lit) = light_qualcomm_hdmi(probe, &mdp, mmcc) {
+    let lighted = match light_qualcomm_hdmi(probe, &mdp, mmcc) {
+        Some(lit) => Some(lit),
+        None => light_msm8916_dsi(probe, &mdp),
+    };
+    if let Some(lit) = lighted {
         let (width, height, stride, buffers, scanout) = lit?;
         return install_flipping(Mdp5Engine { mdp, scanout }, (width, height, stride), buffers);
     }
