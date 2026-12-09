@@ -10,9 +10,11 @@
 //! every mixer shows the pointer on its video channel. An MSM8996's MDP5 whose other interfaces
 //! are idle is lit on HDMI at the screen's own mode, split across two layer mixers when one does
 //! not reach. The DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over
-//! the same way, and a later DPU the firmware left dark lights its eDP panel at the panel's own
-//! mode (#199). An RK3399 VOP left dark with no HDMI screen lights the board's built-in panel
-//! over eDP or DSI, powered as its device tree says (#222).
+//! the same way; one the firmware left dark lights its eDP panel at the panel's own mode
+//! (#199), or else the first monitor that answers on a DisplayPort connector or USB-C port of
+//! its display subsystem (#225). An RK3399 VOP left dark with no HDMI screen lights the board's
+//! built-in panel over eDP or DSI, powered as its device tree says (#222). An MSM8916's MDP5
+//! left dark lights its DSI-to-HDMI bridge (#224).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -32,15 +34,16 @@ use eggos_drivers::gpu::adv7533;
 use eggos_drivers::gpu::qualcomm_display::{Msm8916Dsi, Msm8996Hdmi};
 use eggos_drivers::gpu::qualcomm_dsi::{self, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
 use eggos_drivers::i2c::qup::QupI2c;
-use eggos_drivers::gpu::qualcomm_dispcc::{self, DisplayClocks, EdpClocks};
+use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks};
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
+use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy, LinkChoice};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
-use eggos_drivers::gpu::qualcomm_edp::{self, EdpOutput, LinkChoice};
 use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Scanout};
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
+use eggos_drivers::gpu::qualcomm_qmp_dp::{self, QmpDpPhy};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
 use alloc::vec::Vec;
 use eggos_drivers::device_tree::{self, Tree};
@@ -264,7 +267,7 @@ enum Engine {
     Dpu {
         dpu: Dpu<Mmio>,
         scanout: qualcomm_dpu::Scanout,
-        screen: Option<(EdpOutput<Mmio>, Timing, LinkChoice)>,
+        screen: Option<(DpOutput<Mmio>, Timing, LinkChoice)>,
     },
     Mdp5 {
         mdp: Mdp5<Mmio>,
@@ -405,6 +408,7 @@ extern "C" fn light(context: usize, address: u64) -> bool {
             let stride = timing.width * 4;
             let lit = output.light(
                 dpu,
+                qualcomm_dpu::FIRST_ROUTE,
                 (timing, *link),
                 (address, stride),
                 &mut waiting(MODE_SET_MS),
@@ -698,12 +702,7 @@ fn msm8916_screen(calls: &ProbeCalls, mdp: &Mdp5<Mmio>) -> Option<(Msm8916Dsi<Mm
         .property(bridge, b"adi,dsi-lanes")
         .and_then(|value| device_tree::cell(value, 0))
         .map_or(DEFAULT_BRIDGE_LANES, |lanes| lanes as u8);
-    let (start, length) = tree.registers(tree.parent(bridge)?)?;
-    let i2c = match (calls.map_window)(calls.context, start, length) {
-        0 => return None,
-        // SAFETY: the kernel mapped the bus's register block as device memory for good.
-        at => unsafe { Mmio::new(at, length as usize) },
-    };
+    let i2c = map_ordinal(calls, &tree, tree.parent(bridge)?)?;
     let [pll, phy, regulator] = mapped_entries::<3>(calls, blob, qualcomm_dsi::PHY_COMPATIBLE)?;
     let mut dsi = Msm8916Dsi {
         host: DsiHost {
@@ -738,25 +737,96 @@ fn node_entries<const N: usize>(calls: &ProbeCalls, node: fdt::Node<'_>) -> Opti
     mapped.try_into().ok()
 }
 
-fn edp_nodes(tree: &'static [u8]) -> Option<(fdt::Node<'static>, fdt::Node<'static>, usize)> {
-    let blob = fdt::Fdt::new(tree).ok()?;
-    blob.nodes().map_while(Result::ok).find_map(|controller| {
-        let known = qualcomm_dp::COMPATIBLE
-            .iter()
-            .any(|compatible| controller.is_compatible(compatible));
-        if !controller.enabled || !known {
-            return None;
+fn map_range(calls: &ProbeCalls, start: u64, length: u64) -> Option<Mmio> {
+    match (calls.map_window)(calls.context, start, length) {
+        0 => None,
+        // SAFETY: the kernel mapped this register block as device memory for good.
+        at => Some(unsafe { Mmio::new(at, length as usize) }),
+    }
+}
+
+fn map_ordinal(calls: &ProbeCalls, tree: &fdt::Fdt<'_>, node: usize) -> Option<Mmio> {
+    let (start, length) = tree.registers(node)?;
+    map_range(calls, start, length)
+}
+
+const DEFAULT_WIRED_LANES: u32 = 4;
+const EDP_CONTROLLER: usize = 3;
+const SUBSYSTEM_WINDOW: u64 = !0xf_ffff;
+
+type DpController = (usize, fdt::Node<'static>, usize);
+
+fn dp_controllers(blob: &'static [u8], dpu_start: u64) -> Vec<DpController> {
+    let Ok(tree) = fdt::Fdt::new(blob) else {
+        return Vec::new();
+    };
+    let mut found: Vec<DpController> = tree
+        .nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .filter_map(|(ordinal, node)| {
+            let known = qualcomm_dp::COMPATIBLE
+                .iter()
+                .any(|compatible| node.is_compatible(compatible));
+            let (start, _) = node.reg_entries().next()?;
+            let ours = start & SUBSYSTEM_WINDOW == dpu_start & SUBSYSTEM_WINDOW;
+            if !node.enabled || !known || !ours {
+                return None;
+            }
+            Some((ordinal, node, qualcomm_dp_output::controller_of_address(start)?))
+        })
+        .collect();
+    found.sort_by_key(|&(_, _, number)| number != EDP_CONTROLLER);
+    found
+}
+
+fn wired_lanes(tree: &fdt::Fdt<'_>, controller: usize) -> u32 {
+    tree.child(controller, b"ports")
+        .and_then(|ports| tree.child(ports, b"port@1"))
+        .and_then(|port| tree.child(port, b"endpoint"))
+        .and_then(|endpoint| tree.property(endpoint, b"data-lanes"))
+        .map_or(DEFAULT_WIRED_LANES, |lanes| (lanes.len() / 4) as u32)
+        .clamp(1, 4)
+}
+
+fn dp_controller(calls: &ProbeCalls, node: fdt::Node<'_>) -> Option<QualcommDp<Mmio>> {
+    let [ahb, aux, link, pixel] = match node.reg_entries().count() {
+        1 => {
+            let (start, _) = node.reg_entries().next()?;
+            let mut mapped = Vec::with_capacity(4);
+            for (offset, length) in qualcomm_dp::SINGLE_RANGE_BLOCKS {
+                mapped.push(map_range(calls, start + offset, length)?);
+            }
+            mapped.try_into().ok()?
         }
-        let phandle = u32::from_be_bytes(controller.phys.get(0..4)?.try_into().ok()?);
-        let phy = fdt::node_with_phandle(tree, phandle).filter(|phy| phy.enabled)?;
-        let (start, _) = controller.reg_entries().next()?;
-        Some((controller, phy, qualcomm_edp::controller_of_address(start)?))
+        _ => node_entries::<4>(calls, node)?,
+    };
+    Some(QualcommDp {
+        ahb,
+        aux,
+        link,
+        pixel,
     })
 }
 
-fn edp_screen(calls: &ProbeCalls) -> Option<(EdpOutput<Mmio>, Timing, LinkChoice)> {
-    let tree = device_tree(calls)?;
-    let (controller, phy_node, controller_number) = edp_nodes(tree)?;
+fn dp_phy(
+    calls: &ProbeCalls,
+    tree: &fdt::Fdt<'_>,
+    controller: fdt::Node<'_>,
+    phy_ordinal: usize,
+) -> Option<DpPhy<Mmio>> {
+    let phy_node = tree
+        .nodes()
+        .map_while(Result::ok)
+        .nth(phy_ordinal)
+        .filter(|phy| phy.enabled)?;
+    let combo = phy_node
+        .compatible_strings()
+        .find_map(qualcomm_qmp_dp::Version::of_compatible);
+    if let Some(version) = combo {
+        let regs = map_ordinal(calls, tree, phy_ordinal)?;
+        return Some(DpPhy::Combo(QmpDpPhy { regs, version }));
+    }
     let version = if phy_node.is_compatible(qualcomm_edp_phy::VERSION_6_COMPATIBLE) {
         PllVersion::Six
     } else if qualcomm_edp_phy::VERSION_4_COMPATIBLE
@@ -771,35 +841,54 @@ fn edp_screen(calls: &ProbeCalls) -> Option<(EdpOutput<Mmio>, Timing, LinkChoice
         || controller
             .compatible_strings()
             .any(|compatible| compatible.ends_with(b"-edp"));
-    let (clocks, places) = qualcomm_dispcc::COMPATIBLE.iter().find_map(|&compatible| {
-        let places = EdpClocks::of_compatible(compatible)?;
-        Some((mapped_node(calls, tree, compatible)?, places))
-    })?;
-    let [ahb, aux, link, pixel] = node_entries::<4>(calls, controller)?;
     let [phy, tx_0, tx_1, pll] = node_entries::<4>(calls, phy_node)?;
-    let output = EdpOutput {
-        dp: QualcommDp {
-            ahb,
-            aux,
-            link,
-            pixel,
-        },
-        phy: EdpPhy {
-            phy,
-            tx: [tx_0, tx_1],
-            pll,
-            version,
-            embedded,
-        },
+    Some(DpPhy::Edp(EdpPhy {
+        phy,
+        tx: [tx_0, tx_1],
+        pll,
+        version,
+        embedded,
+    }))
+}
+
+fn dp_output(
+    calls: &ProbeCalls,
+    blob: &'static [u8],
+    (ordinal, controller, number): DpController,
+) -> Option<DpOutput<Mmio>> {
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let phy_ordinal = device_tree::follow(&tree, ordinal, b"phys")?;
+    let phy = dp_phy(calls, &tree, controller, phy_ordinal)?;
+    let clock_controller = device_tree::follow(&tree, ordinal, b"clocks")?;
+    let places = tree
+        .property(clock_controller, b"compatible")?
+        .split(|&byte| byte == 0)
+        .find_map(|compatible| DpClocks::of(compatible, number))?;
+    Some(DpOutput {
+        dp: dp_controller(calls, controller)?,
+        phy,
         clocks: DisplayClocks {
-            regs: clocks,
+            regs: map_ordinal(calls, &tree, clock_controller)?,
             places,
         },
-        interface: qualcomm_edp::INTERFACE_OF_CONTROLLER[controller_number],
-    };
-    let (timing, link_choice) =
-        output.preferred_timing(&mut waiting(SINK_ANSWER_MS), &mut pause)?;
-    Some((output, timing, link_choice))
+        interface: qualcomm_dp_output::INTERFACE_OF_CONTROLLER[number],
+        wired_lanes: wired_lanes(&tree, ordinal),
+    })
+}
+
+fn dp_screen(
+    calls: &ProbeCalls,
+    dpu_start: u64,
+) -> Option<(DpOutput<Mmio>, Timing, LinkChoice)> {
+    let blob = device_tree(calls)?;
+    dp_controllers(blob, dpu_start)
+        .into_iter()
+        .find_map(|controller| {
+            let output = dp_output(calls, blob, controller)?;
+            let (timing, link) =
+                output.preferred_timing(&mut waiting(SINK_ANSWER_MS), &mut pause)?;
+            Some((output, timing, link))
+        })
 }
 
 fn cursor_block(host: &Host) -> Option<abi::DmaBlock> {
@@ -821,7 +910,7 @@ fn found(
     host: &Host,
     calls: &ProbeCalls,
     identifier: &[u8],
-    regs: Mmio,
+    (regs, start): (Mmio, u64),
 ) -> Result<Found, &'static str> {
     if let Some(chip) = Chip::of_compatible(identifier) {
         let mut vop = Vop2::new(regs, chip);
@@ -918,16 +1007,12 @@ fn found(
         let dpu = Dpu::new(regs, generation);
         let lit = dpu.lit_pipe();
         if lit.is_none()
-            && let Some((output, timing, link)) = edp_screen(calls)
+            && let Some((output, timing, link)) = dp_screen(calls, start)
         {
             let plane = (0, timing.width, timing.height, timing.width * 4);
             let engine = Engine::Dpu {
                 dpu,
-                scanout: qualcomm_dpu::Scanout {
-                    pipe: qualcomm_dpu::Pipe::Dma(0),
-                    mixer: 0,
-                    control_path: 0,
-                },
+                scanout: qualcomm_dpu::FIRST_ROUTE,
                 screen: Some((output, timing, link)),
             };
             return Ok((engine, plane, true, true));
@@ -951,8 +1036,9 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
     let Some(regs) = registers(calls, device) else {
         return Outcome::refused("the display controller's registers are not mapped");
     };
+    let start = device.regions[0].physical;
     let (engine, (address, width, height, stride), below_4_gib, own_buffers) =
-        match found(host, calls, device.identifier(), regs) {
+        match found(host, calls, device.identifier(), (regs, start)) {
             Ok(found) => found,
             Err(reason) => return Outcome::refused(reason),
         };

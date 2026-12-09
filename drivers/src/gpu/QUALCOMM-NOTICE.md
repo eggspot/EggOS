@@ -21,11 +21,21 @@ The DPU's pipe, control-path and layer-mixer layout and blend-stage fields (`qua
 the catalogs `dpu_4_0_sdm845.h` to `dpu_9_2_x1e80100.h`).
 The DPU's mode setting, the DisplayPort controller (`qualcomm_dp.rs`), the eDP/DP PHY
 (`qualcomm_edp_phy.rs`), the display clocks (`qualcomm_dispcc.rs`) and their glue
-(`qualcomm_edp.rs`) were learned the same way from Linux's `disp/dpu1/dpu_hw_intf.c`,
+(`qualcomm_dp_output.rs`) were learned the same way from Linux's `disp/dpu1/dpu_hw_intf.c`,
 `dpu_hw_lm.c`, `dpu_encoder_phys_vid.c`, `dp/dp_aux.c`, `dp_catalog.c`, `dp_ctrl.c`,
 `dp_panel.c`, `dp_display.c` and `dp_reg.h`, `drivers/phy/qualcomm/phy-qcom-edp.c` and its
 QSERDES headers, and `drivers/clk/qcom/dispcc-sc8280xp.c`, `dispcc-x1e80100.c` and
 `clk-rcg2.c`. The PHY's per-rate PLL values and drive tables are the hardware's register values.
+External DisplayPort (#225): the QMP USB3/DP combo PHY's DisplayPort half
+(`qualcomm_qmp_dp.rs`), the controllers' hot-plug detection, the display clocks of DisplayPort
+controllers 0 to 2 and the DPU's mode setting on DPU 4 to 6 were learned the same way from
+Linux's `drivers/phy/qualcomm/phy-qcom-qmp-combo.c` and its `phy-qcom-qmp-qserdes-com-v3.h`,
+`-v4.h`, `-v5.h`, `-v6.h`, `phy-qcom-qmp-qserdes-txrx-v3.h` to `-v6_n4.h`,
+`phy-qcom-qmp-dp-phy*.h` and `phy-qcom-qmp-dp-com-v3.h`, `dp/dp_reg.h` and `dp_catalog.c`,
+`drivers/clk/qcom/dispcc-sdm845.c`, `dispcc-sc7180.c`, `dispcc-sm8250.c` and `dispcc-sc7280.c`,
+and `disp/dpu1/dpu_hw_ctl.c` and the catalogs `dpu_4_0_sdm845.h`, `dpu_5_0_sm8150.h`,
+`dpu_5_1_sc8180x.h`, `dpu_6_0_sm8250.h` and `dpu_6_2_sc7180.h`. The PHY's per-rate PLL values,
+TX settings and drive tables are the hardware's register values.
 The MSM8916's DSI path (#224): the DSI host and 28 nm PHY (`qualcomm_dsi.rs`), the MDP5's
 shared-memory allocation, the QUP I2C controller (`../i2c/qup.rs`) and the ADV7533 bridge
 (`adv7533.rs`) were learned the same way from Linux's `disp/mdp5/mdp5_smp.c`, `dsi/dsi_host.c`,

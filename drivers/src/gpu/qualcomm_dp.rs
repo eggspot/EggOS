@@ -9,14 +9,30 @@
 use crate::display_port::{Drive, Link};
 use crate::io::RegisterIo;
 
-/// The device tree `compatible` strings of the controllers with separate register blocks.
-pub const COMPATIBLE: [&[u8]; 5] = [
+/// The device tree `compatible` strings of the controllers this driver knows.
+pub const COMPATIBLE: [&[u8]; 9] = [
+    b"qcom,sdm845-dp",
+    b"qcom,sc7180-dp",
+    b"qcom,sm8250-dp",
+    b"qcom,sm8350-dp",
     b"qcom,sc7280-edp",
     b"qcom,sc7280-dp",
     b"qcom,sc8280xp-edp",
     b"qcom,sc8280xp-dp",
     b"qcom,x1e80100-dp",
 ];
+
+/// Where a controller whose device tree node gives one register range keeps its AHB, AUX,
+/// link and pixel blocks: offset and length within that range.
+pub const SINGLE_RANGE_BLOCKS: [(u64, u64); 4] =
+    [(0x0000, 0x200), (0x0200, 0x200), (0x0400, 0x600), (0x1000, 0x400)];
+
+const HPD_CONTROL: usize = 0x00;
+const HPD_ENABLED: u32 = 1 << 0;
+const HPD_STATUS: usize = 0x04;
+const SINK_CONNECTED: u32 = 1 << 30;
+const HPD_REFERENCE_TIMER: usize = 0x18;
+const REFERENCE_TIMER_ENABLED: u32 = 1 << 16;
 
 const HARDWARE_VERSION: usize = 0x00;
 const VERSION_1_2: u32 = 0x1002_0000;
@@ -193,6 +209,20 @@ pub fn stream_m_n(pixel_khz: u32, link_khz: u32) -> (u32, u32) {
 }
 
 impl<R: RegisterIo> QualcommDp<R> {
+    /// Switches the controller's hot-plug detection on, so [`Self::sink_connected`] follows
+    /// the connector's HPD line.
+    pub fn enable_hot_plug(&self) {
+        let timer = self.aux.read32(HPD_REFERENCE_TIMER);
+        self.aux
+            .write32(HPD_REFERENCE_TIMER, timer | REFERENCE_TIMER_ENABLED);
+        self.aux.write32(HPD_CONTROL, HPD_ENABLED);
+    }
+
+    /// Whether the connector's HPD line reports a sink, once hot-plug detection runs.
+    pub fn sink_connected(&self) -> bool {
+        self.aux.read32(HPD_STATUS) & SINK_CONNECTED != 0
+    }
+
     /// Switches the AUX engine on with its longest timeout.
     pub fn enable_aux(&self) {
         self.aux.write32(AUX_TIMEOUT, 0xffff);
@@ -503,6 +533,18 @@ mod tests {
         assert!(f64::from(unit.valid_symbols) >= needed);
         assert!(f64::from(unit.valid_symbols) < needed + 1.0);
         assert!(unit.delay_start > unit.size - unit.valid_symbols);
+    }
+
+    #[test]
+    fn hot_plug_detection_starts_its_timer_and_reports_a_connected_sink() {
+        let dp = controller();
+        dp.enable_hot_plug();
+        let writes = dp.aux.writes();
+        assert!(writes.contains(&(HPD_REFERENCE_TIMER, REFERENCE_TIMER_ENABLED)));
+        assert!(writes.contains(&(HPD_CONTROL, HPD_ENABLED)));
+        assert!(!dp.sink_connected());
+        dp.aux.script_reads(HPD_STATUS, &[SINK_CONNECTED | 1 << 29]);
+        assert!(dp.sink_connected());
     }
 
     #[test]

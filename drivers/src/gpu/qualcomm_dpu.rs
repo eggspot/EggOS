@@ -8,11 +8,14 @@
 //! layer mixer and the control path through that control path's `CTL_FLUSH`, whose bits clear
 //! once the next frame took them.
 //!
-//! A later DPU is also set to a screen's own mode on a DisplayPort interface: DMA pipe 0 at
-//! the base stage of layer mixer 0, control path 0 made active on the interface (its fetch,
-//! layer and interface registers), the interface fed from ping-pong 0, and the interface's
-//! timing generator at the screen's timing with DisplayPort's porches folded into the back
-//! porch; the flush covers the pipe, the mixer, the interface and the DisplayPort peripheral.
+//! Every DPU is also set to a screen's own mode on a DisplayPort interface (#199, #225): a DMA
+//! pipe at the base stage of a layer mixer, the interface fed from that mixer's ping-pong, the
+//! interface's timing generator at the screen's timing with DisplayPort's porches folded into
+//! the back porch, and a control path that drives the interface. On DPU 5 and later the control
+//! path is made active on the interface (and, from DPU 7, on the pipe it fetches) and the flush
+//! covers the interface and the DisplayPort peripheral; DPU 4 names its one interface in
+//! `CTL_TOP` and flushes it by the interface's own bit. A second route (DMA pipe 1, mixer 1,
+//! control path 1) drives a second screen.
 
 use crate::io::RegisterIo;
 
@@ -81,8 +84,8 @@ const MIXER_OUTPUT_SIZE: usize = 0x04;
 const MIXER_BORDER_0: usize = 0x08;
 const MIXER_BORDER_1: usize = 0x10;
 
-const INTERFACE_BASE: usize = 0x34000;
-const INTERFACE_STRIDE: usize = 0x1000;
+const MIXER_STRIDE: usize = 0x1000;
+const INTERFACE_SELECT_SHIFT: u32 = 4;
 const TIMING_ENGINE: usize = 0x000;
 const INTERFACE_CONFIG: usize = 0x004;
 const ACTIVE_H_ENABLED: u32 = 1 << 29;
@@ -111,19 +114,25 @@ const INTERFACE_MUX: usize = 0x25c;
 const PING_PONG_MASK: u32 = 0xf;
 const UNDERFLOW_BLUE: u32 = 0xff;
 
-/// Where the control paths sit.
+/// Where the control paths and interfaces sit and how a control path drives an interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Generation {
-    /// DPU 4 to 6: at `0x1000`, `0x200` apart.
+    /// DPU 4 (SDM845): control paths at `0x1000`, `0x200` apart, each naming its one
+    /// interface in `CTL_TOP`; interfaces at `0x6a000`, `0x800` apart, fixed to their ping-pong.
+    Four,
+    /// DPU 5 and 6: active control paths at `0x1000`, `0x200` apart; interfaces at `0x6a000`.
     Early,
-    /// DPU 7 and later: at `0x15000`, `0x1000` apart.
+    /// DPU 7 and later: active control paths at `0x15000`, `0x1000` apart, with fetch-active
+    /// pipes; interfaces at `0x34000`, `0x1000` apart.
     Later,
 }
 
 impl Generation {
     /// The generation of a DPU's `compatible` string.
     pub fn of_compatible(compatible: &[u8]) -> Option<Self> {
-        if EARLY_COMPATIBLE.contains(&compatible) {
+        if compatible == b"qcom,sdm845-dpu" {
+            Some(Self::Four)
+        } else if EARLY_COMPATIBLE.contains(&compatible) {
             Some(Self::Early)
         } else if LATER_COMPATIBLE.contains(&compatible) {
             Some(Self::Later)
@@ -134,8 +143,15 @@ impl Generation {
 
     fn control_path(self, index: usize) -> usize {
         match self {
-            Self::Early => 0x1000 + index * 0x200,
+            Self::Four | Self::Early => 0x1000 + index * 0x200,
             Self::Later => 0x15000 + index * 0x1000,
+        }
+    }
+
+    fn interface(self, index: usize) -> usize {
+        match self {
+            Self::Four | Self::Early => 0x6a000 + index * 0x800,
+            Self::Later => 0x34000 + index * 0x1000,
         }
     }
 }
@@ -168,6 +184,13 @@ const PIPES: [Pipe; 10] = [
 ];
 
 impl Pipe {
+    fn fetch_bit(self) -> u32 {
+        match self {
+            Pipe::Vig(index) => 1 << (16 + index),
+            Pipe::Dma(index) => 1 << index,
+        }
+    }
+
     fn base(self) -> usize {
         match self {
             Pipe::Vig(index) => 0x4000 + index * 0x2000,
@@ -217,6 +240,21 @@ pub struct Scanout {
     pub mixer: usize,
     pub control_path: usize,
 }
+
+/// The route [`Dpu::set_mode`] lights a first screen through: DMA pipe 0, layer mixer 0,
+/// control path 0.
+pub const FIRST_ROUTE: Scanout = Scanout {
+    pipe: Pipe::Dma(0),
+    mixer: 0,
+    control_path: 0,
+};
+
+/// The route for a second screen beside the first: DMA pipe 1, layer mixer 1, control path 1.
+pub const SECOND_ROUTE: Scanout = Scanout {
+    pipe: Pipe::Dma(1),
+    mixer: 1,
+    control_path: 1,
+};
 
 /// What the firmware left a pipe showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,35 +391,33 @@ impl<R: RegisterIo> Dpu<R> {
                 configuration | ACTIVE_H_ENABLED | ACTIVE_V_ENABLED,
             ),
             (PANEL_FORMAT, EIGHT_BITS_A_COMPONENT),
-            (INTERFACE_CONFIG_2, DATA_TIMING),
-            (DISPLAY_DATA_HCONTROL, active_h),
-            (ACTIVE_DATA_HCONTROL, 0),
         ];
         for (register, value) in writes {
             self.regs.write32(base + register, value);
         }
+        if self.generation != Generation::Four {
+            for (register, value) in [
+                (INTERFACE_CONFIG_2, DATA_TIMING),
+                (DISPLAY_DATA_HCONTROL, active_h),
+                (ACTIVE_DATA_HCONTROL, 0),
+            ] {
+                self.regs.write32(base + register, value);
+            }
+        }
     }
 
-    /// Lights DisplayPort interface `interface` at `timing`, showing the frame at `address`
-    /// (below 4 GiB, rows `stride` bytes apart) through control path 0: the scanout to flip,
-    /// or `None` on an early DPU, whose control paths are not active ones.
+    /// Lights DisplayPort interface `interface` at `timing` through `route` (its pipe, its
+    /// layer mixer, whose ping-pong feeds the interface, and its control path), showing the
+    /// frame at `address` (below 4 GiB, rows `stride` bytes apart): the scanout to flip.
     pub fn set_mode(
         &self,
+        route: Scanout,
         interface: usize,
         timing: &crate::edid::Timing,
-        address: u64,
-        stride: u32,
-    ) -> Option<Scanout> {
-        if self.generation != Generation::Later {
-            return None;
-        }
-        let scanout = Scanout {
-            pipe: Pipe::Dma(0),
-            mixer: 0,
-            control_path: 0,
-        };
+        (address, stride): (u64, u32),
+    ) -> Scanout {
         let size = timing.height << 16 | timing.width;
-        let pipe = scanout.pipe.base();
+        let pipe = route.pipe.base();
         let pipe_writes = [
             (SOURCE_SIZE, size),
             (SOURCE_POSITION, 0),
@@ -398,43 +434,72 @@ impl<R: RegisterIo> Dpu<R> {
         for (register, value) in pipe_writes {
             self.regs.write32(pipe + register, value);
         }
+        let mixer = MIXER_BASE + route.mixer * MIXER_STRIDE;
         for (register, value) in [
             (MIXER_OPERATION, 0),
             (MIXER_OUTPUT_SIZE, size),
             (MIXER_BORDER_0, 0),
             (MIXER_BORDER_1, 0),
         ] {
-            self.regs.write32(MIXER_BASE + register, value);
+            self.regs.write32(mixer + register, value);
         }
-        let control = self.generation.control_path(0);
-        let interface_bit = 1u32 << interface;
-        let control_writes = [
-            (layer_register(0), BASE_STAGE << 18 | BORDER_OUT),
-            (LAYER_EXTENSION, 0),
-            (LAYER_EXTENSION_2, 0),
-            (LAYER_EXTENSION_3, 0),
-            (LAYER_EXTENSION_4, 0),
-            (CONTROL_TOP, DEFAULT_GROUP),
-            (INTERFACE_ACTIVE, interface_bit),
-            (MERGE_ACTIVE, 0),
-            (FETCH_ACTIVE, 1 << 0),
+        let control = self.generation.control_path(route.control_path);
+        let per_mixer = 4 * route.mixer;
+        let mut stages = [
+            (layer_register(route.mixer), BORDER_OUT),
+            (LAYER_EXTENSION + per_mixer, 0),
+            (LAYER_EXTENSION_2 + per_mixer, 0),
+            (LAYER_EXTENSION_3 + per_mixer, 0),
+            (LAYER_EXTENSION_4 + per_mixer, 0),
         ];
-        for (register, value) in control_writes {
+        match route.pipe.stage_field() {
+            StageField::Layer(shift) => stages[0].1 |= BASE_STAGE << shift,
+            StageField::Extension2(shift) => stages[2].1 |= BASE_STAGE << shift,
+            StageField::Extension4(shift) => stages[4].1 |= BASE_STAGE << shift,
+        }
+        for (register, value) in stages {
             self.regs.write32(control + register, value);
         }
-        let base = INTERFACE_BASE + interface * INTERFACE_STRIDE;
-        let mux = self.regs.read32(base + INTERFACE_MUX) & !PING_PONG_MASK;
-        self.regs.write32(base + INTERFACE_MUX, mux);
+        let interface_bit = 1u32 << interface;
+        let (flush, mut bits) = self.flush(route);
+        match self.generation {
+            Generation::Four => {
+                let selected = (interface as u32 + 1) << INTERFACE_SELECT_SHIFT;
+                self.regs.write32(control + CONTROL_TOP, selected);
+                bits |= 1 << (31 - interface.min(3));
+            }
+            Generation::Early | Generation::Later => {
+                let top = match self.generation {
+                    Generation::Later => DEFAULT_GROUP,
+                    _ => 0,
+                };
+                self.regs.write32(control + CONTROL_TOP, top);
+                self.regs
+                    .write32(control + INTERFACE_ACTIVE, interface_bit);
+                self.regs.write32(control + MERGE_ACTIVE, 0);
+                if self.generation == Generation::Later {
+                    self.regs
+                        .write32(control + FETCH_ACTIVE, route.pipe.fetch_bit());
+                }
+                bits |= FLUSH_INTERFACE | FLUSH_PERIPHERAL;
+            }
+        }
+        let base = self.generation.interface(interface);
+        if self.generation != Generation::Four {
+            let mux = self.regs.read32(base + INTERFACE_MUX) & !PING_PONG_MASK;
+            self.regs
+                .write32(base + INTERFACE_MUX, mux | route.mixer as u32);
+        }
         self.set_interface_timing(base, timing);
-        self.regs
-            .write32(control + INTERFACE_FLUSH, interface_bit);
-        self.regs
-            .write32(control + PERIPHERAL_FLUSH, interface_bit);
-        let (flush, bits) = self.flush(scanout);
-        self.regs
-            .write32(flush, bits | FLUSH_INTERFACE | FLUSH_PERIPHERAL);
+        if self.generation != Generation::Four {
+            self.regs
+                .write32(control + INTERFACE_FLUSH, interface_bit);
+            self.regs
+                .write32(control + PERIPHERAL_FLUSH, interface_bit);
+        }
+        self.regs.write32(flush, bits);
         self.regs.write32(base + TIMING_ENGINE, 1);
-        Some(scanout)
+        route
     }
 }
 
@@ -492,7 +557,7 @@ mod tests {
         assert_eq!((lit.scanout.mixer, lit.scanout.control_path), (5, 1));
         assert_eq!(mixer_flush_bit(5), 1 << 20);
         assert_eq!(Generation::of_compatible(b"qcom,mdp5"), None);
-        assert!(dpu.set_mode(5, &edp_timing(), 0, 0).is_none());
+        assert_eq!(Generation::of_compatible(b"qcom,sdm845-dpu"), Some(Generation::Four));
     }
 
     fn edp_timing() -> crate::edid::Timing {
@@ -514,9 +579,7 @@ mod tests {
     #[test]
     fn snapdragon_x_s_edp_interface_is_lit_through_an_active_control_path() {
         let dpu = Dpu::new(FakeRegs::default(), Generation::Later);
-        let scanout = dpu
-            .set_mode(5, &edp_timing(), 0x9000_0000, 11520)
-            .unwrap();
+        let scanout = dpu.set_mode(FIRST_ROUTE, 5, &edp_timing(), (0x9000_0000, 11520));
         assert_eq!(scanout.pipe, Pipe::Dma(0));
         let writes = dpu.regs.writes();
         let interface = 0x34000 + 5 * 0x1000;
@@ -529,5 +592,29 @@ mod tests {
         let flush = 1 << 11 | 1 << 6 | 1 << 17 | 1 << 30 | 1 << 31;
         assert!(writes.contains(&(0x15018, flush)));
         assert_eq!(writes.last(), Some(&(interface + TIMING_ENGINE, 1)));
+    }
+
+    #[test]
+    fn an_sdm845_names_its_display_port_interface_in_ctl_top_and_flushes_it_by_bit_31() {
+        let dpu = Dpu::new(FakeRegs::default(), Generation::Four);
+        dpu.set_mode(FIRST_ROUTE, 0, &edp_timing(), (0x9000_0000, 11520));
+        let writes = dpu.regs.writes();
+        assert!(writes.contains(&(0x1000 + CONTROL_TOP, 1 << 4)));
+        assert!(!writes.iter().any(|&(register, _)| register == 0x1000 + INTERFACE_ACTIVE));
+        assert!(!writes.iter().any(|&(register, _)| register == 0x6a000 + INTERFACE_MUX));
+        assert!(writes.contains(&(0x1018, 1 << 11 | 1 << 6 | 1 << 17 | 1 << 31)));
+        assert_eq!(writes.last(), Some(&(0x6a000 + TIMING_ENGINE, 1)));
+    }
+
+    #[test]
+    fn a_second_screen_takes_dma_1_mixer_1_and_control_path_1() {
+        let dpu = Dpu::new(FakeRegs::default(), Generation::Early);
+        dpu.set_mode(SECOND_ROUTE, 0, &edp_timing(), (0x9000_0000, 11520));
+        let writes = dpu.regs.writes();
+        assert!(writes.contains(&(0x26000 + SOURCE_FORMAT, XRGB8888_FORMAT)));
+        assert!(writes.contains(&(0x45004, 1800 << 16 | 2880)));
+        assert!(writes.contains(&(0x1200 + 4, 1 << 21 | BORDER_OUT)));
+        assert!(writes.contains(&(0x6a000 + INTERFACE_MUX, 1)));
+        assert!(!writes.iter().any(|&(register, _)| register == 0x1200 + FETCH_ACTIVE));
     }
 }

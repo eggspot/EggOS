@@ -1,15 +1,28 @@
-//! The display clock controller's clocks for the eDP controller (DisplayPort controller 3) on
-//! the SC8280XP and the Snapdragon X's X1E80100 (#199): its AUX clock from the 19.2 MHz crystal,
-//! its link clock straight from the PHY's link clock, and its pixel clock divided from the
-//! PHY's VCO divider output by an M/N counter. A root clock generator takes its source and
-//! divider (and M, N and D) then applies them on `UPDATE`, which clears once done; a branch
+//! The display clock controller's clocks for the DisplayPort controllers (#199, #225): on the
+//! SDM845, SC7180, SM8150 to SM8250 and SC7280 for DisplayPort controller 0, and on the
+//! SC8280XP (both display subsystems) and the Snapdragon X's X1E80100 for DisplayPort
+//! controllers 0 to 2 and the eDP controller (controller 3). Each has its AUX clock from the
+//! 19.2 MHz crystal, its link clock straight from its PHY's link clock, and its pixel clock
+//! divided from its PHY's VCO divider output by an M/N counter; which PHY output a root clock
+//! takes is a source number that differs by controller. A root clock generator takes its source
+//! and divider (and M, N and D) then applies them on `UPDATE`, which clears once done; a branch
 //! clock is switched on in its control register and reports itself running by clearing
 //! `CLOCK_OFF`.
 
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` strings of the controllers this driver knows.
-pub const COMPATIBLE: [&[u8]; 2] = [b"qcom,sc8280xp-dispcc0", b"qcom,x1e80100-dispcc"];
+pub const COMPATIBLE: [&[u8]; 9] = [
+    b"qcom,sdm845-dispcc",
+    b"qcom,sc7180-dispcc",
+    b"qcom,sm8150-dispcc",
+    b"qcom,sm8250-dispcc",
+    b"qcom,sc7280-dispcc",
+    b"qcom,sc8280xp-dispcc0",
+    b"qcom,sc8280xp-dispcc1",
+    b"qcom,x1e80100-dispcc",
+    b"qcom,sc8180x-dispcc",
+];
 
 const ROOT_UPDATE: u32 = 1 << 0;
 const ROOT_ENABLED: u32 = 1 << 1;
@@ -19,15 +32,14 @@ const ROOT_N: usize = 0xc;
 const ROOT_D: usize = 0x10;
 const SOURCE_SHIFT: u32 = 8;
 const DUAL_EDGE: u32 = 2 << 12;
-const FROM_PHY_LINK_CLOCK: u32 = 4;
-const FROM_PHY_VCO_DIVIDER: u32 = 3;
 const MND_MASK: u32 = 0xffff;
 const BRANCH_ENABLED: u32 = 1 << 0;
 const CLOCK_OFF: u32 = 1 << 31;
 
-/// Where one chip keeps the eDP controller's clocks.
+/// Where one chip keeps one DisplayPort controller's clocks, and the source numbers of its
+/// PHY's link clock and VCO divider output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EdpClocks {
+pub struct DpClocks {
     aux_root: usize,
     link_root: usize,
     pixel_root: usize,
@@ -35,34 +47,158 @@ pub struct EdpClocks {
     link: usize,
     link_interface: usize,
     pixel: usize,
+    link_source: u32,
+    pixel_source: u32,
 }
 
-const SC8280XP: EdpClocks = EdpClocks {
-    aux_root: 0x234c,
-    link_root: 0x2318,
-    pixel_root: 0x2300,
-    aux: 0x20b8,
-    link: 0x20ac,
-    link_interface: 0x20b0,
-    pixel: 0x20a8,
+const SDM845_DP: DpClocks = DpClocks {
+    aux_root: 0x219c,
+    link_root: 0x2138,
+    pixel_root: 0x216c,
+    aux: 0x2054,
+    link: 0x2040,
+    link_interface: 0x2044,
+    pixel: 0x204c,
+    link_source: 1,
+    pixel_source: 2,
 };
 
-const X1E80100: EdpClocks = EdpClocks {
-    aux_root: 0x82d4,
-    link_root: 0x82b8,
-    pixel_root: 0x82a0,
-    aux: 0x80a0,
-    link: 0x8098,
-    link_interface: 0x809c,
-    pixel: 0x8094,
+const SC7180_DP: DpClocks = DpClocks {
+    aux_root: 0x21dc,
+    link_root: 0x2178,
+    pixel_root: 0x21ac,
+    aux: 0x2054,
+    link: 0x2040,
+    link_interface: 0x2044,
+    pixel: 0x204c,
+    link_source: 1,
+    pixel_source: 2,
 };
 
-impl EdpClocks {
-    /// The clocks of a display clock controller's `compatible` string.
-    pub fn of_compatible(compatible: &[u8]) -> Option<Self> {
-        match compatible {
-            b"qcom,sc8280xp-dispcc0" => Some(SC8280XP),
-            b"qcom,x1e80100-dispcc" => Some(X1E80100),
+const SC7280_DP: DpClocks = DpClocks {
+    aux_root: 0x1158,
+    link_root: 0x110c,
+    pixel_root: 0x1140,
+    aux: 0x104c,
+    link: 0x103c,
+    link_interface: 0x1040,
+    pixel: 0x1048,
+    link_source: 1,
+    pixel_source: 2,
+};
+
+const SC8280XP: [DpClocks; 4] = [
+    DpClocks {
+        aux_root: 0x2238,
+        link_root: 0x21a4,
+        pixel_root: 0x21d8,
+        aux: 0x206c,
+        link: 0x205c,
+        link_interface: 0x2060,
+        pixel: 0x2070,
+        link_source: 1,
+        pixel_source: 2,
+    },
+    DpClocks {
+        aux_root: 0x22d0,
+        link_root: 0x2268,
+        pixel_root: 0x2250,
+        aux: 0x20a0,
+        link: 0x2084,
+        link_interface: 0x2088,
+        pixel: 0x2078,
+        link_source: 2,
+        pixel_source: 4,
+    },
+    DpClocks {
+        aux_root: 0x22e8,
+        link_root: 0x2284,
+        pixel_root: 0x2208,
+        aux: 0x20a4,
+        link: 0x2090,
+        link_interface: 0x2094,
+        pixel: 0x207c,
+        link_source: 3,
+        pixel_source: 6,
+    },
+    DpClocks {
+        aux_root: 0x234c,
+        link_root: 0x2318,
+        pixel_root: 0x2300,
+        aux: 0x20b8,
+        link: 0x20ac,
+        link_interface: 0x20b0,
+        pixel: 0x20a8,
+        link_source: 4,
+        pixel_source: 3,
+    },
+];
+
+const X1E80100: [DpClocks; 4] = [
+    DpClocks {
+        aux_root: 0x81c0,
+        link_root: 0x8174,
+        pixel_root: 0x8190,
+        aux: 0x8058,
+        link: 0x8040,
+        link_interface: 0x8048,
+        pixel: 0x8050,
+        link_source: 1,
+        pixel_source: 2,
+    },
+    DpClocks {
+        aux_root: 0x8224,
+        link_root: 0x8208,
+        pixel_root: 0x81d8,
+        aux: 0x8074,
+        link: 0x8064,
+        link_interface: 0x806c,
+        pixel: 0x805c,
+        link_source: 2,
+        pixel_source: 4,
+    },
+    DpClocks {
+        aux_root: 0x8288,
+        link_root: 0x823c,
+        pixel_root: 0x8258,
+        aux: 0x8090,
+        link: 0x8080,
+        link_interface: 0x8084,
+        pixel: 0x8078,
+        link_source: 3,
+        pixel_source: 6,
+    },
+    DpClocks {
+        aux_root: 0x82d4,
+        link_root: 0x82b8,
+        pixel_root: 0x82a0,
+        aux: 0x80a0,
+        link: 0x8098,
+        link_interface: 0x809c,
+        pixel: 0x8094,
+        link_source: 4,
+        pixel_source: 3,
+    },
+];
+
+impl DpClocks {
+    /// The clocks of DisplayPort controller `controller` (0 to 3) under the display clock
+    /// controller with `compatible`.
+    pub fn of(compatible: &[u8], controller: usize) -> Option<Self> {
+        match (compatible, controller) {
+            (b"qcom,sdm845-dispcc", 0) => Some(SDM845_DP),
+            (
+                b"qcom,sc7180-dispcc"
+                | b"qcom,sm8150-dispcc"
+                | b"qcom,sm8250-dispcc"
+                | b"qcom,sc8180x-dispcc",
+                0,
+            ) => Some(SC7180_DP),
+            (b"qcom,sc7280-dispcc", 0) => Some(SC7280_DP),
+            (b"qcom,sc8280xp-dispcc0" | b"qcom,sc8280xp-dispcc1", _) => {
+                SC8280XP.get(controller).copied()
+            }
+            (b"qcom,x1e80100-dispcc", _) => X1E80100.get(controller).copied(),
             _ => None,
         }
     }
@@ -72,7 +208,7 @@ impl EdpClocks {
 #[derive(Debug)]
 pub struct DisplayClocks<R: RegisterIo> {
     pub regs: R,
-    pub places: EdpClocks,
+    pub places: DpClocks,
 }
 
 impl<R: RegisterIo> DisplayClocks<R> {
@@ -118,7 +254,7 @@ impl<R: RegisterIo> DisplayClocks<R> {
     ) -> bool {
         let link = self.places.link_root;
         self.regs
-            .write32(link + ROOT_CONFIGURATION, FROM_PHY_LINK_CLOCK << SOURCE_SHIFT);
+            .write32(link + ROOT_CONFIGURATION, self.places.link_source << SOURCE_SHIFT);
         if !self.apply(link, keep_waiting) {
             return false;
         }
@@ -129,7 +265,7 @@ impl<R: RegisterIo> DisplayClocks<R> {
         self.regs.write32(pixel + ROOT_M, m & MND_MASK);
         self.regs.write32(pixel + ROOT_N, !(n - m) & MND_MASK);
         self.regs.write32(pixel + ROOT_D, !d & MND_MASK);
-        let mut configuration = FROM_PHY_VCO_DIVIDER << SOURCE_SHIFT;
+        let mut configuration = self.places.pixel_source << SOURCE_SHIFT;
         if m != n {
             configuration |= DUAL_EDGE;
         }
@@ -151,7 +287,7 @@ mod tests {
     fn the_pixel_clock_divides_the_vco_output_through_m_and_n() {
         let clocks = DisplayClocks {
             regs: FakeRegs::default(),
-            places: EdpClocks::of_compatible(b"qcom,x1e80100-dispcc").unwrap(),
+            places: DpClocks::of(b"qcom,x1e80100-dispcc", 3).unwrap(),
         };
         assert!(clocks.start_stream(1_350_000, 337_500, &mut || false));
         let writes = clocks.regs.writes();
@@ -160,5 +296,19 @@ mod tests {
         assert!(writes.contains(&(0x82a0 + ROOT_N, !3u32 & 0xffff)));
         assert!(writes.contains(&(0x82a0 + ROOT_CONFIGURATION, 3 << 8 | DUAL_EDGE)));
         assert!(writes.contains(&(0x8094, BRANCH_ENABLED)));
+    }
+
+    #[test]
+    fn snapdragon_x_s_second_display_port_takes_its_own_phy_s_clocks() {
+        let clocks = DisplayClocks {
+            regs: FakeRegs::default(),
+            places: DpClocks::of(b"qcom,x1e80100-dispcc", 1).unwrap(),
+        };
+        assert!(clocks.start_stream(810_000, 148_500, &mut || false));
+        let writes = clocks.regs.writes();
+        assert!(writes.contains(&(0x8208 + ROOT_CONFIGURATION, 2 << 8)));
+        assert!(writes.contains(&(0x81d8 + ROOT_CONFIGURATION, 4 << 8 | DUAL_EDGE)));
+        assert_eq!(DpClocks::of(b"qcom,sc7180-dispcc", 1), None);
+        assert_eq!(DpClocks::of(b"qcom,sm8250-dispcc", 0), Some(SC7180_DP));
     }
 }
