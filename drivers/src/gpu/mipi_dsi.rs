@@ -1,11 +1,13 @@
-//! MIPI DSI packets for any DSI host (#226): a DCS write becomes a short packet with no
-//! parameter or one, or a long packet whose header carries the payload's length; the host
-//! adds the ECC and checksum. A panel with no sequence of its own is woken with the standard
+//! MIPI DSI packets for any DSI host (#226, #227): a DCS write becomes a short packet with no
+//! parameter or one, or a long packet whose header carries the payload's length; a DCS read is
+//! a short packet after one that bounds the answer's size; the host adds the ECC and checksum. A panel with no sequence of its own is woken with the standard
 //! DCS commands: out of sleep, a wait for its supply and clocks to settle, then display on.
 
 const DCS_SHORT_WRITE: u8 = 0x05;
 const DCS_SHORT_WRITE_PARAMETER: u8 = 0x15;
 const DCS_LONG_WRITE: u8 = 0x39;
+const DCS_READ: u8 = 0x06;
+const SET_MAXIMUM_RETURN_SIZE: u8 = 0x37;
 
 /// The DCS command that takes a panel out of sleep.
 pub const EXIT_SLEEP_MODE: u8 = 0x11;
@@ -69,6 +71,25 @@ pub fn dcs_write(bytes: &[u8]) -> Option<Packet<'_>> {
                 payload: bytes,
             })
         }
+    }
+}
+
+/// The packet that asks the panel to answer reads with at most `bytes` bytes.
+pub fn maximum_return_size(bytes: u16) -> Packet<'static> {
+    Packet {
+        data_type: SET_MAXIMUM_RETURN_SIZE,
+        header: bytes.to_le_bytes(),
+        payload: &[],
+    }
+}
+
+/// The packet that reads DCS register `command`, the panel answering after the bus turns
+/// around.
+pub fn dcs_read(command: u8) -> Packet<'static> {
+    Packet {
+        data_type: DCS_READ,
+        header: [command, 0],
+        payload: &[],
     }
 }
 

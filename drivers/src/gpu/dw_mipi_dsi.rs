@@ -3,12 +3,21 @@
 //! the D-PHY's PLL divided from the 24 MHz reference to it and its analog block programmed
 //! through the host's PHY test interface, the host's DPI, packet and timing registers set from
 //! the panel's timing, counted in lane byte clocks, and the host powered up sending video with
-//! a continuous high-speed clock.
+//! a continuous high-speed clock. A panel that needs commands first gets them in low power in
+//! command mode, through the host's generic header and payload FIFOs, before video starts;
+//! reads turn the bus around and come back through the payload FIFO (#227).
 
+use super::mipi_dsi::{self, Packet, Step};
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` string of the RK3399's DSI hosts.
 pub const RK3399_COMPATIBLE: &[u8] = b"rockchip,rk3399-mipi-dsi";
+
+/// The device tree `compatible` string of the RK3566's and RK3568's DSI hosts, whose D-PHY
+/// is a block of its own.
+pub const RK3568_COMPATIBLE: &[u8] = b"rockchip,rk3568-mipi-dsi";
+
+const EXTERNAL_PHY_SWITCHING: (u32, u32, u32, u32) = (0x40, 0x40, 0x10, 0x14);
 
 const POWER: usize = 0x04;
 const POWERED_UP: u32 = 1 << 0;
@@ -27,6 +36,7 @@ const COMMAND_MODE: u32 = 1 << 0;
 const VIDEO_CONFIG: usize = 0x38;
 const LOW_POWER_EVERYWHERE: u32 = 0x3f << 8;
 const BURST: u32 = 0x2;
+const SYNC_PULSES: u32 = 0x0;
 const PACKET_SIZE: usize = 0x3c;
 const HSYNC_TIME: usize = 0x48;
 const HBACK_TIME: usize = 0x4c;
@@ -35,6 +45,17 @@ const VSYNC_LINES: usize = 0x54;
 const VBACK_LINES: usize = 0x58;
 const VFRONT_LINES: usize = 0x5c;
 const VACTIVE_LINES: usize = 0x60;
+const COMMAND_MODE_CONFIG: usize = 0x68;
+const COMMANDS_IN_LOW_POWER: u32 = 1 << 24 | 0xf << 16 | 0x7f << 8;
+const GENERIC_HEADER: usize = 0x6c;
+const GENERIC_PAYLOAD: usize = 0x70;
+const COMMAND_STATUS: usize = 0x74;
+const COMMAND_FIFO_EMPTY: u32 = 1 << 0;
+const COMMAND_FIFO_FULL: u32 = 1 << 1;
+const PAYLOAD_WRITE_EMPTY: u32 = 1 << 2;
+const PAYLOAD_WRITE_FULL: u32 = 1 << 3;
+const PAYLOAD_READ_EMPTY: u32 = 1 << 4;
+const READ_BUSY: u32 = 1 << 6;
 const TIMEOUTS: usize = 0x78;
 const TURNAROUND_TIMEOUT: usize = 0x8c;
 const LOW_POWER_CLOCK: usize = 0x94;
@@ -198,11 +219,23 @@ pub fn lane_clock(pixel_khz: u32, lanes: u32) -> Option<LaneClock> {
 #[derive(Debug)]
 pub struct DwMipiDsi<R: RegisterIo> {
     regs: R,
+    external_phy: bool,
 }
 
 impl<R: RegisterIo> DwMipiDsi<R> {
     pub const fn new(regs: R) -> Self {
-        Self { regs }
+        Self {
+            regs,
+            external_phy: false,
+        }
+    }
+
+    /// A host whose D-PHY is a block of its own, already powered at the lane rate.
+    pub const fn with_external_phy(regs: R) -> Self {
+        Self {
+            regs,
+            external_phy: true,
+        }
     }
 
     fn phy_write(&self, code: u8, data: u8) {
@@ -269,9 +302,125 @@ impl<R: RegisterIo> DwMipiDsi<R> {
         clocks.max(MINIMUM_LANE_CLOCKS[(lanes as usize - 1).min(3)])
     }
 
-    /// Sends `timing` in video mode on `lanes` lanes (1 to 4) at `clock`: whether the D-PHY
-    /// locked and its clock lane reached its stop state before `keep_waiting` gave up.
+    /// Sends `timing` in burst video mode on `lanes` lanes (1 to 4) at `clock`: whether the
+    /// D-PHY locked and its clock lane reached its stop state before `keep_waiting` gave up.
     pub fn set_mode(
+        &self,
+        timing: &crate::edid::Timing,
+        lanes: u32,
+        clock: LaneClock,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        if !self.prepare(timing, lanes, clock, keep_waiting) {
+            return false;
+        }
+        self.start_video(true);
+        true
+    }
+
+    fn wait_status(
+        &self,
+        ready: &dyn Fn(u32) -> bool,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        loop {
+            if ready(self.regs.read32(COMMAND_STATUS)) {
+                return true;
+            }
+            if !keep_waiting() {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Sends `packet` through the generic FIFOs: whether both emptied before `keep_waiting`
+    /// gave up.
+    pub fn send(&self, packet: &Packet<'_>, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        for chunk in packet.payload.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.regs
+                .write32(GENERIC_PAYLOAD, u32::from_le_bytes(word));
+            if !self.wait_status(&|status| status & PAYLOAD_WRITE_FULL == 0, keep_waiting) {
+                return false;
+            }
+        }
+        if !self.wait_status(&|status| status & COMMAND_FIFO_FULL == 0, keep_waiting) {
+            return false;
+        }
+        let header = u32::from_le_bytes([packet.data_type, packet.header[0], packet.header[1], 0]);
+        self.regs.write32(GENERIC_HEADER, header);
+        let drained = COMMAND_FIFO_EMPTY | PAYLOAD_WRITE_EMPTY;
+        self.wait_status(&|status| status & drained == drained, keep_waiting)
+    }
+
+    /// Reads DCS register `command` into `out` (up to 16 bytes), the bus turned around for
+    /// the panel's answer: whether it came before `keep_waiting` gave up.
+    pub fn read_dcs(
+        &self,
+        command: u8,
+        out: &mut [u8],
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let Ok(length) = u16::try_from(out.len()) else {
+            return false;
+        };
+        if !self.send(&mipi_dsi::maximum_return_size(length), keep_waiting)
+            || !self.send(&mipi_dsi::dcs_read(command), keep_waiting)
+            || !self.wait_status(&|status| status & READ_BUSY == 0, keep_waiting)
+        {
+            return false;
+        }
+        for chunk in out.chunks_mut(4) {
+            if !self.wait_status(&|status| status & PAYLOAD_READ_EMPTY == 0, keep_waiting) {
+                return false;
+            }
+            let word = self.regs.read32(GENERIC_PAYLOAD).to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+        true
+    }
+
+    /// Runs a panel's power-on `steps` in low power: whether every write went out. `pause`
+    /// waits the microseconds it is given.
+    pub fn run(
+        &self,
+        steps: &[Step],
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        steps.iter().all(|step| match *step {
+            Step::Write(bytes) => {
+                mipi_dsi::dcs_write(bytes).is_some_and(|packet| self.send(&packet, keep_waiting))
+            }
+            Step::Pause(milliseconds) => {
+                pause(milliseconds * 1000);
+                true
+            }
+        })
+    }
+
+    /// Switches the host from commands to video: burst video, or sync pulses for a panel that
+    /// takes no burst, with the clock lane in high speed.
+    pub fn start_video(&self, burst: bool) {
+        let mode = match burst {
+            true => BURST,
+            false => SYNC_PULSES,
+        };
+        self.regs.write32(POWER, 0);
+        self.regs
+            .write32(VIDEO_CONFIG, LOW_POWER_EVERYWHERE | mode);
+        self.regs.write32(MODE, VIDEO_MODE);
+        self.regs
+            .write32(LOW_POWER_CLOCK, HIGH_SPEED_CLOCK);
+        self.regs.write32(POWER, POWERED_UP);
+    }
+
+    /// Readies the host and its D-PHY for `timing` on `lanes` lanes (1 to 4) at `clock` and
+    /// powers it up in command mode, commands going out in low power: whether the D-PHY locked
+    /// and its clock lane reached its stop state before `keep_waiting` gave up.
+    pub fn prepare(
         &self,
         timing: &crate::edid::Timing,
         lanes: u32,
@@ -322,11 +471,17 @@ impl<R: RegisterIo> DwMipiDsi<R> {
         for (register, value) in writes {
             self.regs.write32(register, value);
         }
-        let (_, clock_lp2hs, clock_hs2lp, data_lp2hs, data_hs2lp) = SWITCHING_TIMES
-            .iter()
-            .copied()
-            .find(|&(top, ..)| clock.mbps < top)
-            .unwrap_or(SWITCHING_TIMES[SWITCHING_TIMES.len() - 1]);
+        let (clock_lp2hs, clock_hs2lp, data_lp2hs, data_hs2lp) = match self.external_phy {
+            true => EXTERNAL_PHY_SWITCHING,
+            false => {
+                let (_, clock_lp2hs, clock_hs2lp, data_lp2hs, data_hs2lp) = SWITCHING_TIMES
+                    .iter()
+                    .copied()
+                    .find(|&(top, ..)| clock.mbps < top)
+                    .unwrap_or(SWITCHING_TIMES[SWITCHING_TIMES.len() - 1]);
+                (clock_lp2hs, clock_hs2lp, data_lp2hs, data_hs2lp)
+            }
+        };
         if self.regs.read32(VERSION) & !0xff >= VERSION_1_31 {
             self.regs
                 .write32(PHY_DATA_TIMES, data_hs2lp << 16 | data_lp2hs);
@@ -347,7 +502,9 @@ impl<R: RegisterIo> DwMipiDsi<R> {
         for mask in INTERRUPT_MASK {
             self.regs.write32(mask, 0);
         }
-        self.program_phy(clock);
+        if !self.external_phy {
+            self.program_phy(clock);
+        }
         self.regs.write32(PHY_RESET, PHY_RUNNING);
         let mut ready = |bit: u32| loop {
             if self.regs.read32(PHY_STATUS) & bit != 0 {
@@ -362,9 +519,10 @@ impl<R: RegisterIo> DwMipiDsi<R> {
             return false;
         }
         self.regs.write32(POWER, 0);
-        self.regs.write32(MODE, VIDEO_MODE);
         self.regs
-            .write32(LOW_POWER_CLOCK, HIGH_SPEED_CLOCK);
+            .write32(COMMAND_MODE_CONFIG, COMMANDS_IN_LOW_POWER);
+        self.regs.write32(MODE, COMMAND_MODE);
+        self.regs.write32(LOW_POWER_CLOCK, 0);
         self.regs.write32(POWER, POWERED_UP);
         true
     }
@@ -410,4 +568,23 @@ mod tests {
         assert!(writes.contains(&(LINE_TIME, 900)));
         assert_eq!(writes.last(), Some(&(POWER, POWERED_UP)));
     }
+
+    #[test]
+    fn a_long_dcs_write_fills_the_payload_fifo_then_the_header() {
+        let regs = FakeRegs::default();
+        regs.script_reads(COMMAND_STATUS, &[0, 0, 0, COMMAND_FIFO_EMPTY | PAYLOAD_WRITE_EMPTY]);
+        let dsi = DwMipiDsi::new(regs);
+        let packet = mipi_dsi::dcs_write(&[0xb9, 0xff, 0x83, 0x94, 0x01]).unwrap();
+        assert!(dsi.send(&packet, &mut || false));
+        let writes = dsi.regs.writes();
+        assert_eq!(
+            writes,
+            vec![
+                (GENERIC_PAYLOAD, 0x9483_ffb9),
+                (GENERIC_PAYLOAD, 0x01),
+                (GENERIC_HEADER, 0x0005_39),
+            ]
+        );
+    }
+
 }

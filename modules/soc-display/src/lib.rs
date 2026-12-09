@@ -29,6 +29,7 @@ use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
 use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
 use eggos_drivers::gpu::allwinner_hdmi_phy;
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
+use eggos_drivers::gpu::dsi_panels;
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::adv7533;
 use eggos_drivers::gpu::qualcomm_display::{Msm8916Dsi, Msm8996Hdmi};
@@ -55,9 +56,10 @@ use alloc::vec::Vec;
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::gpu::analogix_dp;
 use eggos_drivers::gpu::dw_mipi_dsi;
+use eggos_drivers::gpu::inno_dsi_dphy::InnoDsiDphy;
 use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::rockchip_display::{
-    self, PanelLink, Rk3568Hdmi, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
+    self, PanelLink, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
 };
 use eggos_drivers::gpu::rockchip_hdptx::{self, HdptxPhy};
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
@@ -125,17 +127,97 @@ struct PanelScreen {
     little: bool,
 }
 
+struct Rk3568PanelScreen {
+    panel: Rk3568Panel<Mmio>,
+    mapped: Vec<(usize, Mmio)>,
+    tree: &'static [u8],
+    timing: Timing,
+}
+
 enum Vop2Screen {
     Rk3568(Rk3568Hdmi<Mmio>, Timing),
     Rk3588(Rk3588Hdmi<Mmio>, Timing),
+    Rk3568Panel(Rk3568PanelScreen),
 }
 
 impl Vop2Screen {
     fn timing(&self) -> Timing {
         match self {
             Self::Rk3568(_, timing) | Self::Rk3588(_, timing) => *timing,
+            Self::Rk3568Panel(screen) => screen.timing,
         }
     }
+}
+
+fn rk3568_panel_light(screen: &Rk3568PanelScreen, vop: &mut Vop2<Mmio>, address: u64) -> bool {
+    let Ok(tree) = fdt::Fdt::new(screen.tree) else {
+        return false;
+    };
+    let mut map = |node: usize| {
+        screen
+            .mapped
+            .iter()
+            .find(|(mapped_node, _)| *mapped_node == node)
+            .map(|(_, regs)| regs)
+    };
+    let mut hardware = PanelHardware {
+        tree: &tree,
+        map: &mut map,
+        pause: &mut pause,
+        keep_waiting: &mut waiting(PANEL_MS),
+    };
+    let stride = screen.timing.width * 4;
+    screen
+        .panel
+        .light(vop, &screen.timing, (address, stride), &mut hardware)
+        .is_ok()
+}
+
+fn rk3568_panel_screen(calls: &ProbeCalls) -> Option<Vop2Screen> {
+    let blob = device_tree(calls)?;
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let host_node = tree.compatible(dw_mipi_dsi::RK3568_COMPATIBLE)?;
+    let panel_node = panel::panel_of(&tree, host_node)?;
+    if PANEL_TAKEN.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let power = rockchip_panel::panel_power(&tree, panel_node);
+    let mapped: Vec<(usize, Mmio)> = power
+        .register_nodes(&tree)
+        .into_iter()
+        .filter_map(|node| Some((node, map_ordinal(calls, &tree, node)?)))
+        .collect();
+    let screen = (|| {
+        let phy_node = device_tree::follow(&tree, host_node, b"phys")?;
+        let panel = Rk3568Panel {
+            host: map_ordinal(calls, &tree, host_node)?,
+            phy: InnoDsiDphy {
+                regs: map_ordinal(calls, &tree, phy_node)?,
+            },
+            clocks: Rk3568Clocks {
+                cru: mapped_node(calls, blob, rockchip_cru::RK3568_COMPATIBLE)?,
+                pmu_cru: mapped_node(calls, blob, rockchip_cru::RK3568_PMU_COMPATIBLE)?,
+            },
+            grf: mapped_node(calls, blob, rockchip_display::RK3568_GRF_COMPATIBLE)?,
+            power,
+            timing: panel::panel_timing(&tree, panel_node),
+            dsi_lanes: panel::dsi_lanes(&tree, host_node),
+            known: tree
+                .property(panel_node, b"compatible")
+                .and_then(|list| list.split(|&byte| byte == 0).find_map(dsi_panels::known)),
+        };
+        let timing = panel.timing()?;
+        Some(Vop2Screen::Rk3568Panel(Rk3568PanelScreen {
+            panel,
+            mapped,
+            tree: blob,
+            timing,
+        }))
+    })();
+    if screen.is_none() {
+        PANEL_TAKEN.store(false, Ordering::Release);
+    }
+    screen
 }
 
 enum VopScreen {
@@ -217,6 +299,10 @@ fn panel_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<Pan
             power,
             timing: panel::panel_timing(&tree, panel_node),
             force_hpd: device_tree::has(&tree, encoder_node, b"force-hpd"),
+            dsi_lanes: panel::dsi_lanes(&tree, encoder_node),
+            known: tree
+                .property(panel_node, b"compatible")
+                .and_then(|list| list.split(|&byte| byte == 0).find_map(dsi_panels::known)),
         };
         let mut map = |node: usize| {
             mapped
@@ -388,6 +474,11 @@ extern "C" fn light(context: usize, address: u64) -> bool {
             hdmi.light(vop, timing, (address, stride), &mut waiting(MODE_SET_MS))
                 .is_ok()
         }
+        Engine::Vop2 {
+            vop,
+            screen: Some(Vop2Screen::Rk3568Panel(screen)),
+            ..
+        } => rk3568_panel_light(screen, vop, address),
         Engine::Vop2 {
             vop,
             screen: Some(Vop2Screen::Rk3588(hdmi, timing)),
@@ -1056,7 +1147,11 @@ fn found(
         let mut vop = Vop2::new(regs, chip);
         let cursor = cursor_block(host);
         let lit = vop.take_lit_window();
-        if let Some(screen) = vop2_screen(calls, &vop, chip, lit.is_some()) {
+        let screen = vop2_screen(calls, &vop, chip, lit.is_some()).or_else(|| {
+            let dark_rk3568 = chip == Chip::Rk3568 && lit.is_none();
+            dark_rk3568.then(|| rk3568_panel_screen(calls)).flatten()
+        });
+        if let Some(screen) = screen {
             let timing = screen.timing();
             let plane = (0, timing.width, timing.height, timing.width * 4);
             let screen = Some(screen);

@@ -14,7 +14,10 @@ use super::analogix_dp::{self, AnalogixDp};
 use super::dw_hdmi::{self, DwHdmi};
 use super::dw_hdmi_qp::DwHdmiQp;
 use super::rockchip_hdptx::{self, HdptxPhy, HdptxReset};
+use super::dsi_panels::KnownPanel;
+use super::inno_dsi_dphy::{self, InnoDsiDphy};
 use super::dw_mipi_dsi::{DwMipiDsi, LaneClock, lane_clock};
+use super::mipi_dsi::Step;
 use super::rockchip_panel::{PanelHardware, PanelPower};
 use super::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks, Rk3588PhyReset};
 use super::rockchip_vop::{Output, Vop};
@@ -159,18 +162,95 @@ impl<R: RegisterIo> Rk3568Hdmi<R> {
     }
 }
 
+const RK3568_GRF_VO_CON2: usize = 0x0368;
+const RK3568_DSI_0_LANE_CONTROLS: u32 = 0x1f << 11 | 0xf << 4 | 1 << 2 | 1 << 0;
+
+/// The RK3566's or RK3568's built-in DSI panel: DSI host 0, its Innosilicon D-PHY, the clocks
+/// and GRF, what the device tree says powers the panel, and its mode, lanes and commands (from
+/// its `panel-timing`, or from the panel EggOS knows by its `compatible`).
+#[derive(Debug)]
+pub struct Rk3568Panel<R: RegisterIo> {
+    pub host: R,
+    pub phy: InnoDsiDphy<R>,
+    pub clocks: Rk3568Clocks<R>,
+    pub grf: R,
+    pub power: PanelPower,
+    pub timing: Option<crate::edid::Timing>,
+    pub dsi_lanes: u32,
+    pub known: Option<&'static KnownPanel>,
+}
+
+impl<R: RegisterIo> Rk3568Panel<R> {
+    /// The panel's mode, when the device tree or the known panel gives one.
+    pub fn timing(&self) -> Option<crate::edid::Timing> {
+        self.timing.or(self.known.map(|panel| panel.timing))
+    }
+
+    /// Powers the panel up, wakes it with its commands and shows the frame at `address`
+    /// (rows `stride` bytes apart) on it at `timing` through video port 0 of `vop`, then lights
+    /// its backlight.
+    pub fn light<V: RegisterIo, M: RegisterIo>(
+        &self,
+        vop: &mut Vop2<V>,
+        timing: &crate::edid::Timing,
+        (address, stride): (u64, u32),
+        hardware: &mut PanelHardware<'_, M>,
+    ) -> Result<(), &'static str> {
+        let lanes = self.known.map_or(self.dsi_lanes, |panel| panel.lanes);
+        let clock = lane_clock(timing.clock_khz, lanes)
+            .ok_or("the panel's lane rate is out of the D-PHY's reach")?;
+        let phy_setting = inno_dsi_dphy::pll_setting(u64::from(clock.mbps) * 1_000_000)
+            .ok_or("the D-PHY's PLL does not reach the lane rate")?;
+        let pixel = rockchip_cru::pll_setting(u64::from(timing.clock_khz) * 1000)
+            .ok_or("the pixel clock is out of the HDMI PLL's reach")?;
+        self.clocks.ungate_dsi_0();
+        if !hardware.power_panel(&self.power) {
+            return Err("the panel's supplies did not come up");
+        }
+        if !self.clocks.set_hdmi_pll(&pixel, &mut *hardware.keep_waiting) {
+            return Err("the HDMI PLL did not lock");
+        }
+        self.clocks.take_display_clock_from_hdmi_pll(0);
+        self.grf
+            .write32(RK3568_GRF_VO_CON2, RK3568_DSI_0_LANE_CONTROLS << 16);
+        self.phy.power_on(&phy_setting, &mut *hardware.pause);
+        vop.set_dsi_mode(timing, address, stride);
+        let host = DwMipiDsi::with_external_phy(&self.host);
+        if !host.prepare(timing, lanes, clock, &mut *hardware.keep_waiting) {
+            return Err("the DSI PHY did not lock");
+        }
+        let steps = self.known.map_or(&[][..], |panel| panel.steps);
+        if !host.run(steps, &mut *hardware.keep_waiting, &mut *hardware.pause) {
+            return Err("the panel did not take its commands");
+        }
+        host.start_video(self.known.is_none_or(|panel| panel.burst));
+        if let Some(backlight) = self.power.backlight.as_ref() {
+            hardware.light_backlight(backlight);
+        }
+        Ok(())
+    }
+}
+
 const GRF_SOC_CON22: usize = 0x6258;
 const EDP_FROM_LITTLE_VOP: u32 = 1 << 5;
 const DSI_FROM_LITTLE_VOP: u32 = 1 << 0;
 const DSI_LINE_CONTROLS: u32 = 0xffff;
 const MAX_LINK_RATE: u32 = 0x001;
-const DEFAULT_DSI_LANES: u32 = 4;
 
-/// How a prepared panel is driven: its eDP link, or its DSI lanes and lane clock.
+/// How a prepared panel is driven: its eDP link, or its DSI lanes and lane clock with the
+/// commands that wake it and whether it takes burst video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelLink {
-    Edp { rate: u8, lanes: u8 },
-    Dsi { lanes: u32, clock: LaneClock },
+    Edp {
+        rate: u8,
+        lanes: u8,
+    },
+    Dsi {
+        lanes: u32,
+        clock: LaneClock,
+        steps: &'static [Step],
+        burst: bool,
+    },
 }
 
 /// A built-in panel and what drives it: its encoder (the eDP transmitter or the first DSI
@@ -184,11 +264,13 @@ pub struct RockchipPanel<R: RegisterIo> {
     pub power: PanelPower,
     pub timing: Option<crate::edid::Timing>,
     pub force_hpd: bool,
+    pub dsi_lanes: u32,
+    pub known: Option<&'static KnownPanel>,
 }
 
 impl<R: RegisterIo> RockchipPanel<R> {
-    /// Powers the panel up and finds its timing and link: from its EDID over eDP, or from its
-    /// `panel-timing` over DSI.
+    /// Powers the panel up and finds its timing and link: from its EDID over eDP, or over DSI
+    /// from its `panel-timing` or, for a panel EggOS knows, its own mode, lanes and commands.
     pub fn prepare<M: RegisterIo>(
         &self,
         hardware: &mut PanelHardware<'_, M>,
@@ -201,11 +283,14 @@ impl<R: RegisterIo> RockchipPanel<R> {
             return None;
         }
         if self.dsi {
-            let timing = self.timing?;
-            let clock = lane_clock(timing.clock_khz, DEFAULT_DSI_LANES)?;
+            let timing = self.timing.or(self.known.map(|panel| panel.timing))?;
+            let lanes = self.known.map_or(self.dsi_lanes, |panel| panel.lanes);
+            let clock = lane_clock(timing.clock_khz, lanes)?;
             let link = PanelLink::Dsi {
-                lanes: DEFAULT_DSI_LANES,
+                lanes,
                 clock,
+                steps: self.known.map_or(&[][..], |panel| panel.steps),
+                burst: self.known.is_none_or(|panel| panel.burst),
             };
             return Some((timing, link));
         }
@@ -295,7 +380,12 @@ impl<R: RegisterIo> RockchipPanel<R> {
                     return Err("the eDP stream did not start");
                 }
             }
-            PanelLink::Dsi { lanes, clock } => {
+            PanelLink::Dsi {
+                lanes,
+                clock,
+                steps,
+                burst,
+            } => {
                 let select = match little {
                     true => DSI_FROM_LITTLE_VOP,
                     false => 0,
@@ -306,9 +396,13 @@ impl<R: RegisterIo> RockchipPanel<R> {
                     .write32(GRF_SOC_CON22, DSI_LINE_CONTROLS << 16);
                 vop.set_mode(timing, Output::Mipi, address, stride);
                 let host = DwMipiDsi::new(&self.encoder);
-                if !host.set_mode(timing, lanes, clock, &mut *hardware.keep_waiting) {
+                if !host.prepare(timing, lanes, clock, &mut *hardware.keep_waiting) {
                     return Err("the DSI PHY did not lock");
                 }
+                if !host.run(steps, &mut *hardware.keep_waiting, &mut *hardware.pause) {
+                    return Err("the panel did not take its commands");
+                }
+                host.start_video(burst);
             }
         }
         if let Some(backlight) = self.power.backlight.as_ref() {

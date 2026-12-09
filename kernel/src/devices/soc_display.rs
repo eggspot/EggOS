@@ -32,9 +32,11 @@ use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
 use eggos_drivers::gpu::allwinner_hdmi_phy;
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::analogix_dp;
+use eggos_drivers::gpu::dsi_panels;
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::dw_mipi_dsi;
+use eggos_drivers::gpu::inno_dsi_dphy::InnoDsiDphy;
 use eggos_drivers::gpu::panel;
 use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
 use eggos_drivers::gpu::qualcomm_display::{Msm8916Dsi, Msm8996Hdmi};
@@ -54,7 +56,7 @@ use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::qualcomm_qmp_dp::{self, QmpDpPhy};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
 use eggos_drivers::gpu::rockchip_display::{
-    self, Rk3568Hdmi, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
+    self, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
 };
 use eggos_drivers::gpu::rockchip_hdptx::{self, HdptxPhy};
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
@@ -332,6 +334,10 @@ fn light_rockchip_panel(
         power,
         timing: panel::panel_timing(&tree, panel_node),
         force_hpd: device_tree::has(&tree, encoder_node, b"force-hpd"),
+        dsi_lanes: panel::dsi_lanes(&tree, encoder_node),
+        known: tree
+            .property(panel_node, b"compatible")
+            .and_then(|list| list.split(|&byte| byte == 0).find_map(dsi_panels::known)),
     };
     let mut map = |node: usize| {
         mapped
@@ -1141,6 +1147,82 @@ fn light_rk3568_hdmi(
     })())
 }
 
+fn light_rk3568_panel(
+    probe: &mut dyn Probe,
+    vop: &mut Vop2<Mmio>,
+    firmware_lit: bool,
+) -> Option<Result<(u32, u32, u32, [Buffer; 2]), ProbeError>> {
+    if firmware_lit {
+        return None;
+    }
+    let blob = probe.device_tree()?;
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let host_node = tree.compatible(dw_mipi_dsi::RK3568_COMPATIBLE)?;
+    let panel_node = panel::panel_of(&tree, host_node)?;
+    if PANEL_TAKEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    let power = rockchip_panel::panel_power(&tree, panel_node);
+    let mapped: alloc::vec::Vec<(usize, Mmio)> = power
+        .register_nodes(&tree)
+        .into_iter()
+        .filter_map(|node| Some((node, map_node(probe, &tree, node)?)))
+        .collect();
+    let phy_node = device_tree::follow(&tree, host_node, b"phys")?;
+    let panel = Rk3568Panel {
+        host: map_node(probe, &tree, host_node)?,
+        phy: InnoDsiDphy {
+            regs: map_node(probe, &tree, phy_node)?,
+        },
+        clocks: Rk3568Clocks {
+            cru: mapped_node(probe, blob, rockchip_cru::RK3568_COMPATIBLE)?,
+            pmu_cru: mapped_node(probe, blob, rockchip_cru::RK3568_PMU_COMPATIBLE)?,
+        },
+        grf: mapped_node(probe, blob, rockchip_display::RK3568_GRF_COMPATIBLE)?,
+        power,
+        timing: panel::panel_timing(&tree, panel_node),
+        dsi_lanes: panel::dsi_lanes(&tree, host_node),
+        known: tree
+            .property(panel_node, b"compatible")
+            .and_then(|list| list.split(|&byte| byte == 0).find_map(dsi_panels::known)),
+    };
+    let Some(timing) = panel.timing() else {
+        PANEL_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+        return None;
+    };
+    let mut map = |node: usize| {
+        mapped
+            .iter()
+            .find(|(mapped_node, _)| *mapped_node == node)
+            .map(|(_, regs)| regs)
+    };
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    let lit = (|| -> Result<(u32, u32, u32, [Buffer; 2]), ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, true)?,
+            own_buffer(probe, bytes, true)?,
+        ];
+        let mut deadline = probe.deadline(PANEL_MS);
+        let mut keep_waiting = || deadline.keep_waiting();
+        let mut pause = |microseconds| pause_on(&*probe, microseconds);
+        let mut hardware = PanelHardware {
+            tree: &tree,
+            map: &mut map,
+            pause: &mut pause,
+            keep_waiting: &mut keep_waiting,
+        };
+        panel
+            .light(vop, &timing, (buffers[0].address, stride), &mut hardware)
+            .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers))
+    })();
+    if lit.is_err() {
+        PANEL_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+    }
+    Some(lit)
+}
+
 fn rk3588_hdmi(probe: &mut dyn Probe) -> Option<Rk3588Hdmi<Mmio>> {
     let tree = probe.device_tree()?;
     Some(Rk3588Hdmi {
@@ -1198,7 +1280,8 @@ fn probe_rockchip_vop2(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         .filter(|region| region.physical() + CURSOR_BYTES as u64 <= FOUR_GIGABYTES);
     let lit = vop.take_lit_window();
     let lighted = match chip {
-        Chip::Rk3568 => light_rk3568_hdmi(probe, &mut vop, lit.is_some()),
+        Chip::Rk3568 => light_rk3568_hdmi(probe, &mut vop, lit.is_some())
+            .or_else(|| light_rk3568_panel(probe, &mut vop, lit.is_some())),
         Chip::Rk3588 => light_rk3588_hdmi(probe, &mut vop, lit.is_some()),
     };
     if let Some(lighted) = lighted {

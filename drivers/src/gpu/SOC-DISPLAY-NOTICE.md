@@ -1,4 +1,4 @@
-# Notices for the display controllers beside Arm Mali GPUs (`drivers/src/gpu/rockchip_*.rs`, `allwinner_*.rs`, `dw_hdmi.rs`)
+# Notices for the display controllers beside Arm Mali GPUs (`drivers/src/gpu/rockchip_*.rs`, `allwinner_*.rs`, `dw_hdmi.rs`, DSI panels)
 
 The RK3399 VOP's window registers, frame-address register, configuration-done register and
 frame-start interrupt (`rockchip_vop.rs`, D548) are taken from FreeBSD's `rk_vop.c`,
@@ -45,6 +45,15 @@ the RK3588 TRM and Linux v6.13's `drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c` 
 `drivers/phy/rockchip/phy-rockchip-samsung-hdptx.c` and `drivers/clk/rockchip/clk-rk3588.c`
 and `rst-rk3588.c` (GPL-2.0). The HDPTX PHY's register sequences and its known rates' PLL
 settings are the hardware's register values.
+DSI panels that need commands (#227: command mode in `dw_mipi_dsi.rs`, `inno_dsi_dphy.rs`,
+`dsi_panels.rs`, `mipi_dsi.rs`, the RK3568 DSI parts of `rockchip_cru.rs`, `rockchip_vop2.rs`
+and `rockchip_display.rs`) were learned the same way from Linux's
+`drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c`, `drivers/gpu/drm/rockchip/dw-mipi-dsi-rockchip.c`
+and `rockchip_drm_vop2.c`, `drivers/phy/rockchip/phy-rockchip-inno-dsidphy.c`,
+`drivers/clk/rockchip/clk-rk3568.c`, `drivers/gpu/drm/drm_mipi_dsi.c` and the panel drivers
+`panel-boe-th101mb31ig002-28a.c` and `panel-himax-hx8394.c` (GPL-2.0). The panels' modes and
+power-on sequences are the panel controllers' register values, and the D-PHY's timing table the
+hardware's.
 
 ## Rockchip VOP
 
