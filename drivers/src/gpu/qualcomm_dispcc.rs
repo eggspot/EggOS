@@ -7,7 +7,8 @@
 //! takes is a source number that differs by controller. A root clock generator takes its source
 //! and divider (and M, N and D) then applies them on `UPDATE`, which clears once done; a branch
 //! clock is switched on in its control register and reports itself running by clearing
-//! `CLOCK_OFF`.
+//! `CLOCK_OFF`. DSI host 0's byte and pixel clocks come straight from its DSI PHY's PLL, its
+//! byte interface clock at half the byte clock, and its escape clock from the crystal (#226).
 
 use crate::io::RegisterIo;
 
@@ -211,30 +212,45 @@ pub struct DisplayClocks<R: RegisterIo> {
     pub places: DpClocks,
 }
 
-impl<R: RegisterIo> DisplayClocks<R> {
-    fn wait(&self, done: &dyn Fn(&R) -> bool, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
-        loop {
-            if done(&self.regs) {
-                return true;
-            }
-            if !keep_waiting() {
-                return false;
-            }
-            core::hint::spin_loop();
+fn wait<R: RegisterIo>(
+    regs: &R,
+    done: &dyn Fn(&R) -> bool,
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> bool {
+    loop {
+        if done(regs) {
+            return true;
         }
+        if !keep_waiting() {
+            return false;
+        }
+        core::hint::spin_loop();
     }
+}
 
+fn apply<R: RegisterIo>(regs: &R, root: usize, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+    let command = regs.read32(root);
+    regs.write32(root, command | ROOT_UPDATE | ROOT_ENABLED);
+    wait(regs, &|regs| regs.read32(root) & ROOT_UPDATE == 0, keep_waiting)
+}
+
+fn branch<R: RegisterIo>(
+    regs: &R,
+    register: usize,
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> bool {
+    let value = regs.read32(register);
+    regs.write32(register, value | BRANCH_ENABLED);
+    wait(regs, &|regs| regs.read32(register) & CLOCK_OFF == 0, keep_waiting)
+}
+
+impl<R: RegisterIo> DisplayClocks<R> {
     fn apply(&self, root: usize, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
-        let command = self.regs.read32(root);
-        self.regs
-            .write32(root, command | ROOT_UPDATE | ROOT_ENABLED);
-        self.wait(&|regs| regs.read32(root) & ROOT_UPDATE == 0, keep_waiting)
+        apply(&self.regs, root, keep_waiting)
     }
 
     fn branch(&self, register: usize, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
-        let value = self.regs.read32(register);
-        self.regs.write32(register, value | BRANCH_ENABLED);
-        self.wait(&|regs| regs.read32(register) & CLOCK_OFF == 0, keep_waiting)
+        branch(&self.regs, register, keep_waiting)
     }
 
     /// Runs the AUX clock from the crystal, so AUX transactions reach the sink.
@@ -278,6 +294,101 @@ impl<R: RegisterIo> DisplayClocks<R> {
     }
 }
 
+/// Where one chip keeps DSI host 0's byte, byte interface, pixel and escape clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DsiClockPlaces {
+    byte_root: usize,
+    byte_interface_divider: usize,
+    pixel_root: usize,
+    escape_root: usize,
+    byte: usize,
+    byte_interface: usize,
+    pixel: usize,
+    escape: usize,
+}
+
+const SDM845_DSI: DsiClockPlaces = DsiClockPlaces {
+    byte_root: 0x20d0,
+    byte_interface_divider: 0x20e8,
+    pixel_root: 0x2058,
+    escape_root: 0x2108,
+    byte: 0x2028,
+    byte_interface: 0x202c,
+    pixel: 0x2004,
+    escape: 0x2038,
+};
+
+const SC7180_DSI: DsiClockPlaces = DsiClockPlaces {
+    byte_root: 0x2110,
+    byte_interface_divider: 0x2128,
+    pixel_root: 0x2098,
+    escape_root: 0x2148,
+    byte: 0x2028,
+    byte_interface: 0x202c,
+    pixel: 0x2004,
+    escape: 0x2038,
+};
+
+const SC7280_DSI: DsiClockPlaces = DsiClockPlaces {
+    byte_root: 0x10d8,
+    byte_interface_divider: 0x10f0,
+    pixel_root: 0x1078,
+    escape_root: 0x10f4,
+    byte: 0x1030,
+    byte_interface: 0x1034,
+    pixel: 0x1010,
+    escape: 0x1038,
+};
+
+const FROM_DSI_PHY: u32 = 1;
+const HALVED: u32 = 1;
+
+impl DsiClockPlaces {
+    /// The DSI 0 clocks of the display clock controller with `compatible`.
+    pub fn of(compatible: &[u8]) -> Option<Self> {
+        match compatible {
+            b"qcom,sdm845-dispcc" => Some(SDM845_DSI),
+            b"qcom,sc7180-dispcc" | b"qcom,sm8150-dispcc" | b"qcom,sm8250-dispcc" => {
+                Some(SC7180_DSI)
+            }
+            b"qcom,sc7280-dispcc" => Some(SC7280_DSI),
+            _ => None,
+        }
+    }
+}
+
+/// DSI host 0's clocks, through the controller's registers in `regs`.
+#[derive(Debug)]
+pub struct DsiClocks<R: RegisterIo> {
+    pub regs: R,
+    pub places: DsiClockPlaces,
+}
+
+impl<R: RegisterIo> DsiClocks<R> {
+    /// Runs the escape clock from the crystal, the byte and pixel clocks straight from the DSI
+    /// PHY's PLL (which must run) and the byte interface clock at half the byte clock: whether
+    /// every clock came up before `keep_waiting` gave up.
+    pub fn start(&self, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        let places = self.places;
+        for (root, source) in [
+            (places.escape_root, 0),
+            (places.byte_root, FROM_DSI_PHY),
+            (places.pixel_root, FROM_DSI_PHY),
+        ] {
+            self.regs
+                .write32(root + ROOT_CONFIGURATION, source << SOURCE_SHIFT);
+            if !apply(&self.regs, root, keep_waiting) {
+                return false;
+            }
+        }
+        self.regs
+            .write32(places.byte_interface_divider, HALVED);
+        [places.byte, places.byte_interface, places.pixel, places.escape]
+            .into_iter()
+            .all(|clock| branch(&self.regs, clock, keep_waiting))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +421,21 @@ mod tests {
         assert!(writes.contains(&(0x81d8 + ROOT_CONFIGURATION, 4 << 8 | DUAL_EDGE)));
         assert_eq!(DpClocks::of(b"qcom,sc7180-dispcc", 1), None);
         assert_eq!(DpClocks::of(b"qcom,sm8250-dispcc", 0), Some(SC7180_DP));
+    }
+
+    #[test]
+    fn dsi_0_takes_its_byte_and_pixel_clocks_from_the_phy() {
+        let clocks = DsiClocks {
+            regs: FakeRegs::default(),
+            places: DsiClockPlaces::of(b"qcom,sc7180-dispcc").unwrap(),
+        };
+        assert!(clocks.start(&mut || false));
+        let writes = clocks.regs.writes();
+        assert!(writes.contains(&(0x2110 + ROOT_CONFIGURATION, 1 << 8)));
+        assert!(writes.contains(&(0x2098 + ROOT_CONFIGURATION, 1 << 8)));
+        assert!(writes.contains(&(0x2148 + ROOT_CONFIGURATION, 0)));
+        assert!(writes.contains(&(0x2128, 1)));
+        assert!(writes.contains(&(0x2004, BRANCH_ENABLED)));
+        assert_eq!(DsiClockPlaces::of(b"qcom,x1e80100-dispcc"), None);
     }
 }

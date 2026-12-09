@@ -136,7 +136,8 @@ impl<R: RegisterIo> Msm8916Dsi<R> {
             return Err("the DSI clocks did not start");
         }
         self.phy.enable(&lane_timings);
-        self.host.start_video(timing, lanes, &lane_timings);
+        let clock_lead_trail = (lane_timings.clock_pre, lane_timings.clock_post);
+        self.host.start_video(timing, lanes, clock_lead_trail);
         let scanout = mdp
             .set_mode(DSI_INTERFACE, timing, address, stride)
             .ok_or("the MDP5 does not reach the mode")?;

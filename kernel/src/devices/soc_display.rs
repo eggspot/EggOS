@@ -24,6 +24,7 @@ use crate::display::flipping::{Buffer, FlipEngine, install_flipping, own_buffer}
 use eggos_drivers::desktop::CURSOR_SIDE;
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::dma::DmaMemory;
+use eggos_drivers::gpio::qualcomm as tlmm;
 use eggos_drivers::gpu::adv7533;
 use eggos_drivers::gpu::allwinner_ccu::{self, Ccu, DisplayEngineClocks};
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
@@ -34,12 +35,17 @@ use eggos_drivers::gpu::analogix_dp;
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::dw_mipi_dsi;
-use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks};
+use eggos_drivers::gpu::panel;
+use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
 use eggos_drivers::gpu::qualcomm_display::{Msm8916Dsi, Msm8996Hdmi};
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
-use eggos_drivers::gpu::qualcomm_dsi::{self, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
+use eggos_drivers::gpu::qualcomm_dsi::{
+    self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks,
+};
+use eggos_drivers::gpu::qualcomm_dsi_output::{DsiPanelOutput, PanelLine};
+use eggos_drivers::gpu::qualcomm_dsi_phy::{self, DsiPhy};
 use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
@@ -308,7 +314,7 @@ fn light_rockchip_panel(
             tree.compatible(dw_mipi_dsi::RK3399_COMPATIBLE)
                 .map(|node| (node, true))
         })?;
-    let panel_node = rockchip_display::panel_of(&tree, encoder_node)?;
+    let panel_node = panel::panel_of(&tree, encoder_node)?;
     if PANEL_TAKEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
         return None;
     }
@@ -324,7 +330,7 @@ fn light_rockchip_panel(
         cru: Cru::new(mapped_node(probe, blob, rockchip_cru::COMPATIBLE)?),
         grf: mapped_node(probe, blob, rockchip_display::GRF_COMPATIBLE)?,
         power,
-        timing: rockchip_display::panel_timing(&tree, panel_node),
+        timing: panel::panel_timing(&tree, panel_node),
         force_hpd: device_tree::has(&tree, encoder_node, b"force-hpd"),
     };
     let mut map = |node: usize| {
@@ -878,6 +884,140 @@ fn light_qualcomm_dp(
         })
 }
 
+const DSI_COMMAND_BYTES: usize = 4096;
+
+fn map_entry(probe: &mut dyn Probe, node: fdt::Node<'_>, index: usize) -> Option<Mmio> {
+    let (start, length) = node.reg_entries().nth(index)?;
+    let virt = probe
+        .map_window(PhysicalRange::from_start_length(start, length))
+        .ok()?;
+    // SAFETY: `map_window` mapped this register block as device memory for good.
+    Some(unsafe { Mmio::new(virt, length as usize) })
+}
+
+fn panel_line(
+    probe: &mut dyn Probe,
+    tree: &fdt::Fdt<'_>,
+    panel: usize,
+    name: &[u8],
+) -> Option<PanelLine<Mmio>> {
+    let line = device_tree::gpio(tree, panel, name)?;
+    let compatible = tree
+        .property(line.bank, b"compatible")?
+        .split(|&byte| byte == 0)
+        .find(|compatible| tlmm::COMPATIBLE.contains(compatible))?;
+    let place = tlmm::pin_place(compatible, line.pin)?;
+    let window = match place.tile {
+        None => 0,
+        Some(tile) => tree
+            .property(line.bank, b"reg-names")?
+            .split(|&byte| byte == 0)
+            .position(|name| name == tile.name())?,
+    };
+    let node = tree.nodes().map_while(Result::ok).nth(line.bank)?;
+    Some(PanelLine {
+        regs: map_entry(probe, node, window)?,
+        offset: place.offset,
+        active_low: line.active_low,
+    })
+}
+
+fn dsi_panel_output(
+    probe: &mut dyn Probe,
+    blob: &'static [u8],
+    dpu_start: u64,
+) -> Option<DsiPanelOutput<Mmio>> {
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let (host_ordinal, host_node) = tree
+        .nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .find(|(_, node)| {
+            let ours = node
+                .reg_entries()
+                .next()
+                .is_some_and(|(start, _)| start & SUBSYSTEM_WINDOW == dpu_start & SUBSYSTEM_WINDOW);
+            node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+        })?;
+    let panel = panel::panel_of(&tree, host_ordinal)?;
+    let timing = panel::panel_timing(&tree, panel)?;
+    let phy_ordinal = device_tree::follow(&tree, host_ordinal, b"phys")?;
+    let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
+    let version = phy_node
+        .compatible_strings()
+        .find_map(qualcomm_dsi_phy::Version::of_compatible)?;
+    let [phy, lanes, pll] = node_entries::<3>(probe, phy_node)?;
+    let clock_controller = device_tree::follow(&tree, host_ordinal, b"clocks")?;
+    let places = tree
+        .property(clock_controller, b"compatible")?
+        .split(|&byte| byte == 0)
+        .find_map(DsiClockPlaces::of)?;
+    Some(DsiPanelOutput {
+        host: DsiHost {
+            regs: map_entry(probe, host_node, 0)?,
+        },
+        phy: DsiPhy {
+            phy,
+            lanes,
+            pll,
+            version,
+        },
+        clocks: DsiClocks {
+            regs: map_node(probe, &tree, clock_controller)?,
+            places,
+        },
+        timing,
+        lanes: panel::dsi_lanes(&tree, host_ordinal),
+        enable: panel_line(probe, &tree, panel, b"enable-gpios"),
+        reset: panel_line(probe, &tree, panel, b"reset-gpios"),
+    })
+}
+
+fn light_dsi_panel(
+    probe: &mut dyn Probe,
+    dpu: &Dpu<Mmio>,
+    dpu_start: u64,
+) -> Option<Result<DpuLit, ProbeError>> {
+    let blob = probe.device_tree()?;
+    let output = dsi_panel_output(probe, blob, dpu_start).filter(DsiPanelOutput::reachable)?;
+    let commands = DmaRegion::allocate(DSI_COMMAND_BYTES)
+        .ok()
+        .filter(|region| region.physical() + DSI_COMMAND_BYTES as u64 <= FOUR_GIGABYTES)?;
+    let timing = output.timing;
+    let stride = timing.width * 4;
+    let bytes = u64::from(stride) * u64::from(timing.height);
+    Some((|| -> Result<DpuLit, ProbeError> {
+        let buffers = [
+            own_buffer(probe, bytes, true)?,
+            own_buffer(probe, bytes, true)?,
+        ];
+        // SAFETY: the region is this function's own, `DSI_COMMAND_BYTES` long and direct-mapped.
+        let memory =
+            unsafe { core::slice::from_raw_parts_mut(commands.as_mut_ptr(), DSI_COMMAND_BYTES) };
+        let mut write_back = |written: &[u8]| {
+            // SAFETY: `written` lies in the command region, which this function owns.
+            unsafe { eggos_hal::cache::write_back_for_device(written.as_ptr(), written.len()) }
+        };
+        let mut buffer = CommandBuffer {
+            bytes: memory,
+            address: commands.physical(),
+            write_back: &mut write_back,
+        };
+        let mut deadline = probe.deadline(PANEL_MS);
+        let scanout = output
+            .light(
+                dpu,
+                qualcomm_dpu::FIRST_ROUTE,
+                (buffers[0].address, stride),
+                &mut buffer,
+                &mut || deadline.keep_waiting(),
+                &mut |microseconds| pause_on(&*probe, microseconds),
+            )
+            .map_err(ProbeError::Refused)?;
+        Ok((timing.width, timing.height, stride, buffers, scanout))
+    })())
+}
+
 fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let generation = Generation::of_compatible(first_compatible(probe, id))
         .ok_or(ProbeError::Refused("not a DPU this driver knows"))?;
@@ -887,9 +1027,12 @@ fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeEr
         .and_then(|node| node.regions().next())
         .map_or(0, |region| region.start);
     let dpu = Dpu::new(registers(probe, id)?, generation);
-    if dpu.lit_pipe().is_none()
-        && let Some(lit) = light_qualcomm_dp(probe, &dpu, dpu_start)
-    {
+    let lighted = match dpu.lit_pipe() {
+        Some(_) => None,
+        None => light_qualcomm_dp(probe, &dpu, dpu_start)
+            .or_else(|| light_dsi_panel(probe, &dpu, dpu_start)),
+    };
+    if let Some(lit) = lighted {
         let (width, height, stride, buffers, scanout) = lit?;
         return install_flipping(DpuEngine { dpu, scanout }, (width, height, stride), buffers);
     }

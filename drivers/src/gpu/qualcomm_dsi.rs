@@ -6,6 +6,7 @@
 //! clock. The D-PHY's lane timings are placed between the MIPI D-PHY limits, in bit periods. The
 //! 6G host's registers sit four bytes above their older place.
 
+use super::mipi_dsi::{Packet, Step};
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` strings of the 6G DSI host and the MSM8916's 28 nm PHY.
@@ -21,6 +22,7 @@ const HOST_SHIFT: usize = 4;
 const CONTROL: usize = 0x000;
 const ENABLED: u32 = 1 << 0;
 const VIDEO_MODE: u32 = 1 << 1;
+const COMMAND_MODE: u32 = 1 << 2;
 const LANE_0: u32 = 1 << 4;
 const CLOCK_LANE: u32 = 1 << 8;
 const VIDEO_CONFIG_0: usize = 0x00c;
@@ -36,7 +38,16 @@ const ACTIVE_VSYNC_H: usize = 0x030;
 const ACTIVE_VSYNC_V: usize = 0x034;
 const COMMAND_DMA: usize = 0x038;
 const DMA_FROM_FRAME_LOW_POWER: u32 = 1 << 28 | 1 << 26;
+const DMA_BASE: usize = 0x044;
+const DMA_LENGTH: usize = 0x048;
 const TRIGGER: usize = 0x080;
+const TRIGGER_DMA: usize = 0x08c;
+const INTERRUPTS: usize = 0x10c;
+const DMA_DONE: u32 = 1 << 0;
+const DMA_DONE_ENABLED: u32 = 1 << 1;
+const LAST_PACKET: u8 = 1 << 7;
+const LONG_PACKET: u8 = 1 << 6;
+const PACKET_HEADER_BYTES: usize = 4;
 const SOFTWARE_DMA_TRIGGER: u32 = 4;
 const TEAR_EFFECT: u32 = 1 << 31;
 const LANE_CONTROL: usize = 0x0a8;
@@ -239,6 +250,28 @@ pub struct DsiHost<R: RegisterIo> {
     pub regs: R,
 }
 
+/// Memory the host reads command packets from: the CPU's view of it, its bus address (below
+/// 4 GiB), and `write_back`, which makes the CPU's writes visible to the host.
+pub struct CommandBuffer<'a> {
+    pub bytes: &'a mut [u8],
+    pub address: u64,
+    pub write_back: &'a mut dyn FnMut(&[u8]),
+}
+
+impl core::fmt::Debug for CommandBuffer<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("CommandBuffer")
+            .field("address", &self.address)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+fn lanes_enabled(lanes: u32) -> u32 {
+    (LANE_0 << lanes.clamp(1, 4)) - LANE_0
+}
+
 impl<R: RegisterIo> DsiHost<R> {
     fn write(&self, register: usize, value: u32) {
         self.regs.write32(HOST_SHIFT + register, value);
@@ -257,13 +290,87 @@ impl<R: RegisterIo> DsiHost<R> {
         self.write(RESET, 0);
     }
 
+    /// Readies the host to send commands from memory in low power on `lanes` lanes.
+    pub fn enable_commands(&self, lanes: u32) {
+        self.write(COMMAND_DMA, DMA_FROM_FRAME_LOW_POWER);
+        self.write(TRIGGER, TEAR_EFFECT | SOFTWARE_DMA_TRIGGER);
+        let interrupts = self.read(INTERRUPTS);
+        self.write(INTERRUPTS, interrupts | DMA_DONE_ENABLED | DMA_DONE);
+        self.write(
+            CONTROL,
+            CLOCK_LANE | lanes_enabled(lanes) | COMMAND_MODE | ENABLED,
+        );
+    }
+
+    /// Sends `packet` through `buffer`: whether the host finished it before `keep_waiting`
+    /// gave up.
+    pub fn send(
+        &self,
+        packet: &Packet<'_>,
+        buffer: &mut CommandBuffer<'_>,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let length = PACKET_HEADER_BYTES + packet.payload.len();
+        let padded = length.next_multiple_of(4);
+        let Some(bytes) = buffer.bytes.get_mut(..padded) else {
+            return false;
+        };
+        let mut flags = LAST_PACKET;
+        if packet.is_long() {
+            flags |= LONG_PACKET;
+        }
+        bytes[..PACKET_HEADER_BYTES].copy_from_slice(&[
+            packet.header[0],
+            packet.header[1],
+            packet.data_type,
+            flags,
+        ]);
+        bytes[PACKET_HEADER_BYTES..length].copy_from_slice(packet.payload);
+        bytes[length..].fill(0xff);
+        (buffer.write_back)(bytes);
+        self.write(DMA_BASE, buffer.address as u32);
+        self.write(DMA_LENGTH, padded as u32);
+        self.write(TRIGGER_DMA, 1);
+        loop {
+            let interrupts = self.read(INTERRUPTS);
+            if interrupts & DMA_DONE != 0 {
+                self.write(INTERRUPTS, interrupts);
+                return true;
+            }
+            if !keep_waiting() {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Runs a panel's power-on `steps`: whether every write went out. `pause` waits the
+    /// microseconds it is given.
+    pub fn run(
+        &self,
+        steps: &[Step],
+        buffer: &mut CommandBuffer<'_>,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        steps.iter().all(|step| match *step {
+            Step::Write(bytes) => super::mipi_dsi::dcs_write(bytes)
+                .is_some_and(|packet| self.send(&packet, buffer, keep_waiting)),
+            Step::Pause(milliseconds) => {
+                pause(milliseconds * 1000);
+                true
+            }
+        })
+    }
+
     /// Sends `timing` in video mode on `lanes` lanes, sync pulses on, no end-of-transmission
-    /// packets, with the clock lane in high speed throughout.
+    /// packets, with the clock lane in high speed throughout and the clock lane's lead and
+    /// trail `(clock_pre, clock_post)` in byte clocks.
     pub fn start_video(
         &self,
         timing: &crate::edid::Timing,
         lanes: u32,
-        lane_timings: &LaneTimings,
+        (clock_pre, clock_post): (u32, u32),
     ) {
         let h_total = timing.width + timing.horizontal_blank;
         let v_total = timing.height + timing.vertical_blank;
@@ -286,7 +393,7 @@ impl<R: RegisterIo> DsiHost<R> {
             (TRIGGER, TEAR_EFFECT | SOFTWARE_DMA_TRIGGER),
             (
                 CLOCK_TIMING,
-                (lane_timings.clock_post & 0x3f) << 8 | lane_timings.clock_pre & 0x3f,
+                (clock_post & 0x3f) << 8 | clock_pre & 0x3f,
             ),
             (END_OF_TRANSMISSION, 0),
             (ERROR_MASK, ERRORS_MASKED),
@@ -296,12 +403,11 @@ impl<R: RegisterIo> DsiHost<R> {
         for (register, value) in writes {
             self.write(register, value);
         }
-        let lanes_enabled = (LANE_0 << lanes.clamp(1, 4)) - LANE_0;
         let lane_control = self.read(LANE_CONTROL) & !HIGH_SPEED_FROM_PHY;
         self.write(LANE_CONTROL, lane_control | CLOCK_LANE_HIGH_SPEED);
         self.write(
             CONTROL,
-            CLOCK_LANE | lanes_enabled | VIDEO_MODE | ENABLED,
+            CLOCK_LANE | lanes_enabled(lanes) | VIDEO_MODE | ENABLED,
         );
     }
 }
@@ -561,7 +667,8 @@ mod tests {
             horizontal_sync_positive: true,
             vertical_sync_positive: true,
         };
-        host.start_video(&timing, 4, &lane_timings(445_500_000));
+        let timings = lane_timings(445_500_000);
+        host.start_video(&timing, 4, (timings.clock_pre, timings.clock_post));
         let writes = host.regs.writes();
         assert!(writes.contains(&(4 + TOTAL, 749 << 16 | 1649)));
         assert!(writes.contains(&(4 + ACTIVE_H, 1540 << 16 | 260)));
@@ -569,5 +676,29 @@ mod tests {
             writes.last(),
             Some(&(4 + CONTROL, CLOCK_LANE | 0xf << 4 | VIDEO_MODE | ENABLED))
         );
+    }
+
+    #[test]
+    fn a_dcs_write_goes_out_as_a_last_short_packet_padded_to_a_word() {
+        let host = DsiHost {
+            regs: FakeRegs::default(),
+        };
+        host.regs.script_reads(4 + INTERRUPTS, &[DMA_DONE]);
+        let mut memory = [0u8; 16];
+        let mut written = 0;
+        let mut write_back = |bytes: &[u8]| written = bytes.len();
+        let mut buffer = CommandBuffer {
+            bytes: &mut memory,
+            address: 0x8000_0000,
+            write_back: &mut write_back,
+        };
+        let packet = super::super::mipi_dsi::dcs_write(&[0x29]).unwrap();
+        assert!(host.send(&packet, &mut buffer, &mut || false));
+        assert_eq!(&memory[..4], &[0x29, 0, 0x05, LAST_PACKET]);
+        assert_eq!(written, 4);
+        let writes = host.regs.writes();
+        assert!(writes.contains(&(4 + DMA_BASE, 0x8000_0000)));
+        assert!(writes.contains(&(4 + DMA_LENGTH, 4)));
+        assert!(writes.contains(&(4 + TRIGGER_DMA, 1)));
     }
 }

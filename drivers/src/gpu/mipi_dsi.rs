@@ -1,0 +1,91 @@
+//! MIPI DSI packets for any DSI host (#226): a DCS write becomes a short packet with no
+//! parameter or one, or a long packet whose header carries the payload's length; the host
+//! adds the ECC and checksum. A panel with no sequence of its own is woken with the standard
+//! DCS commands: out of sleep, a wait for its supply and clocks to settle, then display on.
+
+const DCS_SHORT_WRITE: u8 = 0x05;
+const DCS_SHORT_WRITE_PARAMETER: u8 = 0x15;
+const DCS_LONG_WRITE: u8 = 0x39;
+
+/// The DCS command that takes a panel out of sleep.
+pub const EXIT_SLEEP_MODE: u8 = 0x11;
+/// The DCS command that shows the picture.
+pub const SET_DISPLAY_ON: u8 = 0x29;
+
+/// One step of a panel's power-on sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A DCS write: the command byte, then its parameters.
+    Write(&'static [u8]),
+    /// A wait, in milliseconds.
+    Pause(u32),
+}
+
+/// The sequence that wakes a panel needing no commands of its own.
+pub const WAKE: [Step; 4] = [
+    Step::Write(&[EXIT_SLEEP_MODE]),
+    Step::Pause(120),
+    Step::Write(&[SET_DISPLAY_ON]),
+    Step::Pause(20),
+];
+
+/// A packet to send on virtual channel 0: its data type, the two header bytes after it (the
+/// parameters of a short packet, the payload length of a long one) and the long packet's
+/// payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Packet<'a> {
+    pub data_type: u8,
+    pub header: [u8; 2],
+    pub payload: &'a [u8],
+}
+
+impl Packet<'_> {
+    /// Whether the packet is a long one, with a payload.
+    pub fn is_long(&self) -> bool {
+        self.data_type == DCS_LONG_WRITE
+    }
+}
+
+/// The packet that writes DCS command `bytes` (the command, then its parameters), or `None`
+/// when `bytes` is empty or longer than a long packet carries.
+pub fn dcs_write(bytes: &[u8]) -> Option<Packet<'_>> {
+    match bytes.len() {
+        0 => None,
+        1 => Some(Packet {
+            data_type: DCS_SHORT_WRITE,
+            header: [bytes[0], 0],
+            payload: &[],
+        }),
+        2 => Some(Packet {
+            data_type: DCS_SHORT_WRITE_PARAMETER,
+            header: [bytes[0], bytes[1]],
+            payload: &[],
+        }),
+        length => {
+            let length = u16::try_from(length).ok()?;
+            Some(Packet {
+                data_type: DCS_LONG_WRITE,
+                header: length.to_le_bytes(),
+                payload: bytes,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dcs_writes_pick_short_or_long_packets_by_length() {
+        assert_eq!(dcs_write(&[]), None);
+        assert_eq!(dcs_write(&[0x11]).unwrap().header, [0x11, 0]);
+        let brightness = dcs_write(&[0x51, 0xff]).unwrap();
+        assert_eq!(brightness.data_type, 0x15);
+        assert!(!brightness.is_long());
+        let long = dcs_write(&[0xb0, 1, 2]).unwrap();
+        assert!(long.is_long());
+        assert_eq!(long.header, [3, 0]);
+        assert_eq!(long.payload, &[0xb0, 1, 2]);
+    }
+}

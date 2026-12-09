@@ -241,6 +241,21 @@ pub struct Scanout {
     pub control_path: usize,
 }
 
+/// What a DPU interface drives: a DisplayPort controller or a DSI host, by interface number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    DisplayPort(usize),
+    Dsi(usize),
+}
+
+impl Output {
+    fn interface(self) -> usize {
+        match self {
+            Self::DisplayPort(interface) | Self::Dsi(interface) => interface,
+        }
+    }
+}
+
 /// The route [`Dpu::set_mode`] lights a first screen through: DMA pipe 0, layer mixer 0,
 /// control path 0.
 pub const FIRST_ROUTE: Scanout = Scanout {
@@ -351,6 +366,57 @@ impl<R: RegisterIo> Dpu<R> {
         self.regs.read32(register) & bits == 0
     }
 
+    fn set_dsi_timing(&self, base: usize, timing: &crate::edid::Timing) {
+        let h_period = timing.width + timing.horizontal_blank;
+        let v_period = timing.height + timing.vertical_blank;
+        let h_back_porch =
+            timing.horizontal_blank - timing.horizontal_sync_offset - timing.horizontal_sync_width;
+        let v_back_porch =
+            timing.vertical_blank - timing.vertical_sync_offset - timing.vertical_sync_width;
+        let hsync_start = h_back_porch + timing.horizontal_sync_width;
+        let hsync_end = h_period - timing.horizontal_sync_offset - 1;
+        let display_h = hsync_end << 16 | hsync_start;
+        let configuration = self.regs.read32(base + INTERFACE_CONFIG)
+            & !(ACTIVE_H_ENABLED | ACTIVE_V_ENABLED);
+        let writes = [
+            (TIMING_ENGINE, 0),
+            (HSYNC_CONTROL, h_period << 16 | timing.horizontal_sync_width),
+            (VSYNC_PERIOD, v_period * h_period),
+            (VSYNC_WIDTH, timing.vertical_sync_width * h_period),
+            (DISPLAY_HCONTROL, display_h),
+            (
+                DISPLAY_VSTART,
+                (timing.vertical_sync_width + v_back_porch) * h_period,
+            ),
+            (
+                DISPLAY_VEND,
+                (v_period - timing.vertical_sync_offset) * h_period - 1,
+            ),
+            (ACTIVE_HCONTROL, 0),
+            (ACTIVE_VSTART, 0),
+            (ACTIVE_VEND, 0),
+            (INTERFACE_BORDER, 0),
+            (UNDERFLOW_COLOR, UNDERFLOW_BLUE),
+            (HSYNC_SKEW, 0),
+            (SYNC_POLARITY, 0),
+            (FRAME_AND_LINE_COUNTS, 3),
+            (INTERFACE_CONFIG, configuration),
+            (PANEL_FORMAT, EIGHT_BITS_A_COMPONENT),
+        ];
+        for (register, value) in writes {
+            self.regs.write32(base + register, value);
+        }
+        if self.generation != Generation::Four {
+            for (register, value) in [
+                (INTERFACE_CONFIG_2, DATA_TIMING),
+                (DISPLAY_DATA_HCONTROL, display_h),
+                (ACTIVE_DATA_HCONTROL, 0),
+            ] {
+                self.regs.write32(base + register, value);
+            }
+        }
+    }
+
     fn set_interface_timing(&self, base: usize, timing: &crate::edid::Timing) {
         let back_porch = timing.horizontal_blank - timing.horizontal_sync_width;
         let vertical_back_porch = timing.vertical_blank - timing.vertical_sync_width;
@@ -406,16 +472,18 @@ impl<R: RegisterIo> Dpu<R> {
         }
     }
 
-    /// Lights DisplayPort interface `interface` at `timing` through `route` (its pipe, its
-    /// layer mixer, whose ping-pong feeds the interface, and its control path), showing the
-    /// frame at `address` (below 4 GiB, rows `stride` bytes apart): the scanout to flip.
+    /// Lights `output` in video mode at `timing` through `route` (its pipe, its layer mixer,
+    /// whose ping-pong feeds the interface, and its control path), showing the frame at
+    /// `address` (below 4 GiB, rows `stride` bytes apart): the scanout to flip.
     pub fn set_mode(
         &self,
         route: Scanout,
-        interface: usize,
+        output: Output,
         timing: &crate::edid::Timing,
         (address, stride): (u64, u32),
     ) -> Scanout {
+        let interface = output.interface();
+        let display_port = matches!(output, Output::DisplayPort(_));
         let size = timing.height << 16 | timing.width;
         let pipe = route.pipe.base();
         let pipe_writes = [
@@ -481,7 +549,10 @@ impl<R: RegisterIo> Dpu<R> {
                     self.regs
                         .write32(control + FETCH_ACTIVE, route.pipe.fetch_bit());
                 }
-                bits |= FLUSH_INTERFACE | FLUSH_PERIPHERAL;
+                bits |= FLUSH_INTERFACE;
+                if display_port {
+                    bits |= FLUSH_PERIPHERAL;
+                }
             }
         }
         let base = self.generation.interface(interface);
@@ -490,12 +561,17 @@ impl<R: RegisterIo> Dpu<R> {
             self.regs
                 .write32(base + INTERFACE_MUX, mux | route.mixer as u32);
         }
-        self.set_interface_timing(base, timing);
+        match display_port {
+            true => self.set_interface_timing(base, timing),
+            false => self.set_dsi_timing(base, timing),
+        }
         if self.generation != Generation::Four {
             self.regs
                 .write32(control + INTERFACE_FLUSH, interface_bit);
-            self.regs
-                .write32(control + PERIPHERAL_FLUSH, interface_bit);
+            if display_port {
+                self.regs
+                    .write32(control + PERIPHERAL_FLUSH, interface_bit);
+            }
         }
         self.regs.write32(flush, bits);
         self.regs.write32(base + TIMING_ENGINE, 1);
@@ -579,7 +655,8 @@ mod tests {
     #[test]
     fn snapdragon_x_s_edp_interface_is_lit_through_an_active_control_path() {
         let dpu = Dpu::new(FakeRegs::default(), Generation::Later);
-        let scanout = dpu.set_mode(FIRST_ROUTE, 5, &edp_timing(), (0x9000_0000, 11520));
+        let frame = (0x9000_0000, 11520);
+        let scanout = dpu.set_mode(FIRST_ROUTE, Output::DisplayPort(5), &edp_timing(), frame);
         assert_eq!(scanout.pipe, Pipe::Dma(0));
         let writes = dpu.regs.writes();
         let interface = 0x34000 + 5 * 0x1000;
@@ -597,7 +674,7 @@ mod tests {
     #[test]
     fn an_sdm845_names_its_display_port_interface_in_ctl_top_and_flushes_it_by_bit_31() {
         let dpu = Dpu::new(FakeRegs::default(), Generation::Four);
-        dpu.set_mode(FIRST_ROUTE, 0, &edp_timing(), (0x9000_0000, 11520));
+        dpu.set_mode(FIRST_ROUTE, Output::DisplayPort(0), &edp_timing(), (0x9000_0000, 11520));
         let writes = dpu.regs.writes();
         assert!(writes.contains(&(0x1000 + CONTROL_TOP, 1 << 4)));
         assert!(!writes.iter().any(|&(register, _)| register == 0x1000 + INTERFACE_ACTIVE));
@@ -609,12 +686,38 @@ mod tests {
     #[test]
     fn a_second_screen_takes_dma_1_mixer_1_and_control_path_1() {
         let dpu = Dpu::new(FakeRegs::default(), Generation::Early);
-        dpu.set_mode(SECOND_ROUTE, 0, &edp_timing(), (0x9000_0000, 11520));
+        dpu.set_mode(SECOND_ROUTE, Output::DisplayPort(0), &edp_timing(), (0x9000_0000, 11520));
         let writes = dpu.regs.writes();
         assert!(writes.contains(&(0x26000 + SOURCE_FORMAT, XRGB8888_FORMAT)));
         assert!(writes.contains(&(0x45004, 1800 << 16 | 2880)));
         assert!(writes.contains(&(0x1200 + 4, 1 << 21 | BORDER_OUT)));
         assert!(writes.contains(&(0x6a000 + INTERFACE_MUX, 1)));
         assert!(!writes.iter().any(|&(register, _)| register == 0x1200 + FETCH_ACTIVE));
+    }
+
+    #[test]
+    fn a_dsi_interface_keeps_its_porches_and_takes_no_peripheral_flush() {
+        let dpu = Dpu::new(FakeRegs::default(), Generation::Early);
+        let timing = crate::edid::Timing {
+            clock_khz: 148_500,
+            width: 1080,
+            height: 1920,
+            horizontal_blank: 140,
+            vertical_blank: 30,
+            horizontal_sync_offset: 76,
+            horizontal_sync_width: 20,
+            vertical_sync_offset: 10,
+            vertical_sync_width: 4,
+            horizontal_sync_positive: true,
+            vertical_sync_positive: true,
+        };
+        dpu.set_mode(FIRST_ROUTE, Output::Dsi(1), &timing, (0x9000_0000, 4320));
+        let writes = dpu.regs.writes();
+        let interface = 0x6a800;
+        assert!(writes.contains(&(interface + DISPLAY_HCONTROL, (1220 - 76 - 1) << 16 | 64)));
+        assert!(writes.contains(&(interface + DISPLAY_VSTART, 20 * 1220)));
+        assert!(writes.contains(&(interface + ACTIVE_HCONTROL, 0)));
+        assert!(writes.contains(&(0x1018, 1 << 11 | 1 << 6 | 1 << 17 | 1 << 31)));
+        assert!(!writes.iter().any(|&(register, _)| register == 0x1000 + PERIPHERAL_FLUSH));
     }
 }

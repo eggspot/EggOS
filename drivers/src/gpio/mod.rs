@@ -6,6 +6,7 @@
 
 pub mod amd;
 pub mod intel;
+pub mod qualcomm;
 pub mod rockchip;
 
 /// How a pin's interrupt is triggered.

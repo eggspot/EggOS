@@ -36,6 +36,16 @@ Linux's `drivers/phy/qualcomm/phy-qcom-qmp-combo.c` and its `phy-qcom-qmp-qserde
 and `disp/dpu1/dpu_hw_ctl.c` and the catalogs `dpu_4_0_sdm845.h`, `dpu_5_0_sm8150.h`,
 `dpu_5_1_sc8180x.h`, `dpu_6_0_sm8250.h` and `dpu_6_2_sc7180.h`. The PHY's per-rate PLL values,
 TX settings and drive tables are the hardware's register values.
+DSI panels on the DPU (#226): the 10 nm and 7 nm (to 4 nm) DSI PHYs and their PLLs
+(`qualcomm_dsi_phy.rs`), the DSI host's command DMA, the DSI clocks of the display clock
+controllers, the DPU's DSI interface timing, the panel output (`qualcomm_dsi_output.rs`) and the
+TLMM pin controller (`../gpio/qualcomm.rs`) were learned the same way from Linux's
+`dsi/phy/dsi_phy_10nm.c`, `dsi_phy_7nm.c` and `dsi_phy.c` with the register descriptions
+`dsi_phy_10nm.xml`, `dsi_phy_7nm.xml` and `dsi.xml`, `dsi/dsi_host.c`, `disp/dpu1/dpu_hw_intf.c`,
+`drivers/clk/qcom/dispcc-sdm845.c`, `dispcc-sc7180.c`, `dispcc-sm8250.c` and `dispcc-sc7280.c`, and
+`drivers/pinctrl/qcom/pinctrl-msm.c`, `pinctrl-sdm845.c`, `pinctrl-sc7180.c`, `pinctrl-sm8150.c`
+and `pinctrl-sc7280.c`; the DCS packets from the MIPI DSI and DCS specifications as Linux's
+`drm_mipi_dsi.c` builds them. The PHYs' tuning values and the pins' tiles are the hardware's.
 The MSM8916's DSI path (#224): the DSI host and 28 nm PHY (`qualcomm_dsi.rs`), the MDP5's
 shared-memory allocation, the QUP I2C controller (`../i2c/qup.rs`) and the ADV7533 bridge
 (`adv7533.rs`) were learned the same way from Linux's `disp/mdp5/mdp5_smp.c`, `dsi/dsi_host.c`,

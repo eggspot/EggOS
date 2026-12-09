@@ -32,9 +32,15 @@ use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::adv7533;
 use eggos_drivers::gpu::qualcomm_display::{Msm8916Dsi, Msm8996Hdmi};
-use eggos_drivers::gpu::qualcomm_dsi::{self, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
+use eggos_drivers::gpu::qualcomm_dsi::{
+    self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks,
+};
+use eggos_drivers::gpu::qualcomm_dsi_output::{DsiPanelOutput, PanelLine};
+use eggos_drivers::gpu::qualcomm_dsi_phy::{self, DsiPhy};
 use eggos_drivers::i2c::qup::QupI2c;
-use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks};
+use eggos_drivers::gpu::panel;
+use eggos_drivers::gpio::qualcomm as tlmm;
+use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy, LinkChoice};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
@@ -184,7 +190,7 @@ fn panel_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<Pan
             tree.compatible(dw_mipi_dsi::RK3399_COMPATIBLE)
                 .map(|node| (node, true))
         })?;
-    let panel_node = rockchip_display::panel_of(&tree, encoder_node)?;
+    let panel_node = panel::panel_of(&tree, encoder_node)?;
     if PANEL_TAKEN.swap(true, Ordering::AcqRel) {
         return None;
     }
@@ -209,7 +215,7 @@ fn panel_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<Pan
             cru: Cru::new(mapped_node(calls, blob, rockchip_cru::COMPATIBLE)?),
             grf: mapped_node(calls, blob, rockchip_display::GRF_COMPATIBLE)?,
             power,
-            timing: rockchip_display::panel_timing(&tree, panel_node),
+            timing: panel::panel_timing(&tree, panel_node),
             force_hpd: device_tree::has(&tree, encoder_node, b"force-hpd"),
         };
         let mut map = |node: usize| {
@@ -267,13 +273,27 @@ enum Engine {
     Dpu {
         dpu: Dpu<Mmio>,
         scanout: qualcomm_dpu::Scanout,
-        screen: Option<(DpOutput<Mmio>, Timing, LinkChoice)>,
+        screen: Option<DpuScreen>,
     },
     Mdp5 {
         mdp: Mdp5<Mmio>,
         scanout: Scanout,
         screen: Option<Mdp5Screen>,
     },
+}
+
+enum DpuScreen {
+    DisplayPort(DpOutput<Mmio>, Timing, LinkChoice),
+    Dsi(DsiPanelOutput<Mmio>, abi::DmaBlock),
+}
+
+impl DpuScreen {
+    fn timing(&self) -> Timing {
+        match self {
+            Self::DisplayPort(_, timing, _) => *timing,
+            Self::Dsi(output, _) => output.timing,
+        }
+    }
 }
 
 enum Mdp5Screen {
@@ -403,17 +423,42 @@ extern "C" fn light(context: usize, address: u64) -> bool {
         Engine::Dpu {
             dpu,
             scanout,
-            screen: Some((output, timing, link)),
+            screen: Some(screen),
         } => {
-            let stride = timing.width * 4;
-            let lit = output.light(
-                dpu,
-                qualcomm_dpu::FIRST_ROUTE,
-                (timing, *link),
-                (address, stride),
-                &mut waiting(MODE_SET_MS),
-                &mut pause,
-            );
+            let stride = screen.timing().width * 4;
+            let lit = match screen {
+                DpuScreen::DisplayPort(output, timing, link) => output.light(
+                    dpu,
+                    qualcomm_dpu::FIRST_ROUTE,
+                    (timing, *link),
+                    (address, stride),
+                    &mut waiting(MODE_SET_MS),
+                    &mut pause,
+                ),
+                DpuScreen::Dsi(output, commands) => {
+                    // SAFETY: the block is this engine's own, `bytes` long and mapped.
+                    let memory =
+                        unsafe { core::slice::from_raw_parts_mut(commands.cpu, commands.bytes) };
+                    let mut write_back = |written: &[u8]| {
+                        if let Some(host) = host() {
+                            (host.write_back)(written.as_ptr(), written.len());
+                        }
+                    };
+                    let mut buffer = CommandBuffer {
+                        bytes: memory,
+                        address: commands.physical,
+                        write_back: &mut write_back,
+                    };
+                    output.light(
+                        dpu,
+                        qualcomm_dpu::FIRST_ROUTE,
+                        (address, stride),
+                        &mut buffer,
+                        &mut waiting(PANEL_MS),
+                        &mut pause,
+                    )
+                }
+            };
             lit.map(|lit_scanout| *scanout = lit_scanout).is_ok()
         }
         Engine::Mdp5 {
@@ -891,6 +936,101 @@ fn dp_screen(
         })
 }
 
+const DSI_COMMAND_BYTES: usize = 4096;
+
+fn map_entry(calls: &ProbeCalls, node: fdt::Node<'_>, index: usize) -> Option<Mmio> {
+    let (start, length) = node.reg_entries().nth(index)?;
+    map_range(calls, start, length)
+}
+
+fn panel_line(
+    calls: &ProbeCalls,
+    tree: &fdt::Fdt<'_>,
+    panel: usize,
+    name: &[u8],
+) -> Option<PanelLine<Mmio>> {
+    let line = device_tree::gpio(tree, panel, name)?;
+    let compatible = tree
+        .property(line.bank, b"compatible")?
+        .split(|&byte| byte == 0)
+        .find(|compatible| tlmm::COMPATIBLE.contains(compatible))?;
+    let place = tlmm::pin_place(compatible, line.pin)?;
+    let window = match place.tile {
+        None => 0,
+        Some(tile) => tree
+            .property(line.bank, b"reg-names")?
+            .split(|&byte| byte == 0)
+            .position(|name| name == tile.name())?,
+    };
+    let node = tree.nodes().map_while(Result::ok).nth(line.bank)?;
+    Some(PanelLine {
+        regs: map_entry(calls, node, window)?,
+        offset: place.offset,
+        active_low: line.active_low,
+    })
+}
+
+fn dsi_panel_output(calls: &ProbeCalls, dpu_start: u64) -> Option<DsiPanelOutput<Mmio>> {
+    let blob = device_tree(calls)?;
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let (host_ordinal, host_node) = tree
+        .nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .find(|(_, node)| {
+            let ours = node
+                .reg_entries()
+                .next()
+                .is_some_and(|(start, _)| start & SUBSYSTEM_WINDOW == dpu_start & SUBSYSTEM_WINDOW);
+            node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+        })?;
+    let panel = panel::panel_of(&tree, host_ordinal)?;
+    let timing = panel::panel_timing(&tree, panel)?;
+    let phy_ordinal = device_tree::follow(&tree, host_ordinal, b"phys")?;
+    let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
+    let version = phy_node
+        .compatible_strings()
+        .find_map(qualcomm_dsi_phy::Version::of_compatible)?;
+    let [phy, lanes, pll] = node_entries::<3>(calls, phy_node)?;
+    let clock_controller = device_tree::follow(&tree, host_ordinal, b"clocks")?;
+    let places = tree
+        .property(clock_controller, b"compatible")?
+        .split(|&byte| byte == 0)
+        .find_map(DsiClockPlaces::of)?;
+    Some(DsiPanelOutput {
+        host: DsiHost {
+            regs: map_entry(calls, host_node, 0)?,
+        },
+        phy: DsiPhy {
+            phy,
+            lanes,
+            pll,
+            version,
+        },
+        clocks: DsiClocks {
+            regs: map_ordinal(calls, &tree, clock_controller)?,
+            places,
+        },
+        timing,
+        lanes: panel::dsi_lanes(&tree, host_ordinal),
+        enable: panel_line(calls, &tree, panel, b"enable-gpios"),
+        reset: panel_line(calls, &tree, panel, b"reset-gpios"),
+    })
+}
+
+fn dsi_screen(host: &Host, calls: &ProbeCalls, dpu_start: u64) -> Option<DpuScreen> {
+    let output = dsi_panel_output(calls, dpu_start).filter(DsiPanelOutput::reachable)?;
+    let mut block = abi::DmaBlock {
+        cpu: core::ptr::null_mut(),
+        device: 0,
+        bytes: 0,
+        physical: 0,
+    };
+    let given = (host.dma_allocate)(DSI_COMMAND_BYTES, &mut block);
+    let reachable = block.physical + DSI_COMMAND_BYTES as u64 <= FOUR_GIGABYTES;
+    (given && reachable).then_some(DpuScreen::Dsi(output, block))
+}
+
 fn cursor_block(host: &Host) -> Option<abi::DmaBlock> {
     let mut block = abi::DmaBlock {
         cpu: core::ptr::null_mut(),
@@ -1006,14 +1146,19 @@ fn found(
     if let Some(generation) = Generation::of_compatible(identifier) {
         let dpu = Dpu::new(regs, generation);
         let lit = dpu.lit_pipe();
-        if lit.is_none()
-            && let Some((output, timing, link)) = dp_screen(calls, start)
-        {
+        let screen = match lit {
+            Some(_) => None,
+            None => dp_screen(calls, start)
+                .map(|(output, timing, link)| DpuScreen::DisplayPort(output, timing, link))
+                .or_else(|| dsi_screen(host, calls, start)),
+        };
+        if let Some(screen) = screen {
+            let timing = screen.timing();
             let plane = (0, timing.width, timing.height, timing.width * 4);
             let engine = Engine::Dpu {
                 dpu,
                 scanout: qualcomm_dpu::FIRST_ROUTE,
-                screen: Some((output, timing, link)),
+                screen: Some(screen),
             };
             return Ok((engine, plane, true, true));
         }

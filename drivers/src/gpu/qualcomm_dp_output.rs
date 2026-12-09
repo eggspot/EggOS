@@ -11,7 +11,7 @@
 
 use super::qualcomm_dispcc::DisplayClocks;
 use super::qualcomm_dp::{QualcommDp, TrainingLink};
-use super::qualcomm_dpu::{Dpu, Scanout};
+use super::qualcomm_dpu::{Dpu, Output, Scanout};
 use super::qualcomm_edp_phy::{self, EdpPhy};
 use super::qualcomm_qmp_dp::{self, QmpDpPhy};
 use crate::display_port::{self, Drive};
@@ -260,7 +260,8 @@ impl<R: RegisterIo> DpOutput<R> {
             }
         }
         trained?;
-        let scanout = dpu.set_mode(route, self.interface, timing, (address, stride));
+        let output = Output::DisplayPort(self.interface);
+        let scanout = dpu.set_mode(route, output, timing, (address, stride));
         if !self.dp.send_video(keep_waiting) {
             return Err("the DisplayPort stream did not start");
         }
