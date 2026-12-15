@@ -20,6 +20,7 @@ use eggos_runtime::errno::Errno;
 const RECORDS_READ: usize = 16;
 const MENU_CHOSEN: u16 = 14;
 const PALETTE_CHANGED: u16 = 16;
+const SCREENS_CHANGED: u16 = 28;
 const MACOS_PROFILE: u32 = 1;
 
 fn record_kind(record: &[u8; RECORD_SIZE]) -> (u16, u16) {
@@ -59,6 +60,10 @@ pub trait Application<const N: usize, const A: usize = 0> {
     /// Called when the window gets the keyboard focus, after its widgets saw it: the moment to
     /// pick up what changed outside the program meanwhile.
     fn focused(&mut self, _now_ms: u32) {}
+
+    /// Screens were plugged, unplugged or arranged anew (`ScreensChanged`, #231): the moment
+    /// to ask the window server for the screens again.
+    fn screens_changed(&mut self, _now_ms: u32) {}
 
     /// `Back` reached the window and no widget used it as Esc: whether the program used it
     /// (closed a pane of its own); if not, the shell goes back past the window (D305).
@@ -267,6 +272,9 @@ pub trait View {
     /// drawn again after it.
     fn palette_changed(&mut self, _index: u32) {}
 
+    /// Screens were plugged, unplugged or arranged anew (#231).
+    fn screens_changed(&mut self, _now_ms: u32) {}
+
     /// Whether nothing blinks now (`accessibility.reduce_motion`, D224): a caret or a cursor
     /// is drawn steady while it is.
     fn motion_changed(&mut self, _reduce: bool) {}
@@ -414,6 +422,10 @@ impl<P: Application<N, A>, const N: usize, const A: usize> View for Tree<'_, P, 
         self.0.tree().set_palette(theme::palette_at(index));
     }
 
+    fn screens_changed(&mut self, now_ms: u32) {
+        self.0.screens_changed(now_ms);
+    }
+
     fn motion_changed(&mut self, reduce: bool) {
         self.0.tree().set_reduce_motion(reduce);
     }
@@ -541,6 +553,11 @@ pub fn run_view(window: &mut Window, view: &mut impl View) -> Result<(), Errno> 
                 palette = record_word(record, 8);
                 view.palette_changed(palette);
                 view.motion_changed(record_word(record, 12) == 1);
+                everything = true;
+                continue;
+            }
+            if u32::from(for_window) == window.id() && kind == SCREENS_CHANGED {
+                view.screens_changed(now_ms());
                 everything = true;
                 continue;
             }

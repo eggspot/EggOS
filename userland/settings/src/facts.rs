@@ -12,6 +12,7 @@ use eggos_settings_file::{
 };
 use eggos_toolkit::text::Text;
 use eggos_toolkit::theme::Theme;
+use eggos_toolkit::window::{MOST_SCREENS, ScreenName};
 
 /// The system's facts and the current choices.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -97,6 +98,38 @@ pub struct Facts {
     pub on_screen_keyboard: usize,
     /// `display.rotation`: its index in `DISPLAY_ROTATIONS` (D330).
     pub rotation: usize,
+    /// The screens, the main one first (#231): the first `screen_count` are there.
+    pub screens: [ScreenName; MOST_SCREENS],
+    pub screen_count: usize,
+    /// `display.arrangement`, `display.main` and `display.others`: their indexes in
+    /// `DISPLAY_ARRANGEMENTS`, `DISPLAY_MAINS` and `DISPLAY_OTHERS_SIDES` (#231).
+    pub screen_settings: [usize; 3],
+}
+
+impl Facts {
+    /// The screens there are, the main one first (#231).
+    pub fn screens(&self) -> &[ScreenName] {
+        &self.screens[..self.screen_count.min(MOST_SCREENS)]
+    }
+}
+
+fn example_screens() -> [ScreenName; MOST_SCREENS] {
+    let mut screens = [ScreenName::default(); MOST_SCREENS];
+    screens[0] = ScreenName {
+        name: "Built-in".into(),
+        width: 1280,
+        height: 800,
+        main: true,
+        built_in: true,
+    };
+    screens[1] = ScreenName {
+        name: "HDMI 1".into(),
+        width: 1920,
+        height: 1080,
+        main: false,
+        built_in: false,
+    };
+    screens
 }
 
 /// The values `shell.form` takes, in `SET_FORM`'s numbering (D303).
@@ -157,6 +190,9 @@ impl Facts {
             form_setting: 0,
             on_screen_keyboard: 0,
             rotation: 0,
+            screens: example_screens(),
+            screen_count: 2,
+            screen_settings: [0; 3],
             form_in_use: 0,
             input_kinds: 6,
         }

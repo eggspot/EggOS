@@ -35,6 +35,10 @@ pub enum Key {
     DisplaySize,
     DisplayResolutionChangeable,
     DisplayRotation,
+    DisplayArrangement,
+    DisplayMain,
+    DisplayOthers,
+    DisplayScreens,
     DisplayPointer,
     KeyboardLayout,
     KeyboardLayouts,
@@ -216,6 +220,9 @@ pub enum Change {
     OnScreenKeyboard(usize),
     /// How far the screen turns: its index in `DISPLAY_ROTATIONS`, applied at once (D330).
     DisplayRotation(usize),
+    /// One of the several-screens settings (0 `display.arrangement`, 1 `display.main`, 2
+    /// `display.others`) as its value's index, applied at once (#231).
+    DisplayScreens(u32, usize),
     /// The time zone: its index in `eggos_calendar::zone::ZONES` (D194).
     TimeZone(usize),
     /// Whether the clock is set from the network; turning it on syncs at once (D225).
@@ -619,7 +626,7 @@ pub const ZONE_CHOICES: &str = "an IANA zone such as Europe/Paris or America/New
 
 impl Key {
     /// Every setting, in the order `settings list` prints them.
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 67] = [
         Self::ShellProfile,
         Self::ShellForm,
         Self::ShellFormInUse,
@@ -630,6 +637,10 @@ impl Key {
         Self::DisplaySize,
         Self::DisplayResolutionChangeable,
         Self::DisplayRotation,
+        Self::DisplayArrangement,
+        Self::DisplayMain,
+        Self::DisplayOthers,
+        Self::DisplayScreens,
         Self::DisplayPointer,
         Self::KeyboardLayout,
         Self::KeyboardLayouts,
@@ -698,6 +709,10 @@ impl Key {
             Self::DisplaySize => "display.size",
             Self::DisplayResolutionChangeable => "display.resolution_changeable",
             Self::DisplayRotation => eggos_settings_file::DISPLAY_ROTATION,
+            Self::DisplayArrangement => eggos_settings_file::DISPLAY_ARRANGEMENT,
+            Self::DisplayMain => eggos_settings_file::DISPLAY_MAIN,
+            Self::DisplayOthers => eggos_settings_file::DISPLAY_OTHERS,
+            Self::DisplayScreens => "display.screens",
             Self::DisplayPointer => "display.pointer",
             Self::KeyboardLayout => eggos_settings_file::KEYBOARD_LAYOUT,
             Self::KeyboardLayouts => eggos_settings_file::KEYBOARD_LAYOUT_SET,
@@ -801,6 +816,9 @@ impl Key {
                 | Self::DisplayScale
                 | Self::DisplayResolution
                 | Self::DisplayRotation
+                | Self::DisplayArrangement
+                | Self::DisplayMain
+                | Self::DisplayOthers
                 | Self::KeyboardLayout
                 | Self::KeyboardLayouts
                 | Self::KeyboardSwitchKey
@@ -852,6 +870,13 @@ impl Key {
             }
             Self::DisplayRotation => {
                 write_choices(&mut choices, &eggos_settings_file::DISPLAY_ROTATIONS)
+            }
+            Self::DisplayArrangement => {
+                write_choices(&mut choices, &eggos_settings_file::DISPLAY_ARRANGEMENTS)
+            }
+            Self::DisplayMain => write_choices(&mut choices, &eggos_settings_file::DISPLAY_MAINS),
+            Self::DisplayOthers => {
+                write_choices(&mut choices, &eggos_settings_file::DISPLAY_OTHERS_SIDES)
             }
             Self::PowerLidAction => write_choices(&mut choices, &eggos_settings_file::LID_ACTIONS),
             Self::UpdatePolicy => {
@@ -999,6 +1024,33 @@ impl Key {
             ),
             Self::DisplayRotation => {
                 value.write_str(eggos_settings_file::DISPLAY_ROTATIONS[facts.rotation.min(4)])
+            }
+            Self::DisplayArrangement => value.write_str(
+                eggos_settings_file::DISPLAY_ARRANGEMENTS[facts.screen_settings[0].min(1)],
+            ),
+            Self::DisplayMain => {
+                value.write_str(eggos_settings_file::DISPLAY_MAINS[facts.screen_settings[1].min(2)])
+            }
+            Self::DisplayOthers => value.write_str(
+                eggos_settings_file::DISPLAY_OTHERS_SIDES[facts.screen_settings[2].min(3)],
+            ),
+            Self::DisplayScreens => {
+                let mut written = match facts.screens().is_empty() {
+                    true => value.write_str("none"),
+                    false => Ok(()),
+                };
+                for (index, screen) in facts.screens().iter().enumerate() {
+                    let separator = if index == 0 { "" } else { ", " };
+                    let main = if screen.main { " main" } else { "" };
+                    written = written.and(write!(
+                        value,
+                        "{separator}{} {}x{}{main}",
+                        screen.name.as_str(),
+                        screen.width,
+                        screen.height
+                    ));
+                }
+                written
             }
             Self::TimeZone => value.write_str(
                 eggos_calendar::zone::ZONES
@@ -1156,6 +1208,18 @@ impl Key {
                 .position(|rotation| *rotation == value)
                 .map(Change::DisplayRotation)
                 .ok_or(Refusal::InvalidValue),
+            Self::DisplayArrangement | Self::DisplayMain | Self::DisplayOthers => {
+                let (key, values): (u32, &[&str]) = match self {
+                    Self::DisplayArrangement => (0, &eggos_settings_file::DISPLAY_ARRANGEMENTS),
+                    Self::DisplayMain => (1, &eggos_settings_file::DISPLAY_MAINS),
+                    _ => (2, &eggos_settings_file::DISPLAY_OTHERS_SIDES),
+                };
+                values
+                    .iter()
+                    .position(|named| *named == value)
+                    .map(|index| Change::DisplayScreens(key, index))
+                    .ok_or(Refusal::InvalidValue)
+            }
             Self::KeyboardSwitchKey => SwitchKey::named(value.as_bytes())
                 .map(Change::KeyboardSwitchKey)
                 .ok_or(Refusal::InvalidValue),
@@ -1452,6 +1516,13 @@ mod tests {
                 ("display.size", "1280x800".to_owned()),
                 ("display.resolution_changeable", "yes".to_owned()),
                 ("display.rotation", "auto".to_owned()),
+                ("display.arrangement", "extend".to_owned()),
+                ("display.main", "auto".to_owned()),
+                ("display.others", "right".to_owned()),
+                (
+                    "display.screens",
+                    "Built-in 1280x800 main, HDMI 1 1920x1080".to_owned(),
+                ),
                 ("display.pointer", "software".to_owned()),
                 ("keyboard.layout", "us".to_owned()),
                 ("keyboard.layouts", "us".to_owned()),

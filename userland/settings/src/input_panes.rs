@@ -24,9 +24,19 @@ const SCROLLING: [&str; 2] = ["Traditional", "Natural"];
 
 const SCALE_HINT: &str = "Takes effect at the next restart";
 const RESOLUTION_WIDTH: i32 = 160;
-const LAYOUT_TOP: i32 = 356;
 const ROTATION_TOP: i32 = 236;
-const POINTER_TOP: i32 = 316;
+const SCREENS_TOP: i32 = 316;
+const SCREENS_ROW: i32 = 40;
+const ONE_SCREEN_POINTER_TOP: i32 = 356;
+const SEVERAL_SCREENS_POINTER_TOP: i32 = 496;
+const ARRANGEMENT_OPTIONS: [&str; 2] = ["Extend", "Mirror"];
+const MAIN_OPTIONS: [&str; 3] = ["Automatic", "Built-in", "External"];
+const MAIN_WITHOUT_BUILT_IN: [&str; 2] = ["Automatic", "External"];
+const MAIN_WITHOUT_EXTERNAL: [&str; 2] = ["Automatic", "Built-in"];
+const OTHERS_OPTIONS: [&str; 4] = ["Right of main", "Left of main", "Above main", "Below main"];
+const SIDE_WORDS: [&str; 4] = ["Right of it", "Left of it", "Above it", "Below it"];
+/// The Display pane's height with one screen and with several (#231).
+pub const DISPLAY_PANE_HEIGHTS: (i32, i32) = (468, 608);
 const ROTATION_OPTIONS: [&str; 5] = [
     "Automatic",
     "Upright",
@@ -304,10 +314,134 @@ pub fn scale_line(facts: &Facts) -> (Text<96>, bool) {
     (text, caused || next != device)
 }
 
+/// The Display pane's several-screens rows (#231): the three labels and dropdowns and the
+/// two lines.
+#[derive(Debug, Clone, Copy)]
+struct ScreenRows {
+    arrangement_label: WidgetId,
+    arrangement: WidgetId,
+    main_label: WidgetId,
+    main: WidgetId,
+    others_label: WidgetId,
+    others: WidgetId,
+    first_line: WidgetId,
+    second_line: WidgetId,
+}
+
+/// The `display.main` values the `Main screen` dropdown offers, as its options name them:
+/// `Built-in` only with a built-in screen, `External` only with an external one.
+fn main_values(facts: &Facts) -> (&'static [&'static str], &'static [usize]) {
+    let built_in = facts.screens().iter().any(|screen| screen.built_in);
+    let external = facts.screens().iter().any(|screen| !screen.built_in);
+    match (built_in, external) {
+        (true, false) => (&MAIN_WITHOUT_EXTERNAL, &[0, 1]),
+        (false, true) => (&MAIN_WITHOUT_BUILT_IN, &[0, 2]),
+        _ => (&MAIN_OPTIONS, &[0, 1, 2]),
+    }
+}
+
+fn screen_text(text: &mut Text<160>, screen: &eggos_toolkit::window::ScreenName) {
+    let _ = write!(
+        text,
+        "{} {} \u{d7} {}",
+        screen.name.as_str(),
+        screen.width,
+        screen.height
+    );
+}
+
+/// The screens lines (displays-multiple-v0.6.md section 3): the first, and the second when
+/// there are several screens.
+fn screens_lines(facts: &Facts) -> (Text<160>, Text<160>) {
+    let mut first = Text::<160>::new();
+    let mut second = Text::<160>::new();
+    let screens = facts.screens();
+    let Some(main) = screens
+        .iter()
+        .find(|screen| screen.main)
+        .or(screens.first())
+    else {
+        let _ = first.write_str("No screen is connected.");
+        return (first, second);
+    };
+    if !facts.on_disk {
+        let _ = first.write_str("No disk attached: the screen settings last until power-off.");
+    } else if screens.len() == 1 {
+        let _ = first.write_str("One screen: ");
+        screen_text(&mut first, main);
+        let _ = first.write_str(". Plug in a monitor to use two.");
+        return (first, second);
+    } else {
+        let _ = first.write_str("Main: ");
+        screen_text(&mut first, main);
+        let _ = first.write_str(", with the panel and new windows.");
+    }
+    let others: alloc::vec::Vec<_> = screens.iter().filter(|screen| !screen.main).collect();
+    let [arrangement, chosen_main, side] = facts.screen_settings;
+    let has_built_in = screens.iter().any(|screen| screen.built_in);
+    if chosen_main == 1 && !has_built_in {
+        let _ = second.write_str("Automatic is in force: there is no built-in screen.");
+        return (first, second);
+    }
+    if chosen_main == 2 && screens.iter().all(|screen| screen.built_in) {
+        let _ = second.write_str("Automatic is in force: there is no external screen.");
+        return (first, second);
+    }
+    if arrangement == 1 {
+        for (index, other) in others.iter().enumerate() {
+            if index > 0 {
+                let _ = second.write_str(" and ");
+            }
+            screen_text(&mut second, other);
+        }
+        let verb = if others.len() > 1 { "show" } else { "shows" };
+        let _ = write!(second, " {verb} the same picture");
+        let only = others.first().filter(|_| others.len() == 1);
+        match only {
+            Some(other) if other.width < main.width || other.height < main.height => {
+                let _ = second.write_str(", cut to its size.");
+            }
+            Some(other) if other.width > main.width || other.height > main.height => {
+                let _ = write!(
+                    second,
+                    ", with black past {} \u{d7} {}.",
+                    main.width, main.height
+                );
+            }
+            _ => {
+                let _ = second.write_str(".");
+            }
+        }
+        return (first, second);
+    }
+    let _ = second.write_str(SIDE_WORDS[side.min(3)]);
+    let _ = match others.len() > 1 {
+        true => second.write_str(", in a row: "),
+        false => second.write_str(": "),
+    };
+    for (index, other) in others.iter().enumerate() {
+        if index > 0 {
+            let _ = second.write_str(", ");
+        }
+        screen_text(&mut second, other);
+    }
+    let _ = second.write_str(".");
+    (first, second)
+}
+
+/// The Display pane's height on a desktop page with `facts`' screens (#231).
+pub fn display_pane_height(facts: &Facts) -> i32 {
+    match facts.screens().len() > 1 {
+        true => DISPLAY_PANE_HEIGHTS.1,
+        false => DISPLAY_PANE_HEIGHTS.0,
+    }
+}
+
 /// The Display pane's widgets.
 #[derive(Debug)]
 pub struct DisplayPane {
     labels: [WidgetId; 7],
+    screens: ScreenRows,
     narrow: Option<i32>,
     layout: WidgetId,
     layout_status: WidgetId,
@@ -328,6 +462,9 @@ impl DisplayPane {
             Key::DisplayScale => Some(self.scales),
             Key::DisplayResolution => Some(self.choice),
             Key::DisplayRotation => Some(self.rotation),
+            Key::DisplayArrangement => Some(self.screens.arrangement),
+            Key::DisplayMain => Some(self.screens.main),
+            Key::DisplayOthers => Some(self.screens.others),
             _ => None,
         }
     }
@@ -367,22 +504,59 @@ impl DisplayPane {
             Kind::dropdown("Rotation", &ROTATION_OPTIONS, 0),
         );
         let rotation_status = label(tree, pane, PADDING, ROTATION_TOP + 40, "");
-        let pointer_label = label(tree, pane, PADDING, POINTER_TOP, "Pointer");
+        let row = |index: i32| SCREENS_TOP + index * SCREENS_ROW;
+        let arrangement_label = label(tree, pane, PADDING, row(0), "Arrangement");
+        let arrangement = add(
+            tree,
+            pane,
+            from_right(PADDING, row(0) - 6, ROTATION_WIDTH, CONTROL_HEIGHT),
+            Kind::dropdown("Arrangement", &ARRANGEMENT_OPTIONS, 0),
+        );
+        let main_label = label(tree, pane, PADDING, row(1), "Main screen");
+        let main = add(
+            tree,
+            pane,
+            from_right(PADDING, row(1) - 6, ROTATION_WIDTH, CONTROL_HEIGHT),
+            Kind::dropdown("Main screen", &MAIN_OPTIONS, 0),
+        );
+        let others_label = label(tree, pane, PADDING, row(2), "Other screens");
+        let others = add(
+            tree,
+            pane,
+            from_right(PADDING, row(2) - 6, ROTATION_WIDTH, CONTROL_HEIGHT),
+            Kind::dropdown("Other screens", &OTHERS_OPTIONS, 0),
+        );
+        let first_line = label(tree, pane, PADDING, row(3), "");
+        let second_line = label(tree, pane, PADDING, row(3) + 20, "");
+        let screens = ScreenRows {
+            arrangement_label,
+            arrangement,
+            main_label,
+            main,
+            others_label,
+            others,
+            first_line,
+            second_line,
+        };
+        let pointer_top = ONE_SCREEN_POINTER_TOP;
+        let pointer_label = label(tree, pane, PADDING, pointer_top, "Pointer");
         let pointer = add(
             tree,
             pane,
-            Place::right(PADDING, POINTER_TOP),
+            Place::right(PADDING, pointer_top),
             Kind::label("Software", Token::Text),
         );
-        let layout_label = label(tree, pane, PADDING, LAYOUT_TOP, "Layout");
+        let layout_top = pointer_top + 40;
+        let layout_label = label(tree, pane, PADDING, layout_top, "Layout");
         let layout = add(
             tree,
             pane,
-            from_right(PADDING, LAYOUT_TOP - 6, RESOLUTION_WIDTH, CONTROL_HEIGHT),
+            from_right(PADDING, layout_top - 6, RESOLUTION_WIDTH, CONTROL_HEIGHT),
             Kind::dropdown("Layout", &LAYOUT_OPTIONS, 0),
         );
-        let layout_status = label(tree, pane, PADDING, LAYOUT_TOP + 40, "");
+        let layout_status = label(tree, pane, PADDING, layout_top + 40, "");
         let display = Self {
+            screens,
             labels: [
                 resolution_label,
                 scale_label,
@@ -403,8 +577,163 @@ impl DisplayPane {
             rotation,
             rotation_status,
         };
+        display.place_screen_rows(tree, facts);
         display.show(tree, facts);
         display
+    }
+
+    fn several_screens(facts: &Facts) -> bool {
+        facts.screens().len() > 1
+    }
+
+    /// Places the several-screens rows and the rows under them for `facts`' screens: the
+    /// rows shown with several screens, one line in their place with one (#231).
+    fn place_screen_rows(&self, tree: &mut WidgetTree<CAPACITY>, facts: &Facts) {
+        let several = Self::several_screens(facts);
+        let rows = self.screens;
+        for widget in [
+            rows.arrangement_label,
+            rows.arrangement,
+            rows.main_label,
+            rows.main,
+            rows.others_label,
+            rows.others,
+            rows.second_line,
+        ] {
+            tree.set_shown(widget, several);
+        }
+        let [_, _, _, _, pointer_label, pointer, layout] = self.labels;
+        let line = |y: i32| Place::at(PADDING, y, Length::Content, Length::Content);
+        match self.narrow {
+            None => {
+                let row = |index: i32| SCREENS_TOP + index * SCREENS_ROW;
+                tree.set_place(rows.arrangement_label, line(row(0)));
+                tree.set_place(
+                    rows.arrangement,
+                    from_right(PADDING, row(0) - 6, ROTATION_WIDTH, CONTROL_HEIGHT),
+                );
+                tree.set_place(rows.main_label, line(row(1)));
+                tree.set_place(
+                    rows.main,
+                    from_right(PADDING, row(1) - 6, ROTATION_WIDTH, CONTROL_HEIGHT),
+                );
+                tree.set_place(rows.others_label, line(row(2)));
+                tree.set_place(
+                    rows.others,
+                    from_right(PADDING, row(2) - 6, ROTATION_WIDTH, CONTROL_HEIGHT),
+                );
+                let (first_top, pointer_top) = match several {
+                    true => (row(3), SEVERAL_SCREENS_POINTER_TOP),
+                    false => (SCREENS_TOP, ONE_SCREEN_POINTER_TOP),
+                };
+                tree.set_place(rows.first_line, line(first_top));
+                tree.set_place(rows.second_line, line(first_top + 20));
+                tree.set_place(pointer_label, line(pointer_top));
+                tree.set_place(pointer, Place::right(PADDING, pointer_top));
+                let layout_top = pointer_top + 40;
+                tree.set_place(layout, line(layout_top));
+                tree.set_place(
+                    self.layout,
+                    from_right(PADDING, layout_top - 6, RESOLUTION_WIDTH, CONTROL_HEIGHT),
+                );
+                tree.set_place(self.layout_status, line(layout_top + 40));
+            }
+            Some(c) => {
+                let control =
+                    |y: i32| Place::at(PADDING, y, Length::Px(c), Length::Px(TOUCH_CONTROL));
+                tree.set_place(rows.arrangement_label, line(416));
+                tree.set_place(rows.arrangement, control(440));
+                tree.set_place(rows.main_label, line(500));
+                tree.set_place(rows.main, control(524));
+                tree.set_place(rows.others_label, line(584));
+                tree.set_place(rows.others, control(608));
+                let (first_top, pointer_top) = match several {
+                    true => (668, 736),
+                    false => (416, 456),
+                };
+                tree.set_place(rows.first_line, line(first_top));
+                tree.set_place(rows.second_line, line(first_top + 20));
+                tree.set_place(pointer_label, line(pointer_top));
+                tree.set_place(pointer, Place::right(PADDING, pointer_top));
+                tree.set_place(layout, line(pointer_top + 40));
+                tree.set_place(self.layout, control(pointer_top + 64));
+                tree.set_place(self.layout_status, line(pointer_top + 124));
+            }
+        }
+    }
+
+    /// The pane's height for `facts`' screens, on a narrow page or a desktop one.
+    pub fn height(&self, facts: &Facts) -> i32 {
+        match self.narrow {
+            Some(_) => Self::narrow_height(facts),
+            None => display_pane_height(facts),
+        }
+    }
+
+    /// The pane's height on a narrow page with `facts`' screens.
+    fn narrow_height(facts: &Facts) -> i32 {
+        match Self::several_screens(facts) {
+            true => 892,
+            false => 612,
+        }
+    }
+
+    fn show_screens(&self, tree: &mut WidgetTree<CAPACITY>, facts: &Facts) {
+        let rows = self.screens;
+        let [arrangement, chosen_main, side] = facts.screen_settings;
+        tree.set_selected(rows.arrangement, arrangement.min(1));
+        tree.set_selected(rows.others, side.min(3));
+        tree.set_enabled(rows.others, arrangement == 0);
+        let (options, values) = main_values(facts);
+        tree.change(rows.main, |kind| {
+            if let Kind::Dropdown(dropdown) = kind {
+                dropdown.options = options;
+            }
+        });
+        let shown = values
+            .iter()
+            .position(|&value| value == chosen_main)
+            .unwrap_or(0);
+        tree.set_selected(rows.main, shown);
+        let (first, second) = screens_lines(facts);
+        show_status(
+            tree,
+            rows.first_line,
+            Some((first.as_str(), Token::TextDim)),
+        );
+        show_status(
+            tree,
+            rows.second_line,
+            Some((second.as_str(), Token::TextDim)),
+        );
+    }
+
+    /// The screens changed (#231): the rows show or hide and move, and say what is on the
+    /// screens now.
+    pub fn screens_changed(&self, tree: &mut WidgetTree<CAPACITY>, facts: &Facts) {
+        self.place_screen_rows(tree, facts);
+        self.show_screens(tree, facts);
+    }
+
+    /// How choosing a several-screens setting went: saved, then applied (the design's section
+    /// 2).
+    pub fn screens_saved(
+        &self,
+        tree: &mut WidgetTree<CAPACITY>,
+        facts: &Facts,
+        saved: Result<(), Errno>,
+        applied: Result<(), Errno>,
+    ) {
+        self.show_screens(tree, facts);
+        let refusal = match (saved, applied) {
+            (Err(Errno::EPERM | Errno::EACCES), _) => {
+                "Not allowed: this user may not arrange the screens."
+            }
+            (Err(_), _) => "No disk attached: the screen settings could not be saved.",
+            (Ok(()), Err(_)) => "Saved for the next boot, but the window server did not take it.",
+            (Ok(()), Ok(())) => return,
+        };
+        show_status(tree, self.screens.first_line, Some((refusal, Token::Text)));
     }
 
     /// Moves the pane to one column `content` wide on a narrow page (display-rotation-v0.5.md
@@ -417,15 +746,7 @@ impl DisplayPane {
         facts: &Facts,
     ) -> i32 {
         self.narrow = content;
-        let [
-            resolution,
-            scale,
-            hint,
-            rotation,
-            pointer_label,
-            pointer,
-            layout,
-        ] = self.labels;
+        let [resolution, scale, hint, rotation, _, _, _] = self.labels;
         let line = |y: i32| Place::at(PADDING, y, Length::Content, Length::Content);
         let height = match content {
             None => {
@@ -446,14 +767,6 @@ impl DisplayPane {
                     from_right(PADDING, ROTATION_TOP - 6, ROTATION_WIDTH, CONTROL_HEIGHT),
                 );
                 tree.set_place(self.rotation_status, line(ROTATION_TOP + 40));
-                tree.set_place(pointer_label, line(POINTER_TOP));
-                tree.set_place(pointer, Place::right(PADDING, POINTER_TOP));
-                tree.set_place(layout, line(LAYOUT_TOP));
-                tree.set_place(
-                    self.layout,
-                    from_right(PADDING, LAYOUT_TOP - 6, RESOLUTION_WIDTH, CONTROL_HEIGHT),
-                );
-                tree.set_place(self.layout_status, line(LAYOUT_TOP + 40));
                 0
             }
             Some(c) => {
@@ -472,14 +785,10 @@ impl DisplayPane {
                 tree.set_place(rotation, line(296));
                 tree.set_place(self.rotation, control(320));
                 tree.set_place(self.rotation_status, line(380));
-                tree.set_place(pointer_label, line(416));
-                tree.set_place(pointer, Place::right(PADDING, 416));
-                tree.set_place(layout, line(456));
-                tree.set_place(self.layout, control(480));
-                tree.set_place(self.layout_status, line(540));
-                572
+                Self::narrow_height(facts)
             }
         };
+        self.place_screen_rows(tree, facts);
         self.show_resolution(tree, facts);
         height
     }
@@ -506,6 +815,7 @@ impl DisplayPane {
         };
         show_status(tree, self.status, Some((line.as_str(), ink)));
         self.show_rotation(tree, facts);
+        self.show_screens(tree, facts);
         self.show_layout(tree, facts);
     }
 
@@ -670,6 +980,22 @@ impl DisplayPane {
             }
             Response::Chosen(id, choice) if id == self.rotation => Reply::Done(
                 (choice != facts.rotation).then_some(Request::SetDisplayRotation(choice)),
+            ),
+            Response::Chosen(id, choice) if id == self.screens.arrangement => Reply::Done(
+                (choice != facts.screen_settings[0])
+                    .then_some(Request::SetDisplayScreens(0, choice)),
+            ),
+            Response::Chosen(id, choice) if id == self.screens.main => {
+                let (_, values) = main_values(facts);
+                let value = values.get(choice).copied().unwrap_or(0);
+                Reply::Done(
+                    (value != facts.screen_settings[1])
+                        .then_some(Request::SetDisplayScreens(1, value)),
+                )
+            }
+            Response::Chosen(id, choice) if id == self.screens.others => Reply::Done(
+                (choice != facts.screen_settings[2])
+                    .then_some(Request::SetDisplayScreens(2, choice)),
             ),
             Response::Chosen(id, choice) if id == self.layout => {
                 Reply::Done((choice != facts.form_setting).then_some(Request::SetShellForm(choice)))

@@ -49,13 +49,28 @@ pub fn register(connector: Box<dyn Connector>, lit: Option<u16>) {
     });
 }
 
-/// The notice the shell shows for a change: `HDMI 1 connected` or `HDMI 1 disconnected`.
-fn notice(name: &str, connected: bool) -> Vec<u8> {
-    let what = match connected {
-        true => "connected",
-        false => "disconnected",
+/// The notice the shell shows when screen `id`, named `name`, was connected: where it went
+/// (displays-multiple-v0.6.md section 4).
+fn connected_notice(name: &str, id: u16) -> Vec<u8> {
+    let screens = super::screens();
+    let main = screens.iter().find(|screen| screen.main);
+    let text = match main {
+        Some(main) if main.id == id => alloc::format!("{name} connected as the main screen"),
+        Some(main) if super::arrangement() == super::Arrangement::Mirror => {
+            alloc::format!("{name} connected, mirroring {}", main.name)
+        }
+        Some(main) => {
+            let side = match super::side() {
+                super::Side::Right => "right of",
+                super::Side::Left => "left of",
+                super::Side::Above => "above",
+                super::Side::Below => "below",
+            };
+            alloc::format!("{name} connected, {side} {}", main.name)
+        }
+        None => alloc::format!("{name} connected"),
     };
-    alloc::format!("{name} {what}").into_bytes()
+    text.into_bytes()
 }
 
 fn poll<P: Platform>() -> Option<Vec<u8>> {
@@ -70,15 +85,17 @@ fn poll<P: Platform>() -> Option<Vec<u8>> {
                 };
                 let name = entry.connector.name();
                 entry.screen = super::add_screen::<P>(&name, entry.connector.kind(), scanout);
-                if entry.screen.is_some() {
-                    said = Some(notice(&name, true));
+                if let Some(id) = entry.screen {
+                    said = Some(connected_notice(&name, id));
                 }
             }
             (false, Some(id)) => {
                 entry.screen = None;
                 if let Some(scanout) = super::remove_screen::<P>(id) {
                     entry.connector.dark(scanout);
-                    said = Some(notice(&entry.connector.name(), false));
+                    said = Some(
+                        alloc::format!("{} disconnected", entry.connector.name()).into_bytes(),
+                    );
                 }
             }
             _ => {}

@@ -56,7 +56,7 @@ pub const DEFAULT_SIZE: (u32, u32) = (640, 440);
 /// The smallest content the user may resize it to: the three cards must fit the pane.
 pub const MINIMUM_SIZE: (u32, u32) = (640, 360);
 /// The most widgets the window holds.
-pub const CAPACITY: usize = 283
+pub const CAPACITY: usize = 291
     + BANNER_WIDGETS
     + crate::management_pane::WIDGETS
     + windows_pane::WIDGETS
@@ -126,7 +126,6 @@ const SET_BUTTON: (i32, i32, i32, i32) = (352, 150, 96, 28);
 const STATUS_LINE: i32 = 196;
 const REMEDY_LINE: i32 = 216;
 const DATE_AND_TIME_PANE_HEIGHT: i32 = 408;
-const DISPLAY_PANE_HEIGHT: i32 = 428;
 
 const LAYOUT_LIST: (i32, i32, i32, i32) = (16, 64, 208, 96);
 const LAYOUT_ROW: i32 = 24;
@@ -311,6 +310,17 @@ const PANE_WORDS: [&[&str]; 15] = [
         "landscape",
         "upside down",
         "sideways",
+        "second screen",
+        "external display",
+        "mirror",
+        "extend",
+        "projector",
+        "HDMI",
+        "DisplayPort",
+        "USB-C",
+        "arrange",
+        "main screen",
+        "primary",
     ],
     &[
         "sound",
@@ -709,6 +719,10 @@ pub enum Request {
     /// `DISPLAY_ROTATIONS`, then say how both went ([`SettingsWindow::display_rotation_saved`],
     /// D333).
     SetDisplayRotation(usize),
+    /// Save, then apply, several-screens setting `.0` (0 `display.arrangement`, 1
+    /// `display.main`, 2 `display.others`) as its value numbered `.1`, then say how both went
+    /// ([`SettingsWindow::display_screens_saved`], #231).
+    SetDisplayScreens(u32, usize),
     /// Save this mouse or key preference, then apply it, then say how both went
     /// ([`SettingsWindow::input_changed`]) (D195).
     ChangeInput(InputChange),
@@ -1386,7 +1400,10 @@ impl SettingsWindow {
         let panes: [WidgetId; PANES.len()] = core::array::from_fn(|pane| match pane {
             ABOUT => build.pane(scroll, Length::Fill(0)),
             DATE_AND_TIME => build.pane(scroll, Length::Px(DATE_AND_TIME_PANE_HEIGHT)),
-            DISPLAY => build.pane(scroll, Length::Px(DISPLAY_PANE_HEIGHT)),
+            DISPLAY => build.pane(
+                scroll,
+                Length::Px(crate::input_panes::display_pane_height(facts)),
+            ),
             POWER => build.pane(scroll, Length::Px(POWER_PANE_HEIGHT)),
             SOUND => build.pane(scroll, Length::Px(crate::sound_pane::SOUND_PANE_HEIGHT)),
             ACCESSIBILITY => build.pane(scroll, Length::Px(ACCESSIBILITY_PANE_HEIGHT)),
@@ -1908,6 +1925,44 @@ impl SettingsWindow {
             .rotation_saved(&mut self.tree, &self.facts, saved, applied);
     }
 
+    /// How setting a several-screens setting went ([`Request::SetDisplayScreens`]): saved,
+    /// then applied (#231).
+    pub fn display_screens_saved(
+        &mut self,
+        key: u32,
+        index: usize,
+        saved: Result<(), Errno>,
+        applied: Result<(), Errno>,
+    ) {
+        if saved.is_ok()
+            && let Some(setting) = self.facts.screen_settings.get_mut(key as usize)
+        {
+            *setting = index;
+        }
+        self.display
+            .screens_saved(&mut self.tree, &self.facts, saved, applied);
+    }
+
+    /// The screens are now `screens` (`ScreensChanged`, #231): the Display pane's rows show,
+    /// hide and move, and the pane takes its new height.
+    pub fn screens_changed(
+        &mut self,
+        screens: (
+            [eggos_toolkit::window::ScreenName; eggos_toolkit::window::MOST_SCREENS],
+            usize,
+        ),
+        settings: [usize; 3],
+    ) {
+        (self.facts.screens, self.facts.screen_count) = screens;
+        self.facts.screen_settings = settings;
+        self.display.screens_changed(&mut self.tree, &self.facts);
+        let height = self.display.height(&self.facts);
+        self.tree.set_place(
+            self.widgets.panes[DISPLAY],
+            Place::at(0, 0, Length::Fill(0), Length::Px(height)),
+        );
+    }
+
     /// How saving the display's size went ([`Request::SetDisplayResolution`]).
     pub fn display_resolution_saved(&mut self, size: Option<(u32, u32)>, saved: Result<(), Errno>) {
         if saved.is_ok() {
@@ -2216,7 +2271,7 @@ impl SettingsWindow {
                 Length::Px(if content.is_some() {
                     display
                 } else {
-                    DISPLAY_PANE_HEIGHT
+                    crate::input_panes::display_pane_height(&self.facts)
                 }),
             ),
         );

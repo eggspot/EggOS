@@ -972,14 +972,198 @@ fn light_qualcomm_dp(
     probe: &mut dyn Probe,
     dpu: &Dpu<Mmio>,
     dpu_start: u64,
-) -> Option<Result<DpuLit, ProbeError>> {
+) -> Option<(usize, Result<DpuLit, ProbeError>)> {
     let blob = probe.device_tree()?;
     dp_controllers(blob, dpu_start)
         .into_iter()
         .find_map(|controller| {
+            let number = controller.2;
             let output = dp_output(probe, blob, controller)?;
-            light_dp_output(probe, dpu, &output)
+            Some((number, light_dp_output(probe, dpu, &output)?))
         })
+}
+
+const SHOWN_BY_FIRMWARE: u16 = u16::MAX;
+
+static SPARE_ROUTE_TAKEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg_attr(not(any(test, feature = "qualcomm-adsp")), expect(unused_variables))]
+fn usb_c_hot_plug(phy_start: u64) -> Option<bool> {
+    #[cfg(any(test, feature = "qualcomm-adsp"))]
+    return super::qualcomm_adsp::display_port_hot_plug(phy_start);
+    #[cfg(not(any(test, feature = "qualcomm-adsp")))]
+    return None;
+}
+
+fn pause_after(template: &super::Deadline, microseconds: u32) {
+    let mut deadline = template.again_after(u64::from(microseconds.div_ceil(1000)));
+    while deadline.keep_waiting() {
+        core::hint::spin_loop();
+    }
+}
+
+struct DpConnector {
+    dpu_window: (usize, usize),
+    generation: Generation,
+    output: DpOutput<Mmio>,
+    name: alloc::string::String,
+    route: qualcomm_dpu::Scanout,
+    phy_start: u64,
+    template: super::Deadline,
+    buffers: Option<(u64, [Buffer; 2])>,
+}
+
+impl DpConnector {
+    fn dpu(&self) -> Dpu<Mmio> {
+        // SAFETY: the DPU's register block stays mapped for good; each route has its own registers.
+        let regs = unsafe { Mmio::new(self.dpu_window.0, self.dpu_window.1) };
+        Dpu::new(regs, self.generation)
+    }
+
+    fn frame_buffers(&mut self, bytes: u64) -> Option<[Buffer; 2]> {
+        if let Some((held, buffers)) = self.buffers
+            && held >= bytes
+        {
+            return Some(buffers);
+        }
+        let buffers = [
+            crate::display::flipping::late_buffer(bytes, true)?,
+            crate::display::flipping::late_buffer(bytes, true)?,
+        ];
+        self.buffers = Some((bytes, buffers));
+        Some(buffers)
+    }
+
+    fn light_route(&mut self) -> Option<alloc::boxed::Box<dyn crate::display::Scanout>> {
+        if let DpPhy::Combo(phy) = &mut self.output.phy {
+            phy.plug = type_c_plug(self.phy_start);
+        }
+        let template = self.template;
+        let mut pause = |microseconds| pause_after(&template, microseconds);
+        let mut deadline = template.again_after(SINK_ANSWER_MS);
+        let (timing, link) = self
+            .output
+            .preferred_timing(&mut || deadline.keep_waiting(), &mut pause)?;
+        let stride = timing.width * 4;
+        let buffers = self.frame_buffers(u64::from(stride) * u64::from(timing.height))?;
+        let dpu = self.dpu();
+        let mut deadline = template.again_after(MODE_SET_MS);
+        let scanout = self
+            .output
+            .light(
+                &dpu,
+                self.route,
+                (&timing, link),
+                (buffers[0].address, stride),
+                &mut || deadline.keep_waiting(),
+                &mut pause,
+            )
+            .ok()?;
+        crate::display::flipping::flipping_scanout(
+            DpuEngine { dpu, scanout },
+            (timing.width, timing.height, stride),
+            buffers,
+        )
+    }
+}
+
+impl crate::display::hot_plug::Connector for DpConnector {
+    fn name(&self) -> alloc::string::String {
+        self.name.clone()
+    }
+
+    fn sink_present(&mut self) -> bool {
+        usb_c_hot_plug(self.phy_start).unwrap_or_else(|| self.output.dp.sink_connected())
+    }
+
+    fn light(&mut self) -> Option<alloc::boxed::Box<dyn crate::display::Scanout>> {
+        use core::sync::atomic::Ordering;
+        if SPARE_ROUTE_TAKEN.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let lit = self.light_route();
+        if lit.is_none() {
+            SPARE_ROUTE_TAKEN.store(false, Ordering::Release);
+        }
+        lit
+    }
+
+    fn dark(&mut self, scanout: alloc::boxed::Box<dyn crate::display::Scanout>) {
+        drop(scanout);
+        SPARE_ROUTE_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+fn dpu_window(probe: &mut dyn Probe, id: DeviceId) -> Option<(usize, usize)> {
+    let region = probe.table().get(id)?.regions().next()?;
+    let virt = probe.map_window(region).ok()?;
+    Some((virt, region.len() as usize))
+}
+
+struct ConnectorPlan {
+    generation: Generation,
+    dpu_start: u64,
+    lit_controller: Option<usize>,
+    route: qualcomm_dpu::Scanout,
+    firmware_lit: bool,
+}
+
+fn register_dp_connectors(probe: &mut dyn Probe, id: DeviceId, plan: ConnectorPlan) {
+    let Some(blob) = probe.device_tree() else {
+        return;
+    };
+    let Ok(tree) = fdt::Fdt::new(blob) else {
+        return;
+    };
+    let Some(window) = dpu_window(probe, id) else {
+        return;
+    };
+    let template = probe.deadline(0);
+    for controller in dp_controllers(blob, plan.dpu_start) {
+        let (ordinal, _, number) = controller;
+        if number == EDP_CONTROLLER || Some(number) == plan.lit_controller {
+            continue;
+        }
+        let phy = device_tree::follow(&tree, ordinal, b"phys");
+        let phy_start = phy
+            .and_then(|phy| tree.registers(phy))
+            .map_or(0, |(start, _)| start);
+        let usb_c = phy.is_some_and(|phy| {
+            tree.property(phy, b"compatible").is_some_and(|list| {
+                list.split(|&byte| byte == 0)
+                    .any(|compatible| qualcomm_qmp_dp::Version::of_compatible(compatible).is_some())
+            })
+        });
+        let Some(output) = dp_output(probe, blob, controller) else {
+            continue;
+        };
+        let mut deadline = template.again_after(SINK_ANSWER_MS);
+        if !output.clocks.start_aux(&mut || deadline.keep_waiting()) {
+            continue;
+        }
+        output.dp.enable_hot_plug();
+        let name = match usb_c {
+            true => alloc::format!("USB-C {}", number + 1),
+            false => alloc::format!("DisplayPort {}", number + 1),
+        };
+        let mut connector = DpConnector {
+            dpu_window: window,
+            generation: plan.generation,
+            output,
+            name,
+            route: plan.route,
+            phy_start,
+            template,
+            buffers: None,
+        };
+        let shown =
+            plan.firmware_lit && crate::display::hot_plug::Connector::sink_present(&mut connector);
+        crate::display::hot_plug::register(
+            alloc::boxed::Box::new(connector),
+            shown.then_some(SHOWN_BY_FIRMWARE),
+        );
+    }
 }
 
 const DSI_COMMAND_BYTES: usize = 4096;
@@ -1125,11 +1309,26 @@ fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeEr
         .and_then(|node| node.regions().next())
         .map_or(0, |region| region.start);
     let dpu = Dpu::new(registers(probe, id)?, generation);
-    let lighted = match dpu.lit_pipe() {
-        Some(_) => None,
-        None => light_qualcomm_dp(probe, &dpu, dpu_start)
-            .or_else(|| light_dsi_panel(probe, &dpu, dpu_start)),
+    let (lit_controller, lighted) = match dpu.lit_pipe() {
+        Some(_) => (None, None),
+        None => match light_qualcomm_dp(probe, &dpu, dpu_start) {
+            Some((number, lit)) => (Some(number), Some(lit)),
+            None => (None, light_dsi_panel(probe, &dpu, dpu_start)),
+        },
     };
+    let firmware_route = dpu.lit_pipe().map(|lit| lit.scanout);
+    let route = match firmware_route {
+        Some(lit) if lit == qualcomm_dpu::SECOND_ROUTE => qualcomm_dpu::FIRST_ROUTE,
+        _ => qualcomm_dpu::SECOND_ROUTE,
+    };
+    let plan = ConnectorPlan {
+        generation,
+        dpu_start,
+        lit_controller,
+        route,
+        firmware_lit: firmware_route.is_some() && lighted.is_none(),
+    };
+    register_dp_connectors(probe, id, plan);
     if let Some(lit) = lighted {
         let (width, height, stride, buffers, scanout) = lit?;
         return install_flipping(DpuEngine { dpu, scanout }, (width, height, stride), buffers);

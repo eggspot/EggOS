@@ -111,6 +111,16 @@ pub fn type_c_plug(phy_start: u64) -> Option<TypeCPlug> {
         .and_then(|port| port.plug)
 }
 
+/// Whether a DisplayPort sink asserts hot-plug on the USB-C port whose DisplayPort PHY's
+/// registers start at `phy_start` (#231), when that port is one the ADSP reports.
+pub fn display_port_hot_plug(phy_start: u64) -> Option<bool> {
+    PORTS
+        .lock()
+        .iter()
+        .find(|port| port.phy_start == phy_start)
+        .map(|port| port.hot_plug)
+}
+
 /// How many times a DisplayPort sink was plugged, unplugged or raised a hot-plug interrupt on
 /// a USB-C port: what a display driver watches to light a screen again.
 pub fn hot_plug_events() -> u32 {

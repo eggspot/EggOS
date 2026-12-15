@@ -955,6 +955,9 @@ fn facts(server: Option<&WindowServer>) -> Facts {
         settings_file::keyboard_layout(&file[..length]).unwrap_or_else(|| saved_layouts.keeping(0));
     let keyboard = server.and_then(|server| server.keyboard().ok());
     let form = server.and_then(|server| server.form().ok());
+    let screens = server
+        .and_then(|server| server.screen_names().ok())
+        .unwrap_or_default();
     Facts {
         version: env!("CARGO_PKG_VERSION"),
         architecture: architecture(),
@@ -1022,7 +1025,33 @@ fn facts(server: Option<&WindowServer>) -> Facts {
                     .position(|rotation| rotation.as_bytes() == chosen)
             })
             .unwrap_or(0),
+        screens: screens.0,
+        screen_count: screens.1,
+        screen_settings: screen_settings(&file[..length]),
     }
+}
+
+fn screens_key(key: u32) -> (&'static str, &'static [&'static str]) {
+    match key {
+        0 => (
+            settings_file::DISPLAY_ARRANGEMENT,
+            &settings_file::DISPLAY_ARRANGEMENTS,
+        ),
+        1 => (settings_file::DISPLAY_MAIN, &settings_file::DISPLAY_MAINS),
+        _ => (
+            settings_file::DISPLAY_OTHERS,
+            &settings_file::DISPLAY_OTHERS_SIDES,
+        ),
+    }
+}
+
+fn screen_settings(file: &[u8]) -> [usize; 3] {
+    [0, 1, 2].map(|key| {
+        let (name, values) = screens_key(key);
+        settings_file::value(file, name)
+            .and_then(|chosen| values.iter().position(|value| value.as_bytes() == chosen))
+            .unwrap_or(0)
+    })
 }
 
 fn session_settings(file: &mut [u8; LARGEST + 1]) -> usize {
@@ -1435,6 +1464,26 @@ impl command::Machine for Machine {
     fn save_rotation(&mut self, index: usize) -> Result<(), &'static [u8]> {
         let rotation = settings_file::DISPLAY_ROTATIONS[index.min(4)];
         save_through_a_temporary_file(settings_file::DISPLAY_ROTATION, rotation)
+            .map_err(Errno::message)
+    }
+
+    fn save_screens(&mut self, key: u32, index: usize) -> Result<(), &'static [u8]> {
+        let (name, values) = screens_key(key);
+        save_through_a_temporary_file(name, values[index.min(values.len() - 1)])
+            .map_err(Errno::message)
+    }
+
+    fn apply_screens(&mut self, key: u32, index: usize) -> Result<(), &'static [u8]> {
+        let opened;
+        let server = match self.server.as_ref() {
+            Some(server) => server,
+            None => {
+                opened = WindowServer::open().map_err(Errno::message)?;
+                &opened
+            }
+        };
+        server
+            .set_screens(key, index as u32)
             .map_err(Errno::message)
     }
 
@@ -1970,6 +2019,18 @@ impl Application<CAPACITY> for Settings {
                 };
                 self.window.display_rotation_saved(index, saved, applied);
             }
+            Some(Request::SetDisplayScreens(key, index)) => {
+                let (name, values) = screens_key(key);
+                let value = values[index.min(values.len() - 1)];
+                let saved = save_through_a_temporary_file(name, value);
+                let applied = match (saved, self.server.as_ref()) {
+                    (Ok(()), Some(server)) => server.set_screens(key, index as u32),
+                    (Ok(()), None) => Err(Errno::EIO),
+                    (Err(error), _) => Err(error),
+                };
+                self.window
+                    .display_screens_saved(key, index, saved, applied);
+            }
             Some(Request::SetDisplayResolution(size)) => {
                 self.window
                     .display_resolution_saved(size, save_display_resolution(size));
@@ -2282,6 +2343,18 @@ impl Application<CAPACITY> for Settings {
         if self.window.pairing_counting_down() {
             self.window.show_network(network_read());
         }
+    }
+
+    fn screens_changed(&mut self, _now_ms: u32) {
+        let screens = self
+            .server
+            .as_ref()
+            .and_then(|server| server.screen_names().ok())
+            .unwrap_or_default();
+        let mut file = [0u8; LARGEST + 1];
+        let length = saved_settings(&mut file);
+        self.window
+            .screens_changed(screens, screen_settings(&file[..length]));
     }
 
     fn focused(&mut self, _now_ms: u32) {

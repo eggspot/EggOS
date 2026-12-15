@@ -56,6 +56,27 @@ const NOTICE_CAPACITY: usize = 64;
 const ON_SCREEN_KEYBOARD: usize = 0xc014_7731;
 const ON_SCREEN_KEYBOARD_SET_MODE: u32 = 3;
 const SET_ROTATION: usize = 0x4004_7732;
+const SET_SCREENS: usize = 0x4008_7747;
+const GET_SCREEN_NAMES: usize = 0x8104_7748;
+const SCREEN_NAMES_BYTES: usize = 260;
+const SCREEN_ENTRY: usize = 32;
+const SCREEN_NAME_BYTES: usize = 16;
+const SCREEN_MAIN: u32 = 1;
+const SCREEN_BUILT_IN: u32 = 2;
+
+/// The most screens [`WindowServer::screen_names`] lists.
+pub const MOST_SCREENS: usize = 8;
+
+/// A screen as the window server names it (`GET_SCREEN_NAMES`, #231): its name (`Built-in`,
+/// `HDMI 1`, ...), its device's size, whether it is the main one and whether it is built in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScreenName {
+    pub name: crate::text::Text<16>,
+    pub width: u32,
+    pub height: u32,
+    pub main: bool,
+    pub built_in: bool,
+}
 const MENU_POOL: usize = 8;
 const CAPS_LOCK_FLAG: u32 = 1;
 const KEYBOARD_FLAG: u32 = 2;
@@ -370,6 +391,43 @@ impl WindowServer {
     /// as 0 to 4) and turns the screen at once (`SET_ROTATION`, D330).
     pub fn set_rotation(&self, setting: u32) -> Result<(), Errno> {
         self.ioctl(SET_ROTATION, &mut setting.to_ne_bytes())
+    }
+
+    /// Makes several-screens setting `key` (0 `display.arrangement`, 1 `display.main`, 2
+    /// `display.others`) its value numbered `value` and lays the screens out again at once
+    /// (`SET_SCREENS`, #231).
+    pub fn set_screens(&self, key: u32, value: u32) -> Result<(), Errno> {
+        let mut request = [0u8; 8];
+        request[..4].copy_from_slice(&key.to_ne_bytes());
+        request[4..].copy_from_slice(&value.to_ne_bytes());
+        self.ioctl(SET_SCREENS, &mut request)
+    }
+
+    /// The screens, the main one first, and how many there are (`GET_SCREEN_NAMES`, #231).
+    pub fn screen_names(&self) -> Result<([ScreenName; MOST_SCREENS], usize), Errno> {
+        let mut reply = [0u8; SCREEN_NAMES_BYTES];
+        self.ioctl(GET_SCREEN_NAMES, &mut reply)?;
+        let count = (word(&reply, 0) as usize).min(MOST_SCREENS);
+        let mut screens = [ScreenName::default(); MOST_SCREENS];
+        for (index, screen) in screens.iter_mut().enumerate().take(count) {
+            let at = 4 + index * SCREEN_ENTRY;
+            let flags = word(&reply, at + 4);
+            let name = &reply[at + 16..at + 16 + SCREEN_NAME_BYTES];
+            let length = name
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(name.len());
+            *screen = ScreenName {
+                name: core::str::from_utf8(&name[..length])
+                    .unwrap_or("Screen")
+                    .into(),
+                width: word(&reply, at + 8),
+                height: word(&reply, at + 12),
+                main: flags & SCREEN_MAIN != 0,
+                built_in: flags & SCREEN_BUILT_IN != 0,
+            };
+        }
+        Ok((screens, count))
     }
 
     /// The on-screen keyboard (`ON_SCREEN_KEYBOARD`, D314) after `action` (0 status, 1 show,

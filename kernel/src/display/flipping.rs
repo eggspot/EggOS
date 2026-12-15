@@ -38,6 +38,7 @@ pub trait FlipEngine: Send {
 pub struct Buffer {
     pub address: u64,
     pub window: usize,
+    pub cached: bool,
 }
 
 /// The scanout over a [`FlipEngine`].
@@ -100,10 +101,12 @@ impl<E: FlipEngine> FlippingScanout<E> {
             let at = self.buffers[buffer].window + y as usize * self.stride + rect.x as usize * 4;
             for (index, pixel) in row.iter().enumerate() {
                 let place = (at + index * 4) as *mut u32;
-                // SAFETY: `window` maps the whole buffer, `stride` bytes a row for
-                // `mode.height` rows, write-combining, for this scanout alone; the rectangle is
-                // clipped to the mode.
+                // SAFETY: `window` maps the whole buffer for this scanout alone; `rect` is clipped.
                 unsafe { place.write_volatile(pixel.to_le()) };
+            }
+            if self.buffers[buffer].cached {
+                // SAFETY: the row's bytes lie inside the buffer, which this scanout alone uses.
+                unsafe { eggos_hal::cache::write_back_for_device(at as *const u8, row.len() * 4) };
             }
         }
     }
@@ -209,7 +212,39 @@ pub fn own_buffer(
     Ok(Buffer {
         address: physical,
         window,
+        cached: false,
     })
+}
+
+/// A framebuffer of `bytes` for a screen lit after boot (#231), when no write-combining window
+/// can be mapped: physically contiguous memory reached through the direct map, its rows written
+/// back from the caches as they are copied. `None` without the memory, or past 4 GiB for
+/// `below_4_gib` engines.
+pub fn late_buffer(bytes: u64, below_4_gib: bool) -> Option<Buffer> {
+    let region = DmaRegion::allocate_physically_contiguous(bytes as usize).ok()?;
+    let physical = region.physical();
+    if below_4_gib && physical + bytes > FOUR_GIGABYTES {
+        return None;
+    }
+    let window = eggos_drivers::dma::DmaMemory::as_mut_ptr(&region) as usize;
+    let _ = region;
+    Some(Buffer {
+        address: physical,
+        window,
+        cached: true,
+    })
+}
+
+/// The scanout of `engine` flipping between `buffers` of a `width` by `height` picture, rows
+/// `stride` bytes apart, for a screen added after boot (#231); `None` without memory for its
+/// frame.
+pub fn flipping_scanout<E: FlipEngine + 'static>(
+    engine: E,
+    (width, height, stride): (u32, u32, u32),
+    buffers: [Buffer; 2],
+) -> Option<alloc::boxed::Box<dyn Scanout>> {
+    let scanout = FlippingScanout::new(engine, Mode::new(width, height), stride as usize, buffers)?;
+    Some(alloc::boxed::Box::new(scanout))
 }
 
 /// Installs the kernel's display over `engine`, flipping between `buffers` of a `width` by
@@ -246,6 +281,7 @@ pub fn take_over<E: FlipEngine + 'static>(
         Buffer {
             address,
             window: firmware,
+            cached: false,
         },
         own,
     ];
