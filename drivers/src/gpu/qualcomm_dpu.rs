@@ -16,6 +16,11 @@
 //! covers the interface and the DisplayPort peripheral; DPU 4 names its one interface in
 //! `CTL_TOP` and flushes it by the interface's own bit. A second route (DMA pipe 1, mixer 1,
 //! control path 1) drives a second screen.
+//!
+//! A DSI panel in command mode (#232) holds its own frame: the interface's timing generator
+//! stays off, `CTL_TOP` selects command mode, a tear check on the route's ping-pong (DPU 4 to
+//! 6) or on the interface (DPU 7 and later) paces frames to the panel's tear signal, and every
+//! flip starts a frame through `CTL_START`.
 
 use crate::io::RegisterIo;
 
@@ -53,6 +58,26 @@ const MIXERS: usize = 6;
 const LAYER_EXTENSION_2: usize = 0x70;
 const LAYER_EXTENSION_4: usize = 0xb8;
 const CONTROL_FLUSH: usize = 0x18;
+const CONTROL_START: usize = 0x1c;
+const COMMAND_MODE_SELECT: u32 = 1 << 17;
+const DSC_ACTIVE: usize = 0xe8;
+const DSC_FLUSH: usize = 0x104;
+const FLUSH_DSC: u32 = 1 << 22;
+const TEAR_CHECK_ENABLE: usize = 0x00;
+const TEAR_SYNC_VSYNC: usize = 0x04;
+const TEAR_SYNC_HEIGHT: usize = 0x08;
+const TEAR_SYNC_WRITE_COUNT: usize = 0x0c;
+const TEAR_VSYNC_INIT: usize = 0x10;
+const TEAR_SYNC_THRESHOLD: usize = 0x18;
+const TEAR_START_POSITION: usize = 0x1c;
+const TEAR_READ_POINTER_IRQ: usize = 0x20;
+const INTERFACE_TEAR_CHECK: usize = 0x284;
+const VSYNC_COUNTER: u32 = 1 << 19;
+const HARDWARE_VSYNC: u32 = 1 << 20;
+const TEAR_SYNC_HEIGHT_VALUE: u32 = 0xfff0;
+const TEAR_THRESHOLD: u32 = 4;
+const VSYNC_CLOCK_HZ: u64 = 19_200_000;
+const PING_PONG_DSC_MODE: usize = 0xa0;
 const FLUSH_CONTROL: u32 = 1 << 17;
 const FLUSH_PERIPHERAL: u32 = 1 << 30;
 const FLUSH_INTERFACE: u32 = 1 << 31;
@@ -105,6 +130,7 @@ const HSYNC_SKEW: usize = 0x04c;
 const SYNC_POLARITY: usize = 0x050;
 const INTERFACE_CONFIG_2: usize = 0x060;
 const DATA_TIMING: u32 = 1 << 4;
+const DATA_COMPRESS: u32 = 1 << 12;
 const DISPLAY_DATA_HCONTROL: usize = 0x064;
 const ACTIVE_DATA_HCONTROL: usize = 0x068;
 const PANEL_FORMAT: usize = 0x090;
@@ -146,6 +172,18 @@ impl Generation {
             Self::Four | Self::Early => 0x1000 + index * 0x200,
             Self::Later => 0x15000 + index * 0x1000,
         }
+    }
+
+    fn ping_pong(self, index: usize) -> usize {
+        match self {
+            Self::Four | Self::Early => 0x70000 + index * 0x800,
+            Self::Later => 0x69000 + index * 0x1000,
+        }
+    }
+
+    /// Whether the DSC encoders are DSC 1.2's (DPU 7 and later).
+    pub fn dsc_1_2(self) -> bool {
+        self == Self::Later
     }
 
     fn interface(self, index: usize) -> usize {
@@ -239,6 +277,8 @@ pub struct Scanout {
     pub pipe: Pipe,
     pub mixer: usize,
     pub control_path: usize,
+    /// Whether each flip starts a frame itself: a command-mode panel (#232).
+    pub command_mode: bool,
 }
 
 /// What a DPU interface drives: a DisplayPort controller or a DSI host, by interface number.
@@ -262,6 +302,7 @@ pub const FIRST_ROUTE: Scanout = Scanout {
     pipe: Pipe::Dma(0),
     mixer: 0,
     control_path: 0,
+    command_mode: false,
 };
 
 /// The route for a second screen beside the first: DMA pipe 1, layer mixer 1, control path 1.
@@ -269,7 +310,16 @@ pub const SECOND_ROUTE: Scanout = Scanout {
     pipe: Pipe::Dma(1),
     mixer: 1,
     control_path: 1,
+    command_mode: false,
 };
+
+/// How a DSI interface is lit beyond video mode (#232): in command mode, and with the DSC
+/// encoder `dsc` compressing the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Lighting {
+    pub command_mode: bool,
+    pub dsc: Option<usize>,
+}
 
 /// What the firmware left a pipe showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,7 +367,12 @@ impl<R: RegisterIo> Dpu<R> {
         }
         let size = self.regs.read32(base + SOURCE_SIZE);
         let stride = self.regs.read32(base + SOURCE_STRIDE) & HALF_MASK;
-        Some((u64::from(address), size & HALF_MASK, size >> 16 & HALF_MASK, stride))
+        Some((
+            u64::from(address),
+            size & HALF_MASK,
+            size >> 16 & HALF_MASK,
+            stride,
+        ))
     }
 
     /// The first pipe with a 32-bit frame that a control path stages on a layer mixer.
@@ -335,6 +390,9 @@ impl<R: RegisterIo> Dpu<R> {
                             pipe,
                             mixer,
                             control_path,
+                            command_mode: self.regs.read32(control + CONTROL_TOP)
+                                & COMMAND_MODE_SELECT
+                                != 0,
                         },
                         address,
                         width,
@@ -358,6 +416,10 @@ impl<R: RegisterIo> Dpu<R> {
             .write32(scanout.pipe.base() + SOURCE_ADDRESS, address as u32);
         let (register, bits) = self.flush(scanout);
         self.regs.write32(register, bits);
+        if scanout.command_mode {
+            let control = self.generation.control_path(scanout.control_path);
+            self.regs.write32(control + CONTROL_START, 1);
+        }
     }
 
     /// Whether the last flip through `scanout` was taken.
@@ -376,8 +438,8 @@ impl<R: RegisterIo> Dpu<R> {
         let hsync_start = h_back_porch + timing.horizontal_sync_width;
         let hsync_end = h_period - timing.horizontal_sync_offset - 1;
         let display_h = hsync_end << 16 | hsync_start;
-        let configuration = self.regs.read32(base + INTERFACE_CONFIG)
-            & !(ACTIVE_H_ENABLED | ACTIVE_V_ENABLED);
+        let configuration =
+            self.regs.read32(base + INTERFACE_CONFIG) & !(ACTIVE_H_ENABLED | ACTIVE_V_ENABLED);
         let writes = [
             (TIMING_ENGINE, 0),
             (HSYNC_CONTROL, h_period << 16 | timing.horizontal_sync_width),
@@ -480,7 +542,224 @@ impl<R: RegisterIo> Dpu<R> {
         route: Scanout,
         output: Output,
         timing: &crate::edid::Timing,
+        framebuffer: (u64, u32),
+    ) -> Scanout {
+        self.light(route, output, timing, framebuffer, Lighting::default())
+    }
+
+    /// Lights DSI interface `interface` for a panel in command mode or with DSC (#232), as
+    /// [`Self::set_mode`] lights a video-mode one: `lighting` says which, and which DSC
+    /// encoder compresses the picture.
+    pub fn set_dsi_mode(
+        &self,
+        route: Scanout,
+        interface: usize,
+        timing: &crate::edid::Timing,
+        framebuffer: (u64, u32),
+        lighting: Lighting,
+    ) -> Scanout {
+        self.light(route, Output::Dsi(interface), timing, framebuffer, lighting)
+    }
+
+    /// Sets DSC encoder `encoder` to compress `dsc` from ping-pong `ping_pong` (#232): DSC
+    /// 1.1's encoders on DPU 4 to 6, DSC 1.2's (two to a block) from DPU 7.
+    pub fn set_dsc(
+        &self,
+        encoder: usize,
+        ping_pong: usize,
+        dsc: &super::dsc::Dsc,
+        command_mode: bool,
+    ) {
+        match self.generation.dsc_1_2() {
+            true => self.set_dsc_1_2(encoder, ping_pong, dsc, command_mode),
+            false => self.set_dsc_1_1(encoder, ping_pong, dsc, command_mode),
+        }
+    }
+
+    fn set_dsc_1_1(&self, encoder: usize, ping_pong: usize, dsc: &super::dsc::Dsc, command: bool) {
+        let base = 0x80000 + encoder * 0x400;
+        let video = if command { 0 } else { 1 << 2 };
+        let ten_bits = u32::from(dsc.panel.bits_per_component == 10);
+        let last_group = (dsc.panel.slice_width + 2) % 3;
+        let encoding = dsc.initial_lines(command) << 20
+            | last_group << 18
+            | dsc.bits_per_pixel_x16 << 8
+            | u32::from(dsc.panel.block_prediction) << 7
+            | dsc.line_buffer_depth << 3
+            | 1 << 1
+            | ten_bits;
+        let writes = [
+            (0x000, video),
+            (0x004, encoding),
+            (0x008, dsc.width << 16 | dsc.height),
+            (0x00c, dsc.panel.slice_width << 16 | dsc.panel.slice_height),
+            (0x010, dsc.chunk_bytes << 16),
+            (
+                0x014,
+                dsc.initial_decode_delay << 16 | dsc.initial_transmit_delay,
+            ),
+            (0x018, dsc.initial_scale),
+            (0x01c, dsc.scale_decrement_interval),
+            (0x020, dsc.scale_increment_interval),
+            (0x024, dsc.first_line_bpg_offset),
+            (0x028, dsc.next_line_bpg_offset << 16 | dsc.slice_bpg_offset),
+            (0x02c, dsc.initial_offset << 16 | dsc.final_offset),
+            (
+                0x030,
+                dsc.flatness_threshold() << 10 | dsc.flatness_max_qp << 5 | dsc.flatness_min_qp,
+            ),
+            (0x034, dsc.model_size),
+            (
+                0x038,
+                super::dsc::TARGET_OFFSETS.1 << 18
+                    | super::dsc::TARGET_OFFSETS.0 << 14
+                    | dsc.quant_increment_limits.1 << 9
+                    | dsc.quant_increment_limits.0 << 4
+                    | super::dsc::EDGE_FACTOR,
+            ),
+        ];
+        for (register, value) in writes {
+            self.regs.write32(base + register, value);
+        }
+        for (index, threshold) in dsc.buffer_thresholds.iter().enumerate() {
+            self.regs.write32(base + 0x03c + index * 4, *threshold);
+        }
+        for (index, range) in dsc.ranges.iter().enumerate() {
+            self.regs
+                .write32(base + 0x074 + index * 4, u32::from(range.min_qp));
+            self.regs
+                .write32(base + 0x0b0 + index * 4, u32::from(range.max_qp));
+            let offset = u32::from(range.bpg_offset as u8 & 0x3f);
+            self.regs.write32(base + 0x0ec + index * 4, offset);
+        }
+        if self.generation != Generation::Four {
+            let control = base + 0x1800 - 0x3fc * encoder;
+            self.regs.write32(control, ping_pong as u32 & 0x7);
+        }
+    }
+
+    fn set_dsc_1_2(&self, encoder: usize, ping_pong: usize, dsc: &super::dsc::Dsc, command: bool) {
+        let block = 0x80000 + (encoder / 2) * 0x1000;
+        let encoding = block + 0x100 + (encoder % 2) * 0x100;
+        let control = block + 0xf00 + (encoder % 2) * 0x80;
+        let slices = dsc.panel.slice_count;
+        self.regs.write32(block, (slices & 0x3) << 7);
+        let buffer_top = 2400 / slices.max(1) - 1;
+        let video = if command { 0 } else { 1 << 9 };
+        self.regs.write32(
+            encoding,
+            (dsc.initial_lines(command) & 0xff) | video | buffer_top << 18,
+        );
+        let main = u32::from(dsc.panel.version_minor & 0xf) << 28
+            | dsc.bits_per_pixel_x16 << 10
+            | u32::from(dsc.panel.block_prediction) << 20
+            | 1 << 4
+            | (dsc.line_buffer_depth & 0xf) << 6
+            | (dsc.panel.bits_per_component & 0xf);
+        let flatness = (dsc.flatness_min_qp & 0x1f)
+            | (dsc.flatness_max_qp & 0x1f) << 5
+            | (dsc.flatness_threshold() & 0xff) << 10;
+        let rate_control = super::dsc::EDGE_FACTOR
+            | (dsc.quant_increment_limits.0 & 0x1f) << 8
+            | (dsc.quant_increment_limits.1 & 0x1f) << 13
+            | super::dsc::TARGET_OFFSETS.0 << 20
+            | super::dsc::TARGET_OFFSETS.1 << 24;
+        let writes = [
+            (0x30, main),
+            (0x34, dsc.width & 0xffff | (dsc.height & 0xffff) << 16),
+            (
+                0x38,
+                dsc.panel.slice_width & 0xffff | (dsc.panel.slice_height & 0xffff) << 16,
+            ),
+            (0x3c, dsc.chunk_bytes & 0xffff),
+            (
+                0x40,
+                dsc.initial_transmit_delay & 0xffff | (dsc.initial_decode_delay & 0xffff) << 16,
+            ),
+            (0x44, dsc.initial_scale & 0x3f),
+            (
+                0x48,
+                dsc.scale_increment_interval & 0xffff
+                    | (dsc.scale_decrement_interval & 0x7ff) << 16,
+            ),
+            (0x4c, dsc.first_line_bpg_offset & 0x1f),
+            (
+                0x50,
+                dsc.next_line_bpg_offset & 0xffff | (dsc.slice_bpg_offset & 0xffff) << 16,
+            ),
+            (
+                0x54,
+                dsc.initial_offset & 0xffff | (dsc.final_offset & 0xffff) << 16,
+            ),
+            (0x58, 0),
+            (0x5c, flatness),
+            (0x60, dsc.model_size & 0xffff),
+            (0x64, rate_control),
+        ];
+        for (register, value) in writes {
+            self.regs.write32(encoding + register, value);
+        }
+        let thresholds = dsc.buffer_thresholds;
+        for (word, group) in thresholds.chunks(4).enumerate() {
+            let packed = group
+                .iter()
+                .enumerate()
+                .fold(0, |packed, (index, &threshold)| {
+                    packed | threshold << (8 * index)
+                });
+            self.regs.write32(encoding + 0x68 + word * 4, packed);
+        }
+        for (word, group) in dsc.ranges.chunks(5).enumerate() {
+            let (mut minimum, mut maximum, mut offsets) = (0, 0, 0);
+            for (index, range) in group.iter().enumerate() {
+                minimum |= u32::from(range.min_qp) << (5 * index);
+                maximum |= u32::from(range.max_qp) << (5 * index);
+                offsets |= u32::from(range.bpg_offset as u8 & 0x3f) << (6 * index);
+            }
+            self.regs.write32(encoding + 0x78 + word * 4, minimum);
+            self.regs.write32(encoding + 0x84 + word * 4, maximum);
+            self.regs.write32(encoding + 0x90 + word * 4, offsets);
+        }
+        let mut wrapper = 1 << 0;
+        if dsc.panel.bits_per_component == 8 {
+            wrapper |= 1 << 11;
+        }
+        if command {
+            wrapper |= 1 << 17;
+        }
+        self.regs.write32(control + 0x04, wrapper);
+        self.regs.write32(control, ping_pong as u32 & 0x7);
+    }
+
+    fn set_tear_check(&self, block: usize, timing: &crate::edid::Timing) {
+        let h_total = u64::from(timing.width + timing.horizontal_blank);
+        let pixel_hz = u64::from(timing.clock_khz).max(1) * 1000;
+        let vsync_count = (VSYNC_CLOCK_HZ * h_total / pixel_hz) as u32;
+        let height = timing.height;
+        for (register, value) in [
+            (
+                TEAR_SYNC_VSYNC,
+                VSYNC_COUNTER | HARDWARE_VSYNC | (vsync_count & 0x7_ffff),
+            ),
+            (TEAR_SYNC_HEIGHT, TEAR_SYNC_HEIGHT_VALUE),
+            (TEAR_VSYNC_INIT, height),
+            (TEAR_READ_POINTER_IRQ, height + 1),
+            (TEAR_START_POSITION, height),
+            (TEAR_SYNC_THRESHOLD, TEAR_THRESHOLD << 16 | TEAR_THRESHOLD),
+            (TEAR_SYNC_WRITE_COUNT, height + TEAR_THRESHOLD + 1),
+            (TEAR_CHECK_ENABLE, 1),
+        ] {
+            self.regs.write32(block + register, value);
+        }
+    }
+
+    fn light(
+        &self,
+        route: Scanout,
+        output: Output,
+        timing: &crate::edid::Timing,
         (address, stride): (u64, u32),
+        lighting: Lighting,
     ) -> Scanout {
         let interface = output.interface();
         let display_port = matches!(output, Output::DisplayPort(_));
@@ -532,18 +811,29 @@ impl<R: RegisterIo> Dpu<R> {
         let (flush, mut bits) = self.flush(route);
         match self.generation {
             Generation::Four => {
-                let selected = (interface as u32 + 1) << INTERFACE_SELECT_SHIFT;
+                let mut selected = (interface as u32 + 1) << INTERFACE_SELECT_SHIFT;
+                if lighting.command_mode {
+                    selected |= COMMAND_MODE_SELECT;
+                }
                 self.regs.write32(control + CONTROL_TOP, selected);
                 bits |= 1 << (31 - interface.min(3));
             }
             Generation::Early | Generation::Later => {
-                let top = match self.generation {
+                let mut top = match self.generation {
                     Generation::Later => DEFAULT_GROUP,
                     _ => 0,
                 };
+                if lighting.command_mode {
+                    top |= COMMAND_MODE_SELECT;
+                }
                 self.regs.write32(control + CONTROL_TOP, top);
-                self.regs
-                    .write32(control + INTERFACE_ACTIVE, interface_bit);
+                let encoders = lighting.dsc.map_or(0, |dsc| 1 << dsc);
+                self.regs.write32(control + DSC_ACTIVE, encoders);
+                if encoders != 0 {
+                    bits |= FLUSH_DSC;
+                    self.regs.write32(control + DSC_FLUSH, encoders);
+                }
+                self.regs.write32(control + INTERFACE_ACTIVE, interface_bit);
                 self.regs.write32(control + MERGE_ACTIVE, 0);
                 if self.generation == Generation::Later {
                     self.regs
@@ -561,21 +851,44 @@ impl<R: RegisterIo> Dpu<R> {
             self.regs
                 .write32(base + INTERFACE_MUX, mux | route.mixer as u32);
         }
-        match display_port {
-            true => self.set_interface_timing(base, timing),
-            false => self.set_dsi_timing(base, timing),
+        if lighting.dsc.is_some() && !self.generation.dsc_1_2() {
+            let ping_pong = self.generation.ping_pong(route.mixer);
+            self.regs.write32(ping_pong + PING_PONG_DSC_MODE, 1);
+        }
+        match (display_port, lighting.command_mode) {
+            (true, _) => self.set_interface_timing(base, timing),
+            (false, false) => self.set_dsi_timing(base, timing),
+            (false, true) => {
+                if self.generation != Generation::Four {
+                    let compressed = match lighting.dsc {
+                        Some(_) => DATA_COMPRESS,
+                        None => 0,
+                    };
+                    self.regs.write32(base + INTERFACE_CONFIG_2, compressed);
+                }
+                let tear_check = match self.generation {
+                    Generation::Later => base + INTERFACE_TEAR_CHECK,
+                    _ => self.generation.ping_pong(route.mixer),
+                };
+                self.set_tear_check(tear_check, timing);
+            }
         }
         if self.generation != Generation::Four {
-            self.regs
-                .write32(control + INTERFACE_FLUSH, interface_bit);
+            self.regs.write32(control + INTERFACE_FLUSH, interface_bit);
             if display_port {
-                self.regs
-                    .write32(control + PERIPHERAL_FLUSH, interface_bit);
+                self.regs.write32(control + PERIPHERAL_FLUSH, interface_bit);
             }
         }
         self.regs.write32(flush, bits);
-        self.regs.write32(base + TIMING_ENGINE, 1);
-        route
+        if lighting.command_mode {
+            self.regs.write32(control + CONTROL_START, 1);
+        } else {
+            self.regs.write32(base + TIMING_ENGINE, 1);
+        }
+        Scanout {
+            command_mode: lighting.command_mode,
+            ..route
+        }
     }
 }
 
@@ -594,7 +907,10 @@ mod tests {
         regs.script_reads(dma_3 + SOURCE_FORMAT, &[0x0002_37ff]);
         regs.script_reads(dma_3 + SOURCE_SIZE, &[1800 << 16 | 2880]);
         regs.script_reads(dma_3 + SOURCE_STRIDE, &[11520]);
-        let dpu = Dpu::new(regs, Generation::of_compatible(b"qcom,x1e80100-dpu").unwrap());
+        let dpu = Dpu::new(
+            regs,
+            Generation::of_compatible(b"qcom,x1e80100-dpu").unwrap(),
+        );
         let lit = dpu.lit_pipe().unwrap();
         assert_eq!(
             lit,
@@ -603,6 +919,7 @@ mod tests {
                     pipe: Pipe::Dma(3),
                     mixer: 0,
                     control_path: 1,
+                    command_mode: false,
                 },
                 address: 0xe000_0000,
                 width: 2880,
@@ -633,7 +950,10 @@ mod tests {
         assert_eq!((lit.scanout.mixer, lit.scanout.control_path), (5, 1));
         assert_eq!(mixer_flush_bit(5), 1 << 20);
         assert_eq!(Generation::of_compatible(b"qcom,mdp5"), None);
-        assert_eq!(Generation::of_compatible(b"qcom,sdm845-dpu"), Some(Generation::Four));
+        assert_eq!(
+            Generation::of_compatible(b"qcom,sdm845-dpu"),
+            Some(Generation::Four)
+        );
     }
 
     fn edp_timing() -> crate::edid::Timing {
@@ -674,11 +994,24 @@ mod tests {
     #[test]
     fn an_sdm845_names_its_display_port_interface_in_ctl_top_and_flushes_it_by_bit_31() {
         let dpu = Dpu::new(FakeRegs::default(), Generation::Four);
-        dpu.set_mode(FIRST_ROUTE, Output::DisplayPort(0), &edp_timing(), (0x9000_0000, 11520));
+        dpu.set_mode(
+            FIRST_ROUTE,
+            Output::DisplayPort(0),
+            &edp_timing(),
+            (0x9000_0000, 11520),
+        );
         let writes = dpu.regs.writes();
         assert!(writes.contains(&(0x1000 + CONTROL_TOP, 1 << 4)));
-        assert!(!writes.iter().any(|&(register, _)| register == 0x1000 + INTERFACE_ACTIVE));
-        assert!(!writes.iter().any(|&(register, _)| register == 0x6a000 + INTERFACE_MUX));
+        assert!(
+            !writes
+                .iter()
+                .any(|&(register, _)| register == 0x1000 + INTERFACE_ACTIVE)
+        );
+        assert!(
+            !writes
+                .iter()
+                .any(|&(register, _)| register == 0x6a000 + INTERFACE_MUX)
+        );
         assert!(writes.contains(&(0x1018, 1 << 11 | 1 << 6 | 1 << 17 | 1 << 31)));
         assert_eq!(writes.last(), Some(&(0x6a000 + TIMING_ENGINE, 1)));
     }
@@ -686,13 +1019,22 @@ mod tests {
     #[test]
     fn a_second_screen_takes_dma_1_mixer_1_and_control_path_1() {
         let dpu = Dpu::new(FakeRegs::default(), Generation::Early);
-        dpu.set_mode(SECOND_ROUTE, Output::DisplayPort(0), &edp_timing(), (0x9000_0000, 11520));
+        dpu.set_mode(
+            SECOND_ROUTE,
+            Output::DisplayPort(0),
+            &edp_timing(),
+            (0x9000_0000, 11520),
+        );
         let writes = dpu.regs.writes();
         assert!(writes.contains(&(0x26000 + SOURCE_FORMAT, XRGB8888_FORMAT)));
         assert!(writes.contains(&(0x45004, 1800 << 16 | 2880)));
         assert!(writes.contains(&(0x1200 + 4, 1 << 21 | BORDER_OUT)));
         assert!(writes.contains(&(0x6a000 + INTERFACE_MUX, 1)));
-        assert!(!writes.iter().any(|&(register, _)| register == 0x1200 + FETCH_ACTIVE));
+        assert!(
+            !writes
+                .iter()
+                .any(|&(register, _)| register == 0x1200 + FETCH_ACTIVE)
+        );
     }
 
     #[test]
@@ -718,6 +1060,10 @@ mod tests {
         assert!(writes.contains(&(interface + DISPLAY_VSTART, 20 * 1220)));
         assert!(writes.contains(&(interface + ACTIVE_HCONTROL, 0)));
         assert!(writes.contains(&(0x1018, 1 << 11 | 1 << 6 | 1 << 17 | 1 << 31)));
-        assert!(!writes.iter().any(|&(register, _)| register == 0x1000 + PERIPHERAL_FLUSH));
+        assert!(
+            !writes
+                .iter()
+                .any(|&(register, _)| register == 0x1000 + PERIPHERAL_FLUSH)
+        );
     }
 }

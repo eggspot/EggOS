@@ -40,6 +40,21 @@ const TOTAL: usize = 0x028;
 const ACTIVE_HSYNC: usize = 0x02c;
 const ACTIVE_VSYNC_H: usize = 0x030;
 const ACTIVE_VSYNC_V: usize = 0x034;
+const COMMAND_CONFIG_0: usize = 0x03c;
+const COMMAND_RGB888: u32 = 8;
+const COMMAND_CONFIG_1: usize = 0x040;
+const WRITE_MEMORY_START: u32 = 0x2c;
+const WRITE_MEMORY_CONTINUE: u32 = 0x3c;
+const INSERT_DCS_COMMAND: u32 = 1 << 16;
+const STREAM_0_CONTROL: usize = 0x054;
+const STREAM_0_TOTAL: usize = 0x058;
+const DCS_LONG_WRITE: u32 = 0x39;
+const BLOCK_DMA_WITHIN_FRAME: u32 = 1 << 12;
+const MDP_CONTROL_2: usize = 0x1b4;
+const BURST_MODE: u32 = 1 << 16;
+const COMMAND_COMPRESSION: usize = 0x2a4;
+const COMMAND_COMPRESSION_2: usize = 0x2a8;
+const COMPRESSION_ENABLED: u32 = 1 << 0;
 const COMMAND_DMA: usize = 0x038;
 const DMA_FROM_FRAME_LOW_POWER: u32 = 1 << 28 | 1 << 26;
 const DMA_BASE: usize = 0x044;
@@ -395,10 +410,7 @@ impl<R: RegisterIo> DsiHost<R> {
             (VIDEO_CONFIG_1, 0),
             (COMMAND_DMA, DMA_FROM_FRAME_LOW_POWER),
             (TRIGGER, TEAR_EFFECT | SOFTWARE_DMA_TRIGGER),
-            (
-                CLOCK_TIMING,
-                (clock_post & 0x3f) << 8 | clock_pre & 0x3f,
-            ),
+            (CLOCK_TIMING, (clock_post & 0x3f) << 8 | clock_pre & 0x3f),
             (END_OF_TRANSMISSION, 0),
             (ERROR_MASK, ERRORS_MASKED),
             (CLOCKS, ALL_CLOCKS),
@@ -412,6 +424,90 @@ impl<R: RegisterIo> DsiHost<R> {
         self.write(
             CONTROL,
             CLOCK_LANE | lanes_enabled(lanes) | VIDEO_MODE | ENABLED,
+        );
+    }
+}
+
+/// How a DSC-compressed picture is packed into DSI packets: the bytes of one slice's line
+/// (its chunk), the slices across a line, and how many slices each packet carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Compression {
+    pub chunk_bytes: u32,
+    pub slices: u32,
+    pub slices_per_packet: u32,
+}
+
+impl Compression {
+    fn control(&self, data_type: u32) -> u32 {
+        let total = self.chunk_bytes * self.slices;
+        let packets_per_line = self.slices / self.slices_per_packet.max(1);
+        (data_type & 0x3f) << 8
+            | ((packets_per_line >> 1) & 0x3) << 6
+            | (total % 3) << 4
+            | COMPRESSION_ENABLED
+    }
+}
+
+impl<R: RegisterIo> DsiHost<R> {
+    /// Sends the DPU's frames in command mode on `lanes` lanes (#232): each frame a DCS
+    /// `write_memory_start` and its lines as long writes, started when the DPU triggers it after
+    /// the panel's tear signal; `compression` when the picture is DSC-compressed; the clock
+    /// lane's lead and trail `(clock_pre, clock_post)` in byte clocks.
+    pub fn start_command(
+        &self,
+        timing: &crate::edid::Timing,
+        lanes: u32,
+        (clock_pre, clock_post): (u32, u32),
+        compression: Option<Compression>,
+    ) {
+        let word_count = match compression {
+            Some(packing) => packing.chunk_bytes * packing.slices_per_packet + 1,
+            None => timing.width * 3 + 1,
+        };
+        let writes = [
+            (COMMAND_CONFIG_0, COMMAND_RGB888),
+            (
+                COMMAND_CONFIG_1,
+                WRITE_MEMORY_START | WRITE_MEMORY_CONTINUE << 8 | INSERT_DCS_COMMAND,
+            ),
+            (
+                STREAM_0_CONTROL,
+                (word_count & 0xffff) << 16 | DCS_LONG_WRITE,
+            ),
+            (
+                STREAM_0_TOTAL,
+                (timing.height & 0xffff) << 16 | timing.width & 0xffff,
+            ),
+            (COMMAND_DMA, DMA_FROM_FRAME_LOW_POWER),
+            (
+                TRIGGER,
+                TEAR_EFFECT | BLOCK_DMA_WITHIN_FRAME | SOFTWARE_DMA_TRIGGER,
+            ),
+            (CLOCK_TIMING, (clock_post & 0x3f) << 8 | clock_pre & 0x3f),
+            (END_OF_TRANSMISSION, 0),
+            (ERROR_MASK, ERRORS_MASKED),
+            (CLOCKS, ALL_CLOCKS),
+            (LANE_SWAP, 0),
+        ];
+        for (register, value) in writes {
+            self.write(register, value);
+        }
+        let control_2 = self.read(MDP_CONTROL_2);
+        self.write(MDP_CONTROL_2, control_2 | BURST_MODE);
+        if let Some(packing) = compression {
+            let control = self.read(COMMAND_COMPRESSION) & !0xffff;
+            self.write(
+                COMMAND_COMPRESSION,
+                control | packing.control(DCS_LONG_WRITE),
+            );
+            let widths = self.read(COMMAND_COMPRESSION_2) & !0xffff;
+            self.write(COMMAND_COMPRESSION_2, widths | packing.chunk_bytes & 0xffff);
+        }
+        let lane_control = self.read(LANE_CONTROL) & !HIGH_SPEED_FROM_PHY;
+        self.write(LANE_CONTROL, lane_control | CLOCK_LANE_HIGH_SPEED);
+        self.write(
+            CONTROL,
+            CLOCK_LANE | lanes_enabled(lanes) | COMMAND_MODE | ENABLED,
         );
     }
 }
@@ -637,8 +733,7 @@ impl<R: RegisterIo> Msm8916DisplayClocks<R> {
         configuration: u32,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> bool {
-        self.regs
-            .write32(root + ROOT_CONFIGURATION, configuration);
+        self.regs.write32(root + ROOT_CONFIGURATION, configuration);
         let command = self.regs.read32(root);
         self.regs.write32(root, command | ROOT_UPDATE);
         loop {

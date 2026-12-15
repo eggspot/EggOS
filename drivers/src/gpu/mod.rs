@@ -40,6 +40,7 @@ pub mod amd_dmcub;
 pub mod amd_dmub_command;
 pub mod amd_dp;
 pub mod analogix_dp;
+pub mod dsc;
 pub mod dsi_panels;
 pub mod dw_hdmi;
 pub mod dw_hdmi_qp;
