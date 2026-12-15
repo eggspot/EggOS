@@ -283,13 +283,16 @@ const RK3588_CLOCK_SELECT: usize = 0x300;
 const RK3588_CLOCK_GATE: usize = 0x800;
 const RK3588_SOFT_RESET: usize = 0xa00;
 const RK3588_PMU1: usize = 0x3_0000;
-const RK3588_HDMI0_GATES: [(usize, u32); 4] = [(60, 11), (61, 0), (72, 5), (52, 13)];
-const RK3588_PHY_RESETS: [(usize, u32); 2] = [(72, 14), (72, 12)];
+const RK3588_HDMI_GATES: [[(usize, u32); 4]; 2] = [
+    [(60, 11), (61, 0), (72, 5), (52, 13)],
+    [(61, 2), (61, 7), (72, 6), (52, 13)],
+];
+const RK3588_PHY_RESETS: [[(usize, u32); 2]; 2] = [[(72, 14), (72, 12)], [(73, 1), (72, 15)]];
 const RK3588_DCLK_VOP0_SELECT: usize = 112;
 const RK3588_DCLK_SOURCE_SHIFT: u32 = 7;
 const RK3588_DCLK_FROM_HDMI_PHY_0: u32 = 1;
 
-/// Which reset line of the first HDMI PHY.
+/// Which reset line of an HDMI PHY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rk3588PhyReset {
     Apb,
@@ -305,26 +308,31 @@ pub struct Rk3588Clocks<R: RegisterIo> {
 }
 
 impl<R: RegisterIo> Rk3588Clocks<R> {
-    /// Ungates the first HDMI transmitter's and PHY's clocks and VOP2 port 0's display clock,
-    /// and releases the PHY's own resets.
-    pub fn ungate_hdmi0(&self) {
-        for (gate, bit) in RK3588_HDMI0_GATES {
+    /// Ungates HDMI transmitter `hdmi`'s (0 or 1) and its PHY's clocks and VOP2 port 0's
+    /// display clock, and releases the PHY's own resets.
+    pub fn ungate_hdmi(&self, hdmi: usize) {
+        let hdmi = hdmi.min(1);
+        for (gate, bit) in RK3588_HDMI_GATES[hdmi] {
             self.regs
                 .write32(RK3588_CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
         }
-        for (register, bit) in RK3588_PHY_RESETS {
+        for (register, bit) in RK3588_PHY_RESETS[hdmi] {
             self.regs
                 .write32(RK3588_SOFT_RESET + 4 * register, masked(0, 0x1, bit));
         }
     }
 
-    /// Holds (`held`) or releases one of the first HDMI PHY's reset lines.
-    pub fn reset_hdmi_phy0(&self, line: Rk3588PhyReset, held: bool) {
-        let (block, register, bit) = match line {
-            Rk3588PhyReset::Apb => (0, 72, 5),
-            Rk3588PhyReset::Init => (RK3588_PMU1, 3, 11),
-            Rk3588PhyReset::Common => (RK3588_PMU1, 3, 12),
-            Rk3588PhyReset::Lanes => (RK3588_PMU1, 3, 13),
+    /// Holds (`held`) or releases one of HDMI PHY `phy`'s (0 or 1) reset lines.
+    pub fn reset_hdmi_phy(&self, phy: usize, line: Rk3588PhyReset, held: bool) {
+        let (block, register, bit) = match (phy.min(1), line) {
+            (0, Rk3588PhyReset::Apb) => (0, 72, 5),
+            (0, Rk3588PhyReset::Init) => (RK3588_PMU1, 3, 11),
+            (0, Rk3588PhyReset::Common) => (RK3588_PMU1, 3, 12),
+            (0, Rk3588PhyReset::Lanes) => (RK3588_PMU1, 3, 13),
+            (_, Rk3588PhyReset::Apb) => (0, 72, 6),
+            (_, Rk3588PhyReset::Init) => (RK3588_PMU1, 3, 15),
+            (_, Rk3588PhyReset::Common) => (RK3588_PMU1, 4, 0),
+            (_, Rk3588PhyReset::Lanes) => (RK3588_PMU1, 4, 1),
         };
         self.regs.write32(
             block + RK3588_SOFT_RESET + 4 * register,
@@ -332,11 +340,12 @@ impl<R: RegisterIo> Rk3588Clocks<R> {
         );
     }
 
-    /// Clocks VOP2 port 0 from the first HDMI PHY's PLL.
-    pub fn take_display_clock_from_hdmi_phy0(&self) {
+    /// Clocks VOP2 port 0 from HDMI PHY `phy`'s (0 or 1) PLL.
+    pub fn take_display_clock_from_hdmi_phy(&self, phy: usize) {
+        let source = RK3588_DCLK_FROM_HDMI_PHY_0 + phy.min(1) as u32;
         self.regs.write32(
             RK3588_CLOCK_SELECT + 4 * RK3588_DCLK_VOP0_SELECT,
-            masked(RK3588_DCLK_FROM_HDMI_PHY_0, 0x3, RK3588_DCLK_SOURCE_SHIFT),
+            masked(source, 0x3, RK3588_DCLK_SOURCE_SHIFT),
         );
     }
 }

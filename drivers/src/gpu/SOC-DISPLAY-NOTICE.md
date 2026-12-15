@@ -54,6 +54,14 @@ and `rockchip_drm_vop2.c`, `drivers/phy/rockchip/phy-rockchip-inno-dsidphy.c`,
 `panel-boe-th101mb31ig002-28a.c` and `panel-himax-hx8394.c` (GPL-2.0). The panels' modes and
 power-on sequences are the panel controllers' register values, and the D-PHY's timing table the
 hardware's.
+HDMI 2.0 scrambling and the RK3588's second HDMI output (#228: `hdmi_sink.rs`, the SCDC and
+scrambler parts of `dw_hdmi_qp.rs` and `dw_hdmi.rs`, the 594 MHz row of the Rockchip gen2 PHY
+table, and the HDMI 1 parts of `rockchip_cru.rs`, `rockchip_vop2.rs` and `rockchip_display.rs`)
+were learned the same way from Linux's `include/drm/display/drm_scdc.h`, `drm_scdc_helper.c`,
+`drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c` and `dw-hdmi.c`,
+`drivers/gpu/drm/rockchip/dw_hdmi-rockchip.c`, `dw_hdmi_qp-rockchip.c` and
+`rockchip_vop2_reg.c`, and `drivers/clk/rockchip/clk-rk3588.c` and `rst-rk3588.c` (GPL-2.0), and
+the HDMI 2.0 specification's SCDC register map.
 
 ## Rockchip VOP
 

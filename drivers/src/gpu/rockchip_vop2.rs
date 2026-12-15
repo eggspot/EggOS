@@ -30,9 +30,12 @@ const RK3568_MIPI_0_MUX_SHIFT: u32 = 16;
 const RK3568_MIPI_POLARITY_SHIFT: u32 = 16;
 const DISPLAY_INTERFACE_CONTROL: usize = 0x002c;
 const RK3588_HDMI0: u32 = 1 << 3;
-const RK3588_HDMI0_PORT_MASK: u32 = 0x3 << 16;
-const RK3588_HDMI0_DIVIDERS_MASK: u32 = 0x3 << 16 | 1 << 18;
-const RK3588_HDMI0_DIVIDERS: u32 = 2 << 16 | 1 << 18;
+const RK3588_HDMI1: u32 = 1 << 5;
+const RK3588_HDMI_ENABLES: [u32; 2] = [RK3588_HDMI0, RK3588_HDMI1];
+const RK3588_HDMI_PORT_SHIFTS: [u32; 2] = [16, 18];
+const RK3588_HDMI_DIVIDER_SHIFTS: [u32; 2] = [16, 20];
+const RK3588_HDMI_DIVIDERS_MASK: u32 = 0x3 | 1 << 2;
+const RK3588_HDMI_DIVIDERS: u32 = 2 | 1 << 2;
 const RK3588_IMMEDIATE_POLARITY: u32 = 1 << 28;
 const RK3588_PORT_CLOCK_CONTROL: usize = 0x0c;
 const RK3588_CORE_CLOCK_QUARTER: u32 = 2;
@@ -169,6 +172,12 @@ pub struct LitWindow {
     pub stride: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Vop2Output {
+    Hdmi(usize),
+    Mipi0,
+}
+
 /// One VOP2, through its registers in `regs`, flipping window `window` on port `port`.
 #[derive(Debug)]
 pub struct Vop2<R: RegisterIo> {
@@ -244,21 +253,32 @@ impl<R: RegisterIo> Vop2<R> {
     /// the frame at `address` (below 4 GiB), rows `stride` bytes apart; the display clock is
     /// the caller's to set.
     pub fn set_mode(&mut self, timing: &crate::edid::Timing, address: u64, stride: u32) {
-        self.set_mode_on(timing, (address, stride), false);
+        self.set_mode_on(timing, (address, stride), Vop2Output::Hdmi(0));
     }
 
     /// Lights port 0 like [`Self::set_mode`] on the RK3568's first MIPI DSI output instead of
     /// HDMI.
     pub fn set_dsi_mode(&mut self, timing: &crate::edid::Timing, address: u64, stride: u32) {
-        self.set_mode_on(timing, (address, stride), true);
+        self.set_mode_on(timing, (address, stride), Vop2Output::Mipi0);
+    }
+
+    /// Lights port 0 like [`Self::set_mode`] on the RK3588's HDMI output `hdmi` (0 or 1).
+    pub fn set_hdmi_mode(
+        &mut self,
+        timing: &crate::edid::Timing,
+        (address, stride): (u64, u32),
+        hdmi: usize,
+    ) {
+        self.set_mode_on(timing, (address, stride), Vop2Output::Hdmi(hdmi.min(1)));
     }
 
     fn set_mode_on(
         &mut self,
         timing: &crate::edid::Timing,
         (address, stride): (u64, u32),
-        mipi: bool,
+        output: Vop2Output,
     ) {
+        let mipi = output == Vop2Output::Mipi0;
         self.window = 0;
         self.port = 0;
         let pair = |high: u32, low: u32| (high & HALF_MASK) << 16 | low & HALF_MASK;
@@ -313,8 +333,8 @@ impl<R: RegisterIo> Vop2<R> {
                 pins | polarity << polarity_shift,
             );
         }
-        if self.chip == Chip::Rk3588 {
-            self.route_rk3588_hdmi0();
+        if let (Chip::Rk3588, Vop2Output::Hdmi(hdmi)) = (self.chip, output) {
+            self.route_rk3588_hdmi(hdmi);
         }
         let control = self.regs.read32(self.port_register(PORT_DISPLAY_CONTROL))
             & !(PORT_STANDBY | PORT_OUT_MODE_MASK);
@@ -407,24 +427,27 @@ impl<R: RegisterIo> Vop2<R> {
         let interfaces = self.regs.read32(DISPLAY_INTERFACES);
         match self.chip {
             Chip::Rk3568 => interfaces & RK3568_HDMI != 0,
-            Chip::Rk3588 => interfaces & RK3588_HDMI0 != 0,
+            Chip::Rk3588 => interfaces & (RK3588_HDMI0 | RK3588_HDMI1) != 0,
         }
     }
 
-    fn route_rk3588_hdmi0(&self) {
+    fn route_rk3588_hdmi(&self, hdmi: usize) {
         self.regs.write32(
             self.port_register(RK3588_PORT_CLOCK_CONTROL),
             RK3588_CORE_CLOCK_QUARTER,
         );
-        let interfaces = self.regs.read32(DISPLAY_INTERFACES) & !RK3588_HDMI0_PORT_MASK;
+        let port_shift = RK3588_HDMI_PORT_SHIFTS[hdmi];
+        let interfaces = self.regs.read32(DISPLAY_INTERFACES) & !(0x3 << port_shift);
         self.regs.write32(
             DISPLAY_INTERFACES,
-            interfaces | RK3588_HDMI0 | (self.port as u32) << 16,
+            interfaces | RK3588_HDMI_ENABLES[hdmi] | (self.port as u32) << port_shift,
         );
-        let dividers = self.regs.read32(DISPLAY_INTERFACE_CONTROL) & !RK3588_HDMI0_DIVIDERS_MASK;
+        let divider_shift = RK3588_HDMI_DIVIDER_SHIFTS[hdmi];
+        let dividers = self.regs.read32(DISPLAY_INTERFACE_CONTROL)
+            & !(RK3588_HDMI_DIVIDERS_MASK << divider_shift);
         self.regs.write32(
             DISPLAY_INTERFACE_CONTROL,
-            dividers | RK3588_HDMI0_DIVIDERS,
+            dividers | RK3588_HDMI_DIVIDERS << divider_shift,
         );
         let polarity = self.regs.read32(DISPLAY_INTERFACE_POLARITY);
         self.regs.write32(

@@ -61,7 +61,7 @@ use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::rockchip_display::{
     self, PanelLink, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
 };
-use eggos_drivers::gpu::rockchip_hdptx::{self, HdptxPhy};
+use eggos_drivers::gpu::rockchip_hdptx::HdptxPhy;
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::gpu::rockchip_vop2::{Chip, Vop2};
@@ -702,6 +702,37 @@ fn hdmi_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<Hdmi
     })
 }
 
+fn rk3588_hdmi(
+    calls: &ProbeCalls,
+    blob: &'static [u8],
+    output: usize,
+) -> Option<Rk3588Hdmi<Mmio>> {
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let (hdmi_node, _) = tree.nodes().map_while(Result::ok).enumerate().find(|(_, node)| {
+        let here = node
+            .reg_entries()
+            .next()
+            .and_then(|(start, _)| rockchip_display::rk3588_hdmi_output_of(start));
+        node.enabled && node.is_compatible(dw_hdmi_qp::COMPATIBLE) && here == Some(output)
+    })?;
+    let phy_node = device_tree::follow(&tree, hdmi_node, b"phys")?;
+    let phy_grf = device_tree::follow(&tree, phy_node, b"rockchip,grf")?;
+    Some(Rk3588Hdmi {
+        hdmi: DwHdmiQp::new(map_ordinal(calls, &tree, hdmi_node)?),
+        phy: HdptxPhy {
+            regs: map_ordinal(calls, &tree, phy_node)?,
+            grf: map_ordinal(calls, &tree, phy_grf)?,
+        },
+        clocks: Rk3588Clocks {
+            regs: mapped_node(calls, blob, rockchip_cru::RK3588_COMPATIBLE)?,
+        },
+        sys_grf: mapped_node(calls, blob, rockchip_display::RK3588_SYS_GRF_COMPATIBLE)?,
+        vo1_grf: mapped_node(calls, blob, rockchip_display::RK3588_VO1_GRF_COMPATIBLE)?,
+        vop_grf: mapped_node(calls, blob, rockchip_display::RK3588_VOP_GRF_COMPATIBLE)?,
+        output,
+    })
+}
+
 fn vop2_screen(
     calls: &ProbeCalls,
     vop: &Vop2<Mmio>,
@@ -713,21 +744,11 @@ fn vop2_screen(
     }
     let tree = device_tree(calls)?;
     if chip == Chip::Rk3588 {
-        let hdmi = Rk3588Hdmi {
-            hdmi: DwHdmiQp::new(mapped_node(calls, tree, dw_hdmi_qp::COMPATIBLE)?),
-            phy: HdptxPhy {
-                regs: mapped_node(calls, tree, rockchip_hdptx::COMPATIBLE)?,
-                grf: mapped_node(calls, tree, rockchip_hdptx::GRF_COMPATIBLE)?,
-            },
-            clocks: Rk3588Clocks {
-                regs: mapped_node(calls, tree, rockchip_cru::RK3588_COMPATIBLE)?,
-            },
-            sys_grf: mapped_node(calls, tree, rockchip_display::RK3588_SYS_GRF_COMPATIBLE)?,
-            vo1_grf: mapped_node(calls, tree, rockchip_display::RK3588_VO1_GRF_COMPATIBLE)?,
-            vop_grf: mapped_node(calls, tree, rockchip_display::RK3588_VOP_GRF_COMPATIBLE)?,
-        };
-        let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
-        return Some(Vop2Screen::Rk3588(hdmi, timing));
+        return (0..2).find_map(|output| {
+            let hdmi = rk3588_hdmi(calls, tree, output)?;
+            let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
+            Some(Vop2Screen::Rk3588(hdmi, timing))
+        });
     }
     let hdmi = Rk3568Hdmi {
         hdmi: DwHdmi::new(mapped_node(calls, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[1])?, 4),

@@ -44,6 +44,7 @@ pub mod dsi_panels;
 pub mod dw_hdmi;
 pub mod dw_hdmi_qp;
 pub mod dw_mipi_dsi;
+pub mod hdmi_sink;
 pub mod inno_dsi_dphy;
 pub mod intel;
 pub mod intel_aux;

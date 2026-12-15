@@ -51,11 +51,15 @@ const PHY_I2CM_DATAO_1: usize = 0x3022;
 const PHY_I2CM_DATAO_0: usize = 0x3023;
 const PHY_I2CM_OPERATION: usize = 0x3026;
 const MC_CLKDIS: usize = 0x4001;
+const MC_SOFTWARE_RESETS: usize = 0x4002;
+const TMDS_RESET_REQUEST: u8 = 0x02;
+const FC_SCRAMBLER: usize = 0x10e1;
 const MC_FLOWCTRL: usize = 0x4004;
 const MC_PHYRSTZ: usize = 0x4005;
 const MC_HEACPHY_RST: usize = 0x4007;
 const I2CM_SLAVE: usize = 0x7e00;
 const I2CM_ADDRESS: usize = 0x7e01;
+const I2CM_DATAO: usize = 0x7e02;
 const I2CM_DATAI: usize = 0x7e03;
 const I2CM_OPERATION: usize = 0x7e04;
 const I2CM_INT: usize = 0x7e05;
@@ -69,6 +73,7 @@ const HSYNC_HIGH: u8 = 0x20;
 const VSYNC_HIGH: u8 = 0x40;
 const DATA_ENABLE_HIGH: u8 = 0x10;
 const HDMI_MODE: u8 = 0x08;
+const HDCP_KEEPOUT: u8 = 0x80;
 const RGB_8_BITS: u8 = 0x01;
 const STUFF_ALL_CHANNELS: u8 = 0x07;
 const COLOR_DEPTH_24: u8 = 4 << 4;
@@ -90,6 +95,7 @@ const I2C_DONE: u8 = 0x02;
 const I2C_ERROR: u8 = 0x01;
 const I2CM_READ: u8 = 0x01;
 const I2CM_READ_SEGMENT: u8 = 0x02;
+const I2CM_WRITE: u8 = 0x10;
 const I2CM_DONE_POLARITY: u8 = 0x08;
 const I2CM_FAULT_POLARITIES: u8 = 0x80 | 0x08;
 const DDC_ADDRESS: u8 = 0x50;
@@ -134,7 +140,7 @@ pub struct Gen2Row {
 }
 
 /// Rockchip's gen2 PHY settings for 8-bit RGB, by pixel clock, up to HDMI 1.4's 340 MHz.
-pub const ROCKCHIP_GEN2_PHY: [Gen2Row; 13] = [
+pub const ROCKCHIP_GEN2_PHY: [Gen2Row; 14] = [
     row(27_000, 0x00b3, 0x0000, 0x0018, 0x8009, 0x0004, 0x0272),
     row(36_000, 0x00b3, 0x0000, 0x0018, 0x8009, 0x0004, 0x0272),
     row(40_000, 0x00b3, 0x0000, 0x0018, 0x8009, 0x0004, 0x0272),
@@ -148,6 +154,7 @@ pub const ROCKCHIP_GEN2_PHY: [Gen2Row; 13] = [
     row(148_500, 0x0051, 0x0003, 0x0000, 0x802b, 0x0004, 0x028d),
     row(297_000, 0x0040, 0x0003, 0x0000, 0x8039, 0x0005, 0x028d),
     row(340_000, 0x0040, 0x0003, 0x0000, 0x8039, 0x0005, 0x028d),
+    row(594_000, 0x1a40, 0x0003, 0x0000, 0x8039, 0x0000, 0x019d),
 ];
 
 const fn row(
@@ -236,13 +243,7 @@ impl<R: RegisterIo> DwHdmi<R> {
         out: &mut [u8; EDID_BLOCK_BYTES],
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), HdmiError> {
-        self.write(I2CM_SOFTRSTZ, 0);
-        self.write(I2CM_DIV, 0);
-        self.write(I2CM_INT, I2CM_DONE_POLARITY);
-        self.write(I2CM_CTLINT, I2CM_FAULT_POLARITIES);
-        self.write(IH_I2CM_STAT0, I2C_DONE | I2C_ERROR);
-        self.write(IH_MUTE_I2CM_STAT0, 0);
-        self.write(I2CM_SLAVE, DDC_ADDRESS);
+        self.ready_ddc(DDC_ADDRESS);
         let segment = block / 2;
         let base = (usize::from(block % 2)) * EDID_BLOCK_BYTES;
         if segment > 0 {
@@ -262,6 +263,33 @@ impl<R: RegisterIo> DwHdmi<R> {
             }
         }
         Ok(())
+    }
+
+    fn ready_ddc(&self, target: u8) {
+        self.write(I2CM_SOFTRSTZ, 0);
+        self.write(I2CM_DIV, 0);
+        self.write(I2CM_INT, I2CM_DONE_POLARITY);
+        self.write(I2CM_CTLINT, I2CM_FAULT_POLARITIES);
+        self.write(IH_I2CM_STAT0, I2C_DONE | I2C_ERROR);
+        self.write(IH_MUTE_I2CM_STAT0, 0);
+        self.write(I2CM_SLAVE, target);
+    }
+
+    /// Writes `value` to the sink's SCDC register `register` over the DDC.
+    pub fn write_scdc(
+        &self,
+        register: u8,
+        value: u8,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), HdmiError> {
+        self.ready_ddc(super::hdmi_sink::SCDC_ADDRESS);
+        self.write(I2CM_ADDRESS, register);
+        self.write(I2CM_DATAO, value);
+        self.write(I2CM_OPERATION, I2CM_WRITE);
+        match self.wait(IH_I2CM_STAT0, keep_waiting) {
+            Some(I2C_DONE) => Ok(()),
+            _ => Err(HdmiError::NoSink),
+        }
     }
 
     fn phy_write(
@@ -324,7 +352,8 @@ impl<R: RegisterIo> DwHdmi<R> {
     }
 
     /// Sends `timing` as 8-bit RGB through `phy`: in HDMI mode when `hdmi_mode` (the sink's
-    /// EDID names an HDMI sink), DVI mode otherwise.
+    /// EDID names an HDMI sink), DVI mode otherwise. Above 340 MHz the sink's descrambler is
+    /// switched on over SCDC and the transmitter scrambles, in HDMI mode.
     pub fn set_mode(
         &self,
         timing: &crate::edid::Timing,
@@ -339,10 +368,26 @@ impl<R: RegisterIo> DwHdmi<R> {
         if timing.vertical_sync_positive {
             configuration |= VSYNC_HIGH;
         }
-        if hdmi_mode {
+        let scrambling = super::hdmi_sink::needs_scrambling(timing.clock_khz);
+        if hdmi_mode || scrambling {
             configuration |= HDMI_MODE;
         }
+        if scrambling {
+            configuration |= HDCP_KEEPOUT;
+        }
         self.write(FC_INVIDCONF, configuration);
+        if scrambling {
+            let mut write = |register: u8, value: u8| {
+                self.write_scdc(register, value, &mut *keep_waiting).is_ok()
+            };
+            if !super::hdmi_sink::start_sink_scrambling(&mut write) {
+                return Err(HdmiError::NoSink);
+            }
+            self.write(MC_SOFTWARE_RESETS, !TMDS_RESET_REQUEST);
+            self.write(FC_SCRAMBLER, 1);
+        } else {
+            self.write(FC_SCRAMBLER, 0);
+        }
         let pairs = [
             (FC_INHACTV0, timing.width),
             (FC_INHBLANK0, timing.horizontal_blank),
@@ -395,7 +440,8 @@ mod tests {
         assert_eq!(gen2_row(&ROCKCHIP_GEN2_PHY, 25_175).unwrap().cpce, 0x00b3);
         let full_hd = gen2_row(&ROCKCHIP_GEN2_PHY, 148_500).unwrap();
         assert_eq!((full_hd.gmp, full_hd.symbol), (0x0003, 0x802b));
-        assert_eq!(gen2_row(&ROCKCHIP_GEN2_PHY, 594_000), None);
+        assert_eq!(gen2_row(&ROCKCHIP_GEN2_PHY, 594_000).unwrap().level, 0x019d);
+        assert_eq!(gen2_row(&ROCKCHIP_GEN2_PHY, 600_000), None);
     }
 
     #[test]

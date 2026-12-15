@@ -4,6 +4,7 @@
 //! a divider; the divider, even ones first, is then split into the PLL's three dividers.
 //! Pure arithmetic and a register walk over [`RegisterIo`], tested on the host.
 
+pub use super::hdmi_sink::{HdmiSink, SCRAMBLING_ABOVE_KHZ, hdmi_sink, scdc_tmds_config};
 use crate::io::RegisterIo;
 
 const GMBUS_SELECT: usize = 0xc5100;
@@ -23,20 +24,6 @@ const ACTIVE: u32 = 1 << 9;
 const EDID_ADDRESS: u32 = 0x50;
 const SCDC_ADDRESS: u32 = 0x54;
 const INDEX_SHIFT: u32 = 8;
-const SCDC_TMDS_CONFIG: u8 = 0x20;
-const SCDC_SCRAMBLING: u8 = 1 << 0;
-const SCDC_HIGH_RATIO: u8 = 1 << 1;
-const CEA_EXTENSION: u8 = 0x02;
-const VENDOR_BLOCK: u8 = 3;
-const HDMI_OUI: [u8; 3] = [0x03, 0x0c, 0x00];
-const HDMI_FORUM_OUI: [u8; 3] = [0xd8, 0x5d, 0xc4];
-const DEEP_COLOUR_30: u8 = 1 << 4;
-const DEEP_COLOUR_36: u8 = 1 << 5;
-const SCDC_PRESENT: u8 = 1 << 7;
-const TMDS_STEP_KHZ: u32 = 5_000;
-/// The highest TMDS character rate HDMI 1.4 runs without scrambling, in kHz.
-pub const SCRAMBLING_ABOVE_KHZ: u32 = 340_000;
-const LEGACY_MAX_TMDS_KHZ: u32 = 165_000;
 const AVI_TYPE: u8 = 0x82;
 const AVI_VERSION: u8 = 2;
 const AVI_LENGTH: u8 = 13;
@@ -178,73 +165,6 @@ pub fn write_scdc<R: RegisterIo>(
     }
     regs.write32(GMBUS_SELECT, 0);
     written
-}
-
-/// The SCDC `TMDS_Config` value for scrambling and the 1/40 clock ratio above 340 MHz.
-pub fn scdc_tmds_config(scrambling: bool) -> (u8, u8) {
-    let value = match scrambling {
-        true => SCDC_SCRAMBLING | SCDC_HIGH_RATIO,
-        false => 0,
-    };
-    (SCDC_TMDS_CONFIG, value)
-}
-
-/// What an HDMI sink's CEA extension says it takes (D787).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HdmiSink {
-    /// The highest TMDS character rate, in kHz.
-    pub max_tmds_khz: u32,
-    pub deep_colour_30: bool,
-    pub deep_colour_36: bool,
-    /// HDMI 2.0's status and control data channel, needed for scrambling.
-    pub scdc: bool,
-}
-
-impl Default for HdmiSink {
-    fn default() -> Self {
-        Self {
-            max_tmds_khz: LEGACY_MAX_TMDS_KHZ,
-            deep_colour_30: false,
-            deep_colour_36: false,
-            scdc: false,
-        }
-    }
-}
-
-/// The sink's HDMI and HDMI Forum vendor blocks in CEA extension block `extension`.
-pub fn hdmi_sink(extension: &[u8]) -> HdmiSink {
-    let mut sink = HdmiSink::default();
-    if extension.first() != Some(&CEA_EXTENSION) || extension.len() < 4 {
-        return sink;
-    }
-    let end = usize::from(extension[2]).clamp(4, extension.len());
-    let mut at = 4;
-    while at < end {
-        let tag = extension[at] >> 5;
-        let length = usize::from(extension[at] & 0x1f);
-        let Some(block) = extension.get(at + 1..at + 1 + length) else {
-            break;
-        };
-        if tag == VENDOR_BLOCK && block.len() >= 3 {
-            if block[..3] == HDMI_OUI {
-                if let Some(&flags) = block.get(5) {
-                    sink.deep_colour_30 = flags & DEEP_COLOUR_30 != 0;
-                    sink.deep_colour_36 = flags & DEEP_COLOUR_36 != 0;
-                }
-                if let Some(&max) = block.get(6).filter(|&&max| max != 0) {
-                    sink.max_tmds_khz = sink.max_tmds_khz.max(u32::from(max) * TMDS_STEP_KHZ);
-                }
-            }
-            if block[..3] == HDMI_FORUM_OUI {
-                if let Some(&max) = block.get(4).filter(|&&max| max != 0) {
-                    sink.max_tmds_khz = sink.max_tmds_khz.max(u32::from(max) * TMDS_STEP_KHZ);
-                }
-                sink.scdc = block.get(5).is_some_and(|flags| flags & SCDC_PRESENT != 0);
-            }
-        }
-        at += 1 + length;
-    }
-    sink
 }
 
 /// The deepest colour (bits a component: 12, 10 or 8) `sink` takes at `pixel_khz` within its

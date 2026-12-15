@@ -13,6 +13,7 @@
 use super::analogix_dp::{self, AnalogixDp};
 use super::dw_hdmi::{self, DwHdmi};
 use super::dw_hdmi_qp::DwHdmiQp;
+use super::hdmi_sink;
 use super::rockchip_hdptx::{self, HdptxPhy, HdptxReset};
 use super::dsi_panels::KnownPanel;
 use super::inno_dsi_dphy::{self, InnoDsiDphy};
@@ -40,9 +41,25 @@ pub struct RockchipHdmi<R: RegisterIo> {
     pub grf: R,
 }
 
+fn designware_sink<R: RegisterIo>(
+    hdmi: &DwHdmi<R>,
+    base: &[u8],
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> hdmi_sink::HdmiSink {
+    if hdmi_sink::extension_count(base) == 0 {
+        return hdmi_sink::HdmiSink::default();
+    }
+    let mut extension = [0u8; crate::edid::BLOCK_BYTES];
+    match hdmi.read_edid(1, &mut extension, keep_waiting) {
+        Ok(()) => hdmi_sink::hdmi_sink(&extension),
+        Err(_) => hdmi_sink::HdmiSink::default(),
+    }
+}
+
 impl<R: RegisterIo> RockchipHdmi<R> {
     /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it:
-    /// no larger than 4096 by 2160 and within the PHY's tables.
+    /// no larger than 4096 by 2160, within the PHY's tables, and above 340 MHz only for a sink
+    /// that offers SCDC.
     pub fn preferred_timing(
         &self,
         keep_waiting: &mut dyn FnMut() -> bool,
@@ -51,8 +68,10 @@ impl<R: RegisterIo> RockchipHdmi<R> {
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
         let timing = crate::edid::Edid::parse(&block)?.preferred?;
+        let sink = designware_sink(&self.hdmi, &block, keep_waiting);
         let fits = timing.width <= LARGEST_WIDTH
             && timing.height <= LARGEST_HEIGHT
+            && hdmi_sink::sink_takes(&sink, timing.clock_khz)
             && dw_hdmi::gen2_row(&dw_hdmi::ROCKCHIP_GEN2_PHY, timing.clock_khz).is_some();
         fits.then_some(timing)
     }
@@ -125,8 +144,10 @@ impl<R: RegisterIo> Rk3568Hdmi<R> {
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
         let timing = crate::edid::Edid::parse(&block)?.preferred?;
+        let sink = designware_sink(&self.hdmi, &block, keep_waiting);
         let fits = timing.width <= LARGEST_WIDTH
             && timing.height <= LARGEST_HEIGHT
+            && hdmi_sink::sink_takes(&sink, timing.clock_khz)
             && dw_hdmi::gen2_row(&dw_hdmi::ROCKCHIP_GEN2_PHY, timing.clock_khz).is_some();
         fits.then_some(timing)
     }
@@ -421,22 +442,51 @@ pub const RK3588_VO1_GRF_COMPATIBLE: &[u8] = b"rockchip,rk3588-vo1-grf";
 /// The device tree `compatible` string of the RK3588's VOP GRF.
 pub const RK3588_VOP_GRF_COMPATIBLE: &[u8] = b"rockchip,rk3588-vop-grf";
 
-const RK3588_HDMI0_HOTPLUG_MASK: (usize, u32) = (0x0308, 1 << 13);
 const RK3588_HOTPLUG_PATH: (usize, u32) = (0x031c, 0x3 << 12);
-const RK3588_HDMI0_INPUTS: (usize, u32) = (0x000c, 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13);
-const RK3588_HDMI0_GRANT: (usize, u32) = (0x0024, 1 << 10);
-const RK3588_HDMI0_FROM_VOP: (usize, u32) = (0x0008, 1 << 1);
-const RK3588_HDMI0_POLARITY: usize = 0x0000;
-const RK3588_HDMI0_POLARITY_SHIFT: u32 = 5;
+const RK3588_HDMI_POLARITY: usize = 0x0000;
+const RK3588_HDMI_INPUT_BITS: u32 = 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13;
+
+/// Which HDMI output (0 or 1) a QP transmitter whose registers start at `start` is.
+pub fn rk3588_hdmi_output_of(start: u64) -> Option<usize> {
+    match start {
+        0xfde8_0000 => Some(0),
+        0xfdea_0000 => Some(1),
+        _ => None,
+    }
+}
+
+struct Rk3588HdmiPort {
+    hotplug_mask: (usize, u32),
+    inputs: (usize, u32),
+    grant: (usize, u32),
+    from_vop: (usize, u32),
+    polarity_shift: u32,
+}
+
+const RK3588_HDMI_PORTS: [Rk3588HdmiPort; 2] = [
+    Rk3588HdmiPort {
+        hotplug_mask: (0x0308, 1 << 13),
+        inputs: (0x000c, RK3588_HDMI_INPUT_BITS),
+        grant: (0x0024, 1 << 10),
+        from_vop: (0x0008, 1 << 1),
+        polarity_shift: 5,
+    },
+    Rk3588HdmiPort {
+        hotplug_mask: (0x0308, 1 << 15),
+        inputs: (0x0018, RK3588_HDMI_INPUT_BITS),
+        grant: (0x0024, 1 << 12),
+        from_vop: (0x0008, 1 << 4),
+        polarity_shift: 7,
+    },
+];
 const RK3588_LARGEST_HEIGHT: u32 = 2304;
-const FASTEST_WITHOUT_SCRAMBLING_KHZ: u32 = 340_000;
 
 fn set_bits_of(regs: &impl RegisterIo, (register, bits): (usize, u32)) {
     regs.write32(register, bits << 16 | bits);
 }
 
-/// The pieces the RK3588's first HDMI output needs: the QP transmitter, its HDPTX PHY, the CRU
-/// and the system, video output and VOP GRFs.
+/// The pieces one of the RK3588's HDMI outputs (`output` 0 or 1) needs: its QP transmitter, its
+/// HDPTX PHY, the CRU and the system, video output and VOP GRFs.
 #[derive(Debug)]
 pub struct Rk3588Hdmi<R: RegisterIo> {
     pub hdmi: DwHdmiQp<R>,
@@ -445,28 +495,41 @@ pub struct Rk3588Hdmi<R: RegisterIo> {
     pub sys_grf: R,
     pub vo1_grf: R,
     pub vop_grf: R,
+    pub output: usize,
 }
 
 impl<R: RegisterIo> Rk3588Hdmi<R> {
-    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it
-    /// without HDMI 2.0 scrambling: the transmitter's clocks, DDC lines and hot-plug path set
-    /// up first.
+    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it:
+    /// up to the PHY's 594 MHz, above 340 MHz only for a sink that offers SCDC. The
+    /// transmitter's clocks, DDC lines and hot-plug path are set up first.
     pub fn preferred_timing(
         &self,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Option<crate::edid::Timing> {
-        self.clocks.ungate_hdmi0();
-        set_bits_of(&self.vo1_grf, RK3588_HDMI0_INPUTS);
+        let port = &RK3588_HDMI_PORTS[self.output.min(1)];
+        self.clocks.ungate_hdmi(self.output);
+        set_bits_of(&self.vo1_grf, port.inputs);
         set_bits_of(&self.sys_grf, RK3588_HOTPLUG_PATH);
-        set_bits_of(&self.vo1_grf, RK3588_HDMI0_GRANT);
-        set_bits_of(&self.sys_grf, RK3588_HDMI0_HOTPLUG_MASK);
+        set_bits_of(&self.vo1_grf, port.grant);
+        set_bits_of(&self.sys_grf, port.hotplug_mask);
         self.hdmi.initialize();
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
         let timing = crate::edid::Edid::parse(&block)?.preferred?;
+        let sink = match hdmi_sink::extension_count(&block) {
+            0 => hdmi_sink::HdmiSink::default(),
+            _ => {
+                let mut extension = [0u8; crate::edid::BLOCK_BYTES];
+                match self.hdmi.read_edid(1, &mut extension, keep_waiting) {
+                    Ok(()) => hdmi_sink::hdmi_sink(&extension),
+                    Err(_) => hdmi_sink::HdmiSink::default(),
+                }
+            }
+        };
         let fits = timing.width <= LARGEST_WIDTH
             && timing.height <= RK3588_LARGEST_HEIGHT
-            && timing.clock_khz <= FASTEST_WITHOUT_SCRAMBLING_KHZ
+            && timing.clock_khz <= rockchip_hdptx::FASTEST_KHZ
+            && hdmi_sink::sink_takes(&sink, timing.clock_khz)
             && rockchip_hdptx::ropll_for(timing.clock_khz).is_some();
         fits.then_some(timing)
     }
@@ -488,7 +551,7 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
                 HdptxReset::Common => Rk3588PhyReset::Common,
                 HdptxReset::Lanes => Rk3588PhyReset::Lanes,
             };
-            self.clocks.reset_hdmi_phy0(line, held);
+            self.clocks.reset_hdmi_phy(self.output, line, held);
         };
         if !self
             .phy
@@ -496,16 +559,30 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         {
             return Err("the HDMI PHY did not lock");
         }
-        self.clocks.take_display_clock_from_hdmi_phy0();
-        set_bits_of(&self.vop_grf, RK3588_HDMI0_FROM_VOP);
+        let port = &RK3588_HDMI_PORTS[self.output.min(1)];
+        self.clocks.take_display_clock_from_hdmi_phy(self.output);
+        set_bits_of(&self.vop_grf, port.from_vop);
         let polarity = u32::from(!timing.horizontal_sync_positive)
             | u32::from(!timing.vertical_sync_positive) << 1;
+        let shift = port.polarity_shift;
         self.vo1_grf.write32(
-            RK3588_HDMI0_POLARITY,
-            0x3 << (RK3588_HDMI0_POLARITY_SHIFT + 16) | polarity << RK3588_HDMI0_POLARITY_SHIFT,
+            RK3588_HDMI_POLARITY,
+            0x3 << (shift + 16) | polarity << shift,
         );
-        vop.set_mode(timing, address, stride);
-        self.hdmi.enable_dvi();
+        vop.set_hdmi_mode(timing, (address, stride), self.output);
+        if !hdmi_sink::needs_scrambling(timing.clock_khz) {
+            self.hdmi.enable_dvi();
+            return Ok(());
+        }
+        let hdmi = &self.hdmi;
+        let mut write = |register: u8, value: u8| {
+            hdmi.write_scdc(register, value, &mut *keep_waiting).is_ok()
+        };
+        if !hdmi_sink::start_sink_scrambling(&mut write) {
+            return Err("the HDMI screen did not take scrambling over SCDC");
+        }
+        self.hdmi.set_scrambling(true);
+        self.hdmi.enable_hdmi();
         Ok(())
     }
 }
