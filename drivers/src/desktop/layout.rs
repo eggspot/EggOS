@@ -59,7 +59,28 @@ pub struct Layout {
     pub navigation_bar: Option<Rect>,
 }
 
+fn moved(rect: Rect, x: u32, y: u32) -> Rect {
+    Rect::new(rect.x + x, rect.y + y, rect.width, rect.height)
+}
+
 impl Layout {
+    /// The layout moved right by `x` and down by `y`: the shell on a main screen that does not
+    /// start at the desktop's corner (#231).
+    pub fn moved_by(self, x: u32, y: u32) -> Self {
+        let shift = |rect: Option<Rect>| rect.map(|rect| moved(rect, x, y));
+        Self {
+            screen: moved(self.screen, x, y),
+            top_bar: shift(self.top_bar),
+            taskbar: shift(self.taskbar),
+            dock_band: shift(self.dock_band),
+            work_area: moved(self.work_area, x, y),
+            launcher: moved(self.launcher, x, y),
+            icon_side: self.icon_side,
+            status_bar: shift(self.status_bar),
+            navigation_bar: shift(self.navigation_bar),
+        }
+    }
+
     /// The panels there are, each once.
     pub fn panels(&self) -> impl Iterator<Item = Rect> + '_ {
         [

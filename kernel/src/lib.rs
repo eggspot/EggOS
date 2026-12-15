@@ -167,6 +167,7 @@ pub fn boot<P: Platform, W: Write>(console: &mut W) -> ExitStatus {
                 devices::start_gpio::<P>();
                 devices::start_coprocessors::<P>();
                 devices::start_display_firmware::<P>();
+                display::hot_plug::start::<P>();
                 let _ = devices::modules::start::<P>();
                 devices::pci_hotplug::start::<P>();
                 let wants_events = BOOT_MODE == BootMode::Init;

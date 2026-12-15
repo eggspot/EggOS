@@ -56,6 +56,26 @@ pub const EVERY_DEVICE: u32 = u32::MAX;
 /// The most screens `GET_SCREENS` lists.
 pub const MAX_SCREENS: usize = 8;
 
+/// `GET_SCREEN_NAMES`' reply (#231): the count, then for each screen its id, its flags
+/// ([`screen_flags`]), its device's width and height and its name, NUL-padded.
+pub mod screen_names_reply {
+    pub const COUNT: usize = 0;
+    pub const FIRST: usize = 4;
+    pub const ENTRY: usize = 32;
+    pub const ID: usize = 0;
+    pub const FLAGS: usize = 4;
+    pub const WIDTH: usize = 8;
+    pub const HEIGHT: usize = 12;
+    pub const NAME: usize = 16;
+    pub const NAME_BYTES: usize = 16;
+}
+
+/// The flags of a screen in `GET_SCREEN_NAMES`' reply.
+pub mod screen_flags {
+    pub const MAIN: u32 = 1 << 0;
+    pub const BUILT_IN: u32 = 1 << 1;
+}
+
 /// `GET_SCREENS`'s reply: the count, then the entries.
 pub mod screens_reply {
     pub const COUNT: usize = 0;
@@ -76,6 +96,7 @@ pub mod size {
     pub const DESTROY: usize = 4;
     pub const GET_WORK_AREA: usize = 20;
     pub const GET_SCREENS: usize = 4 + super::MAX_SCREENS * super::screens_reply::ENTRY;
+    pub const GET_SCREEN_NAMES: usize = 4 + super::MAX_SCREENS * super::screen_names_reply::ENTRY;
     pub const LIST_WINDOW: usize = 96;
     pub const MANAGE_WINDOW: usize = 16;
     pub const GET_PROFILE: usize = 4;
@@ -128,6 +149,7 @@ pub mod size {
     pub const SET_TEXT_FOCUS: usize = 16;
     pub const ON_SCREEN_KEYBOARD: usize = 20;
     pub const SET_ROTATION: usize = 4;
+    pub const SET_SCREENS: usize = 8;
     pub const SET_TRAY_ICON: usize = super::set_tray_icon_request::PIXELS + 8;
     pub const SET_LAYERED: usize = 16;
     pub const SHOW_SHELL_MENU: usize = 16;
@@ -216,6 +238,8 @@ pub mod request {
     pub const SAY: u32 = encode(WRITE, 68, size::SAY);
     pub const SET_LEVEL: u32 = encode(WRITE, 69, size::SET_LEVEL);
     pub const SET_SOUND: u32 = encode(WRITE, 70, size::SET_SOUND);
+    pub const SET_SCREENS: u32 = encode(WRITE, 71, size::SET_SCREENS);
+    pub const GET_SCREEN_NAMES: u32 = encode(READ, 72, size::GET_SCREEN_NAMES);
 }
 
 /// `ON_SCREEN_KEYBOARD`'s word, what `wm keyboard` asks (D314), and its reply: whether the
@@ -420,6 +444,8 @@ pub mod event {
     /// The press the window holds became a gesture (D604): it clicks nothing, and no release
     /// follows.
     pub const PRESS_CANCELLED: u16 = 27;
+    /// Screens were plugged, unplugged or arranged anew (#231): ask `GET_SCREENS` again.
+    pub const SCREENS_CHANGED: u16 = 28;
 }
 
 /// `READ_READER_LOG`'s answer, written over its argument (D603).
@@ -720,6 +746,9 @@ pub enum Request {
     /// The screens the desktop is shown on (D584): a count and up to [`MAX_SCREENS`] entries
     /// of id, x, y, width, height and scale.
     GetScreens,
+    /// The screens' names, kinds, device sizes and which is the main one (#231), in
+    /// `GET_SCREENS`' order.
+    GetScreenNames,
     /// One input device's own mouse preferences (D589), or with [`EVERY_DEVICE`] whether mice
     /// are accelerated; each choice 0 to follow the global one, 1 on, 2 off, and the speed 0
     /// to follow or 1 to 10.
@@ -834,6 +863,13 @@ pub enum Request {
     /// `display.rotation` set: its value's number, applied at once (D330).
     SetRotation {
         setting: u32,
+    },
+    /// One of the several-screens settings set, applied at once (#231): `key` 0 for
+    /// `display.arrangement`, 1 for `display.main`, 2 for `display.others`, and its value's
+    /// number.
+    SetScreens {
+        key: u32,
+        value: u32,
     },
     /// How `window`'s content blends over what is under it (D358): with
     /// [`layered_flags::ALPHA`] at `alpha` (0 to 255), with [`layered_flags::COLOUR_KEY`]
@@ -1096,6 +1132,7 @@ impl Request {
             request::DESTROY => size::DESTROY,
             request::GET_WORK_AREA => size::GET_WORK_AREA,
             request::GET_SCREENS => size::GET_SCREENS,
+            request::GET_SCREEN_NAMES => size::GET_SCREEN_NAMES,
             request::SET_DEVICE_INPUT_PREFERENCES => size::SET_DEVICE_INPUT_PREFERENCES,
             request::CAPTURE_SCREEN => size::CAPTURE_SCREEN,
             request::SHOW_NOTICE => size::SHOW_NOTICE,
@@ -1118,6 +1155,7 @@ impl Request {
             request::SET_TEXT_FOCUS => size::SET_TEXT_FOCUS,
             request::ON_SCREEN_KEYBOARD => size::ON_SCREEN_KEYBOARD,
             request::SET_ROTATION => size::SET_ROTATION,
+            request::SET_SCREENS => size::SET_SCREENS,
             request::SET_TRAY_ICON => size::SET_TRAY_ICON,
             request::SET_LAYERED => size::SET_LAYERED,
             request::SHOW_SHELL_MENU => size::SHOW_SHELL_MENU,
@@ -1244,6 +1282,10 @@ impl Request {
             },
             request::ON_SCREEN_KEYBOARD => Self::OnScreenKeyboard { action: at(0) },
             request::SET_ROTATION => Self::SetRotation { setting: at(0) },
+            request::SET_SCREENS => Self::SetScreens {
+                key: at(0),
+                value: at(4),
+            },
             request::SET_LAYERED => Self::SetLayered {
                 window: at(0),
                 alpha: at(4),
@@ -1448,6 +1490,7 @@ impl Request {
                 offset: double_word(bytes, 16),
             },
             request::GET_SCREENS => Self::GetScreens,
+            request::GET_SCREEN_NAMES => Self::GetScreenNames,
             request::CAPTURE_SCREEN => Self::CaptureScreen {
                 x: at(0),
                 y: at(4),

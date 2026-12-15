@@ -8,7 +8,6 @@
 use super::catalogue::AppId;
 use super::form::Form;
 use super::icons::{IconSize, draw_icon};
-use super::layout::layout_in_form;
 use super::paint::{self, Canvas};
 use super::protocol::{EventSink, Role};
 use super::windows::{self, Geometry};
@@ -161,7 +160,7 @@ impl Desktop {
         let notices = (self.phone.notices, self.phone.notice_count);
         self.phone = PhoneState::default();
         (self.phone.notices, self.phone.notice_count) = notices;
-        self.layout = layout_in_form(self.width, self.height, 1, self.profile, form);
+        self.layout = self.shell_layout(self.profile, form);
         self.reset_panels();
         match form {
             Form::Phone | Form::Tablet | Form::Tv => {

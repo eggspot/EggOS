@@ -514,6 +514,7 @@ pub struct Desktop {
     gesture: gestures::Gesture,
     profile: Profile,
     layout: Layout,
+    main_screen: Option<Rect>,
     catalogue: Catalogue,
     catalogue_wanted: bool,
     panels: PanelState,
@@ -619,6 +620,7 @@ impl Desktop {
             gesture: gestures::Gesture::default(),
             profile: Profile::default(),
             layout: layout(width, height, 1, Profile::default()),
+            main_screen: None,
             catalogue: Catalogue::new(),
             catalogue_wanted: false,
             panels: PanelState::default(),
@@ -729,7 +731,10 @@ impl Desktop {
         self.gradient = gradient;
         self.egg = egg;
         self.yolk = yolk;
-        self.layout = layout::layout_in_form(width, height, 1, self.profile, self.form);
+        self.main_screen = self
+            .main_screen
+            .filter(|main| main.right() <= width && main.bottom() <= height);
+        self.layout = self.shell_layout(self.profile, self.form);
         self.reset_panels();
         let (x, y) = self.pointer;
         self.pointer = (x.min(width - 1), y.min(height - 1));
@@ -743,6 +748,37 @@ impl Desktop {
         }
         damage.add(self.screen());
         true
+    }
+
+    fn shell_layout(&self, profile: Profile, form: form::Form) -> Layout {
+        match self.main_screen {
+            Some(main) => layout::layout_in_form(main.width, main.height, 1, profile, form)
+                .moved_by(main.x, main.y),
+            None => layout::layout_in_form(self.width, self.height, 1, profile, form),
+        }
+    }
+
+    /// The main screen's place on a desktop laid across several screens (#231): the panels,
+    /// the launcher and the work area move onto it, maximised windows fill its work area and
+    /// the others move into it. The whole desktop when it is the only screen.
+    pub fn set_main_screen(&mut self, main: Rect, damage: &mut Damage, events: &mut dyn EventSink) {
+        let fits = main.right() <= self.width && main.bottom() <= self.height;
+        let main = (fits && main != self.screen() && Self::fits(main.width, main.height))
+            .then_some(main);
+        if main == self.main_screen {
+            return;
+        }
+        self.close_popups(damage, events);
+        self.main_screen = main;
+        self.layout = self.shell_layout(self.profile, self.form);
+        self.reset_panels();
+        self.refit_windows(damage, events);
+        damage.add(self.screen());
+    }
+
+    /// The main screen's place on the desktop (#231): the whole desktop on one screen.
+    pub fn main_screen(&self) -> Rect {
+        self.main_screen.unwrap_or_else(|| self.screen())
     }
 
     fn id_for(&self, slot: usize) -> WindowId {

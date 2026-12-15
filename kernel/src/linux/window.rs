@@ -112,6 +112,7 @@ pub fn ioctl<P: Platform>(
     let bytes = &mut bytes[..length];
     if number != request::GET_WORK_AREA
         && number != request::GET_SCREENS
+        && number != request::GET_SCREEN_NAMES
         && number != request::GET_PROFILE
         && number != request::GET_PALETTE
         && number != request::GET_REDUCE_MOTION
@@ -308,8 +309,35 @@ pub fn ioctl<P: Platform>(
                 Ok(())
             })?;
             let area = area.ok_or(Errno::ENXIO)?;
-            let shown = crate::display::shown_scanouts();
+            let screens = crate::display::screens();
+            let shown = match screens.len() > 1 {
+                true => 0,
+                false => crate::display::shown_scanouts(),
+            };
             let mut count = 0;
+            for screen in screens.iter().filter(|_| shown == 0) {
+                if count == eggos_drivers::desktop::protocol::MAX_SCREENS {
+                    break;
+                }
+                let place = match screen.main {
+                    true => area,
+                    false => screen.place,
+                };
+                let at = eggos_drivers::desktop::protocol::screens_reply::FIRST
+                    + count * eggos_drivers::desktop::protocol::screens_reply::ENTRY;
+                let entry = [
+                    u32::from(screen.id),
+                    place.x,
+                    place.y,
+                    place.width,
+                    place.height,
+                    SCALE,
+                ];
+                for (index, value) in entry.into_iter().enumerate() {
+                    put_word(bytes, at + index * 4, value);
+                }
+                count += 1;
+            }
             for scanout in 0..16u32 {
                 if shown & (1 << scanout) == 0 || count == eggos_drivers::desktop::protocol::MAX_SCREENS {
                     continue;
@@ -332,6 +360,42 @@ pub fn ioctl<P: Platform>(
             process
                 .write_user_memory(argument, bytes)
                 .map_err(|_| Errno::EFAULT)?;
+        }
+        Request::GetScreenNames => {
+            use eggos_drivers::desktop::protocol::{screen_flags, screen_names_reply as reply};
+            bytes.fill(0);
+            let screens = crate::display::screens();
+            let listed = screens
+                .len()
+                .min(eggos_drivers::desktop::protocol::MAX_SCREENS);
+            for (index, screen) in screens.iter().take(listed).enumerate() {
+                let at = reply::FIRST + index * reply::ENTRY;
+                let mut flags = 0;
+                if screen.main {
+                    flags |= screen_flags::MAIN;
+                }
+                if screen.kind == crate::display::ScreenKind::BuiltIn {
+                    flags |= screen_flags::BUILT_IN;
+                }
+                put_word(bytes, at + reply::ID, u32::from(screen.id));
+                put_word(bytes, at + reply::FLAGS, flags);
+                put_word(bytes, at + reply::WIDTH, screen.device.width);
+                put_word(bytes, at + reply::HEIGHT, screen.device.height);
+                let name = screen.name.as_bytes();
+                let length = name.len().min(reply::NAME_BYTES);
+                let start = at + reply::NAME;
+                bytes[start..start + length].copy_from_slice(&name[..length]);
+            }
+            put_word(bytes, reply::COUNT, listed as u32);
+            process
+                .write_user_memory(argument, bytes)
+                .map_err(|_| Errno::EFAULT)?;
+        }
+        Request::SetScreens { key, value } => {
+            if crate::display::mode().is_none() {
+                return Err(Errno::ENODEV);
+            }
+            crate::terminal::set_screens_setting::<P>(key, value).map_err(|_| Errno::EINVAL)?;
         }
         Request::ListWindow { index } => {
             let info =

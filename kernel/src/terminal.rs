@@ -324,6 +324,29 @@ pub fn rotation_setting() -> u32 {
     u32::from(CHOSEN_ROTATION.load(Ordering::Relaxed))
 }
 
+/// The screens changed (#231): plugged, unplugged or arranged anew. The desktop takes the
+/// display's new size, moves its shell onto the main screen, tells every client, and shows
+/// `notice` when given.
+pub fn screens_changed<P: Platform>(notice: Option<&[u8]>) {
+    let (Some(mode), Some(main)) = (crate::display::mode(), crate::display::main_place()) else {
+        return;
+    };
+    with_windows::<P, _>(|desktop, _, damage, events| {
+        desktop.resize(mode.width, mode.height, damage, events);
+        desktop.screens_changed(main, notice, damage, events);
+        damage.add(desktop.screen());
+    });
+}
+
+/// Makes the several-screens setting `key` (0 `display.arrangement`, 1 `display.main`, 2
+/// `display.others`) its value numbered `value` and lays the desktop out across the screens
+/// again (#231): refused for a key or value that does not exist, or without memory.
+pub fn set_screens_setting<P: Platform>(key: u32, value: u32) -> Result<(), &'static str> {
+    crate::display::set_screens_setting::<P>(key, value)?;
+    screens_changed::<P>(None);
+    Ok(())
+}
+
 /// Why `SET_ROTATION` refused (D330, D333).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RotationRefused {
@@ -597,6 +620,27 @@ pub fn load_saved_settings<P: Platform>() {
         let degrees = eggos_settings_file::rotation_degrees(index);
         if let Some(rotation) = crate::display::Rotation::of_degrees(degrees) {
             let _ = crate::display::set_rotation(rotation);
+        }
+    }
+    let screens_settings = [
+        (
+            eggos_settings_file::DISPLAY_ARRANGEMENT,
+            &eggos_settings_file::DISPLAY_ARRANGEMENTS[..],
+        ),
+        (
+            eggos_settings_file::DISPLAY_MAIN,
+            &eggos_settings_file::DISPLAY_MAINS[..],
+        ),
+        (
+            eggos_settings_file::DISPLAY_OTHERS,
+            &eggos_settings_file::DISPLAY_OTHERS_SIDES[..],
+        ),
+    ];
+    for (key, (name, values)) in screens_settings.into_iter().enumerate() {
+        let chosen = eggos_settings_file::value(&file[..length], name)
+            .and_then(|chosen| values.iter().position(|value| value.as_bytes() == chosen));
+        if let Some(index) = chosen {
+            let _ = crate::display::set_screens_setting::<P>(key as u32, index as u32);
         }
     }
     if let Some(mode) =

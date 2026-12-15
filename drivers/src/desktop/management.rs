@@ -276,7 +276,7 @@ impl Desktop {
         self.close_popups(damage, events);
         self.close_notice(damage);
         self.profile = profile;
-        self.layout = super::layout::layout_in_form(self.width, self.height, 1, profile, self.form);
+        self.layout = self.shell_layout(profile, self.form);
         self.control_hover = None;
         self.control_pressed = None;
         self.reset_panels();
@@ -356,6 +356,31 @@ impl Desktop {
             }
         }
         damage.add(self.screen());
+    }
+
+    /// The screens changed (#231): the shell moves onto the main screen at `main` (see
+    /// [`Desktop::set_main_screen`]), every window's client gets `ScreensChanged`, and
+    /// `notice`, when given, says what was plugged or unplugged.
+    pub fn screens_changed(
+        &mut self,
+        main: Rect,
+        notice: Option<&[u8]>,
+        damage: &mut Damage,
+        events: &mut dyn EventSink,
+    ) {
+        self.set_main_screen(main, damage, events);
+        for slot in 0..self.windows.len() {
+            if self.windows[slot].is_some() {
+                self.send(
+                    slot,
+                    EventRecord::new(event::SCREENS_CHANGED, 0, 0, 0, 0, 0),
+                    events,
+                );
+            }
+        }
+        if let Some(text) = notice {
+            self.show_text_notice(text, super::launcher::NOTICE_MS, damage);
+        }
     }
 
     /// The layout profile.

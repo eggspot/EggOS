@@ -110,6 +110,26 @@ pub const fn rotation_degrees(index: usize) -> u32 {
     }
 }
 
+/// How several screens show the desktop (#231): `extend` (the default) or `mirror`.
+pub const DISPLAY_ARRANGEMENT: &str = "display.arrangement";
+
+/// The values of [`DISPLAY_ARRANGEMENT`], in the numbering the window server takes.
+pub const DISPLAY_ARRANGEMENTS: [&str; 2] = ["extend", "mirror"];
+
+/// Which screen is the main one (#231): `auto` (the default: the built-in screen, else the
+/// first found), `built-in` or `external`.
+pub const DISPLAY_MAIN: &str = "display.main";
+
+/// The values of [`DISPLAY_MAIN`], in the numbering the window server takes.
+pub const DISPLAY_MAINS: [&str; 3] = ["auto", "built-in", "external"];
+
+/// Where the other screens sit beside the main one when extended (#231): `right` (the
+/// default), `left`, `above` or `below`.
+pub const DISPLAY_OTHERS: &str = "display.others";
+
+/// The values of [`DISPLAY_OTHERS`], in the numbering the window server takes.
+pub const DISPLAY_OTHERS_SIDES: [&str; 4] = ["right", "left", "above", "below"];
+
 /// The display's scale from the next boot: `1` or `2`.
 pub const DISPLAY_SCALE: &str = "display.scale";
 
