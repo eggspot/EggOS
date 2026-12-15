@@ -1,9 +1,9 @@
-//! Powering a built-in panel the firmware left dark on a Rockchip board (#222), from what the
-//! device tree says about it: its supplies (fixed regulators switched by a GPIO, or the RK808
-//! PMIC's DCDC, LDO and switch outputs over I2C, each after the supply it is fed from), its
-//! enable line, and its `pwm-backlight` (its own supply and enable line, and a Rockchip PWM
-//! channel at the device tree's period and default brightness). The panel is powered before
-//! its link is brought up, the backlight once the picture is there.
+//! Powering a built-in panel the firmware left dark on a Rockchip board (#222, #227), from what
+//! the device tree says about it: its supplies (fixed regulators switched by a GPIO, or the
+//! RK808, RK818 or RK817/RK809 PMIC's DCDC, LDO and switch outputs over I2C, each after the
+//! supply it is fed from), its enable line, and its `pwm-backlight` (its own supply and enable
+//! line, and a Rockchip PWM channel at the device tree's period and default brightness). The
+//! panel is powered before its link is brought up, the backlight once the picture is there.
 
 use crate::device_tree::{self, GpioLine, Tree};
 use crate::gpio::rockchip::RockchipGpio;
@@ -13,8 +13,11 @@ use crate::io::RegisterIo;
 use alloc::vec::Vec;
 
 const RK808_COMPATIBLE: &[u8] = b"rockchip,rk808";
+const RK818_COMPATIBLE: &[u8] = b"rockchip,rk818";
+const RK817_COMPATIBLES: [&[u8]; 2] = [b"rockchip,rk817", b"rockchip,rk809"];
 const RK808_DCDC_ENABLE: u8 = 0x23;
 const RK808_LDO_ENABLE: u8 = 0x24;
+const RK817_POWER_ENABLE: u8 = 0xb1;
 const LONGEST_SUPPLY_CHAIN: usize = 4;
 const DEFAULT_PREPARE_MS: u32 = 200;
 const DEFAULT_ENABLE_MS: u32 = 50;
@@ -27,22 +30,75 @@ const PWM_NORMAL_POLARITY: u32 = 1 << 3;
 const PWM_INVERTED_POLARITY: u32 = 1 << 4;
 const PWM_CHANNEL_BYTES: usize = 0x10;
 
-/// One supply to switch on: a GPIO-switched fixed regulator, or an RK808 output.
+/// One supply to switch on: a GPIO-switched fixed regulator, or a PMIC output switched on by
+/// setting `bits` in its enable `register`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Supply {
     Gpio { line: GpioLine, active_high: bool },
-    Rk808 { pmic: usize, register: u8, bit: u8 },
+    Pmic { pmic: usize, register: u8, bits: u8 },
+}
+
+/// A Rockchip PMIC whose outputs a panel's supplies may come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PmicModel {
+    Rk808,
+    Rk818,
+    Rk817,
+}
+
+fn pmic_model(tree: &dyn Tree, pmic: usize) -> Option<PmicModel> {
+    let is = |compatible: &[u8]| device_tree::is_compatible(tree, pmic, compatible);
+    if is(RK808_COMPATIBLE) {
+        Some(PmicModel::Rk808)
+    } else if is(RK818_COMPATIBLE) {
+        Some(PmicModel::Rk818)
+    } else if RK817_COMPATIBLES.iter().any(|compatible| is(compatible)) {
+        Some(PmicModel::Rk817)
+    } else {
+        None
+    }
+}
+
+fn numbered(name: &[u8], prefix: &[u8]) -> Option<u8> {
+    let rest = name.strip_prefix(prefix)?;
+    let digits = rest.split(|&byte| byte == b'@').next()?;
+    match digits {
+        [digit @ b'1'..=b'9'] => Some(digit - b'0'),
+        _ => None,
+    }
+}
+
+fn pmic_output(model: PmicModel, name: &[u8]) -> Option<(u8, u8)> {
+    match model {
+        PmicModel::Rk808 => rk808_output(name).map(|(register, bit)| (register, 1 << bit)),
+        PmicModel::Rk818 => {
+            if numbered(name, b"LDO_REG") == Some(9) {
+                return Some((RK808_DCDC_ENABLE, 1 << 5));
+            }
+            if name.starts_with(b"SWITCH_REG") {
+                return Some((RK808_DCDC_ENABLE, 1 << 6));
+            }
+            rk808_output(name).map(|(register, bit)| (register, 1 << bit))
+        }
+        PmicModel::Rk817 => {
+            let masked = |register: u8, index: u8| Some((register, 1 << index | 1 << (index + 4)));
+            if let Some(number) = numbered(name, b"DCDC_REG").filter(|&number| number <= 4) {
+                return masked(RK817_POWER_ENABLE, number - 1);
+            }
+            match numbered(name, b"LDO_REG")? {
+                number @ 1..=8 => {
+                    let index = number - 1;
+                    masked(RK817_POWER_ENABLE + 1 + index / 4, index % 4)
+                }
+                9 => masked(RK817_POWER_ENABLE + 3, 0),
+                _ => None,
+            }
+        }
+    }
 }
 
 fn rk808_output(name: &[u8]) -> Option<(u8, u8)> {
-    let digit = |prefix: &[u8]| -> Option<u8> {
-        let rest = name.strip_prefix(prefix)?;
-        let digits = rest.split(|&byte| byte == b'@').next()?;
-        match digits {
-            [digit @ b'1'..=b'9'] => Some(digit - b'0'),
-            _ => None,
-        }
-    };
+    let digit = |prefix: &[u8]| numbered(name, prefix);
     if let Some(number) = digit(b"DCDC_REG").filter(|&number| number <= 4) {
         return Some((RK808_DCDC_ENABLE, number - 1));
     }
@@ -71,15 +127,15 @@ pub fn supplies_of(tree: &dyn Tree, regulator: usize, out: &mut Vec<Supply>) {
             continue;
         }
         let pmic = tree.parent(node).and_then(|regulators| tree.parent(regulators));
-        let on_rk808 = |&pmic: &usize| device_tree::is_compatible(tree, pmic, RK808_COMPATIBLE);
-        let Some(pmic) = pmic.filter(on_rk808) else {
+        let Some((pmic, model)) = pmic.and_then(|pmic| Some((pmic, pmic_model(tree, pmic)?)))
+        else {
             continue;
         };
-        if let Some((register, bit)) = tree.name(node).and_then(rk808_output) {
-            out.push(Supply::Rk808 {
+        if let Some((register, bits)) = tree.name(node).and_then(|name| pmic_output(model, name)) {
+            out.push(Supply::Pmic {
                 pmic,
                 register,
-                bit,
+                bits,
             });
         }
     }
@@ -113,7 +169,7 @@ fn supply_nodes(tree: &dyn Tree, supplies: &[Supply], out: &mut Vec<usize>) {
     for supply in supplies {
         let node = match *supply {
             Supply::Gpio { line, .. } => Some(line.bank),
-            Supply::Rk808 { pmic, .. } => tree.parent(pmic),
+            Supply::Pmic { pmic, .. } => tree.parent(pmic),
         };
         out.extend(node);
     }
@@ -235,10 +291,10 @@ impl<R: RegisterIo> PanelHardware<'_, R> {
                 };
                 RockchipGpio::new(regs).drive(line.pin, level)
             }
-            Supply::Rk808 {
+            Supply::Pmic {
                 pmic,
                 register,
-                bit,
+                bits,
             } => {
                 let address = self
                     .tree
@@ -253,7 +309,7 @@ impl<R: RegisterIo> PanelHardware<'_, R> {
                 let address = address as u16;
                 let keep_waiting = &mut *self.keep_waiting;
                 let read = bus.transfer(address, false, &[register], &mut value, keep_waiting);
-                let enabled = [register, value[0] | 1 << bit];
+                let enabled = [register, value[0] | bits];
                 read.is_ok()
                     && bus
                         .transfer(address, false, &enabled, &mut [], keep_waiting)
@@ -379,10 +435,10 @@ mod tests {
         assert_eq!(
             power.supplies,
             vec![
-                Supply::Rk808 {
+                Supply::Pmic {
                     pmic: 1,
                     register: RK808_DCDC_ENABLE,
-                    bit: 5
+                    bits: 1 << 5
                 },
                 Supply::Gpio {
                     line: GpioLine {
@@ -425,5 +481,15 @@ mod tests {
         assert_eq!(rk808_output(b"LDO_REG8"), Some((RK808_LDO_ENABLE, 7)));
         assert_eq!(rk808_output(b"SWITCH_REG2"), Some((RK808_DCDC_ENABLE, 6)));
         assert_eq!(rk808_output(b"LDO_REG9"), None);
+    }
+
+    #[test]
+    fn rk817_and_rk818_outputs_take_their_own_enable_bits() {
+        assert_eq!(pmic_output(PmicModel::Rk817, b"DCDC_REG2"), Some((0xb1, 0x22)));
+        assert_eq!(pmic_output(PmicModel::Rk817, b"LDO_REG6"), Some((0xb3, 0x22)));
+        assert_eq!(pmic_output(PmicModel::Rk817, b"LDO_REG9"), Some((0xb4, 0x11)));
+        assert_eq!(pmic_output(PmicModel::Rk818, b"LDO_REG9"), Some((0x23, 1 << 5)));
+        assert_eq!(pmic_output(PmicModel::Rk818, b"LDO_REG3"), Some((0x24, 1 << 2)));
+        assert_eq!(pmic_output(PmicModel::Rk808, b"SWITCH_REG1"), Some((0x23, 1 << 5)));
     }
 }

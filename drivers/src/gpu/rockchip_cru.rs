@@ -189,10 +189,13 @@ const RK3568_VOP_DCLK_GATE: (usize, [u32; 3]) = (20, [10, 11, 12]);
 const RK3568_DCLK_SOURCE_SHIFT: u32 = 10;
 const RK3568_DCLK_SOURCE_HPLL: u32 = 0;
 const RK3568_HDMI_GATES: [(usize, u32); 2] = [(21, 3), (21, 4)];
+const RK3568_DSI_0_GATES: [(usize, u32); 2] = [(21, 6), (33, 14)];
+const RK3568_DSI_0_PHY_REFERENCE_GATE: (usize, u32) = (2, 3);
+const RK3568_PMU_CLOCK_GATE: usize = 0x180;
 
 /// The RK3568's clocks a display needs: the HDMI PLL (HPLL) in the PMU CRU, which clocks both
-/// video port 0 and the HDMI transmitter's reference, and the main CRU's display clocks and
-/// HDMI gates.
+/// video port 0 and the HDMI transmitter's reference, the main CRU's display clocks and HDMI
+/// gates, and DSI host 0's gates with its D-PHY's reference (#227).
 #[derive(Debug)]
 pub struct Rk3568Clocks<R: RegisterIo> {
     pub cru: R,
@@ -248,6 +251,18 @@ impl<R: RegisterIo> Rk3568Clocks<R> {
         let (gate, bits) = RK3568_VOP_DCLK_GATE;
         self.cru
             .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bits[port]));
+    }
+
+    /// Ungates DSI host 0's register clock, its D-PHY's register clock and the D-PHY's 24 MHz
+    /// reference.
+    pub fn ungate_dsi_0(&self) {
+        for (gate, bit) in RK3568_DSI_0_GATES {
+            self.cru
+                .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
+        }
+        let (gate, bit) = RK3568_DSI_0_PHY_REFERENCE_GATE;
+        self.pmu_cru
+            .write32(RK3568_PMU_CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
     }
 
     /// Ungates the HDMI transmitter's register clock and its 24 MHz reference.

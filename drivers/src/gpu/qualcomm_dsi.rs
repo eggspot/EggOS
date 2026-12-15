@@ -354,7 +354,7 @@ impl<R: RegisterIo> DsiHost<R> {
         pause: &mut dyn FnMut(u32),
     ) -> bool {
         steps.iter().all(|step| match *step {
-            Step::Write(bytes) => super::mipi_dsi::dcs_write(bytes)
+            Step::Write(_) | Step::GenericWrite(_) => super::mipi_dsi::packet_of(step)
                 .is_some_and(|packet| self.send(&packet, buffer, keep_waiting)),
             Step::Pause(milliseconds) => {
                 pause(milliseconds * 1000);

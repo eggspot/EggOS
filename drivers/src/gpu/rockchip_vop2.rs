@@ -25,6 +25,9 @@ const DISPLAY_INTERFACE_POLARITY: usize = 0x0030;
 const RK3568_HDMI: u32 = 1 << 1;
 const RK3568_HDMI_MUX_SHIFT: u32 = 10;
 const RK3568_HDMI_POLARITY_SHIFT: u32 = 4;
+const RK3568_MIPI_0: u32 = 1 << 4;
+const RK3568_MIPI_0_MUX_SHIFT: u32 = 16;
+const RK3568_MIPI_POLARITY_SHIFT: u32 = 16;
 const DISPLAY_INTERFACE_CONTROL: usize = 0x002c;
 const RK3588_HDMI0: u32 = 1 << 3;
 const RK3588_HDMI0_PORT_MASK: u32 = 0x3 << 16;
@@ -241,6 +244,21 @@ impl<R: RegisterIo> Vop2<R> {
     /// the frame at `address` (below 4 GiB), rows `stride` bytes apart; the display clock is
     /// the caller's to set.
     pub fn set_mode(&mut self, timing: &crate::edid::Timing, address: u64, stride: u32) {
+        self.set_mode_on(timing, (address, stride), false);
+    }
+
+    /// Lights port 0 like [`Self::set_mode`] on the RK3568's first MIPI DSI output instead of
+    /// HDMI.
+    pub fn set_dsi_mode(&mut self, timing: &crate::edid::Timing, address: u64, stride: u32) {
+        self.set_mode_on(timing, (address, stride), true);
+    }
+
+    fn set_mode_on(
+        &mut self,
+        timing: &crate::edid::Timing,
+        (address, stride): (u64, u32),
+        mipi: bool,
+    ) {
         self.window = 0;
         self.port = 0;
         let pair = |high: u32, low: u32| (high & HALF_MASK) << 16 | low & HALF_MASK;
@@ -277,17 +295,22 @@ impl<R: RegisterIo> Vop2<R> {
         self.regs.write32(window.control(), WINDOW_ENABLED);
         self.route_layers(1);
         if self.chip == Chip::Rk3568 {
-            let interfaces = self.regs.read32(DISPLAY_INTERFACES)
-                & !(0x3 << RK3568_HDMI_MUX_SHIFT);
-            self.regs
-                .write32(DISPLAY_INTERFACES, interfaces | RK3568_HDMI);
+            let (enable, mux_shift, polarity_shift) = match mipi {
+                true => (RK3568_MIPI_0, RK3568_MIPI_0_MUX_SHIFT, RK3568_MIPI_POLARITY_SHIFT),
+                false => (RK3568_HDMI, RK3568_HDMI_MUX_SHIFT, RK3568_HDMI_POLARITY_SHIFT),
+            };
+            let interfaces = self.regs.read32(DISPLAY_INTERFACES) & !(0x3 << mux_shift);
+            self.regs.write32(
+                DISPLAY_INTERFACES,
+                interfaces | enable | (self.port as u32) << mux_shift,
+            );
             let polarity = u32::from(timing.horizontal_sync_positive)
                 | u32::from(timing.vertical_sync_positive) << 1;
-            let pins = self.regs.read32(DISPLAY_INTERFACE_POLARITY)
-                & !(0xf << RK3568_HDMI_POLARITY_SHIFT);
+            let pins =
+                self.regs.read32(DISPLAY_INTERFACE_POLARITY) & !(0xf << polarity_shift);
             self.regs.write32(
                 DISPLAY_INTERFACE_POLARITY,
-                pins | polarity << RK3568_HDMI_POLARITY_SHIFT,
+                pins | polarity << polarity_shift,
             );
         }
         if self.chip == Chip::Rk3588 {

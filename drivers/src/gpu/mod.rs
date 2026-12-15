@@ -1,5 +1,6 @@
 //! Vendors' graphics engines (M13): Intel's display engine first ([`intel`], D268).
 
+pub mod adv7533;
 pub mod allwinner_ccu;
 pub mod allwinner_de2;
 pub mod allwinner_display;
@@ -37,12 +38,13 @@ pub mod amd_dcn;
 pub mod amd_discovery;
 pub mod amd_dmcub;
 pub mod amd_dmub_command;
-pub mod adv7533;
 pub mod amd_dp;
 pub mod analogix_dp;
+pub mod dsi_panels;
 pub mod dw_hdmi;
 pub mod dw_hdmi_qp;
 pub mod dw_mipi_dsi;
+pub mod inno_dsi_dphy;
 pub mod intel;
 pub mod intel_aux;
 pub mod intel_combo_phy;
