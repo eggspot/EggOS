@@ -1079,7 +1079,11 @@ fn dp_phy(
         .find_map(qualcomm_qmp_dp::Version::of_compatible);
     if let Some(version) = combo {
         let regs = map_ordinal(calls, tree, phy_ordinal)?;
-        return Some(DpPhy::Combo(QmpDpPhy { regs, version }));
+        return Some(DpPhy::Combo(QmpDpPhy {
+            regs,
+            version,
+            plug: None,
+        }));
     }
     let version = if phy_node.is_compatible(qualcomm_edp_phy::VERSION_6_COMPATIBLE) {
         PllVersion::Six

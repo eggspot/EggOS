@@ -46,6 +46,8 @@ pub mod message_interrupts;
 pub mod modules;
 mod pci_bus;
 pub mod pci_hotplug;
+#[cfg(any(test, feature = "qualcomm-adsp"))]
+pub mod qualcomm_adsp;
 #[cfg(any(test, feature = "rtc"))]
 pub mod rtc;
 pub(crate) mod selftest;
@@ -384,6 +386,8 @@ pub const BUILTIN: &[&DriverDescriptor] = &[
     &gpio::GPIO_DRIVER,
     #[cfg(any(test, feature = "i2c-hid"))]
     &i2c::I2C_HID_DRIVER,
+    #[cfg(any(test, feature = "qualcomm-adsp"))]
+    &qualcomm_adsp::QUALCOMM_ADSP_DRIVER,
 ];
 
 /// Lets the network adapter whose Wake-on-LAN is on signal a wake from the bus, whether a
@@ -445,6 +449,13 @@ pub(crate) fn read_firmware(path: &str, largest: u64) -> Option<alloc::vec::Vec<
 pub fn start_wifi<P: eggos_hal::Platform>() {
     #[cfg(any(test, feature = "intel-wifi"))]
     let _ = intel_wifi::start::<P>();
+}
+
+/// Starts the coprocessors whose firmware the file systems hold (#230): a Snapdragon laptop's
+/// ADSP, which reports USB-C plugs and the battery.
+pub fn start_coprocessors<P: eggos_hal::Platform>() {
+    #[cfg(any(test, feature = "qualcomm-adsp"))]
+    let _ = qualcomm_adsp::start::<P>();
 }
 
 /// Starts the GPIO controllers' interrupt threads (D789).

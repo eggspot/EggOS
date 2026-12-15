@@ -547,6 +547,16 @@ fn publish_power<P: Platform>(state: PowerState) {
     crate::power_policy::changed::<P>(&state);
 }
 
+/// Publishes a battery and line power a firmware service reports where ACPI does not (#230,
+/// Qualcomm's battery manager): one battery at `percent`, charging or not, and line power
+/// present or not, kept beside what ACPI said of the rest.
+pub fn publish_battery<P: Platform>(percent: u8, charging: bool, on_line_power: bool) {
+    let mut state = POWER.lock().clone().unwrap_or_default();
+    state.batteries = vec![(percent, charging)];
+    state.on_line_power = Some(on_line_power);
+    publish_power::<P>(state);
+}
+
 /// The power state as last read, if the machine has an ACPI namespace (D599).
 pub fn power_state() -> Option<PowerState> {
     POWER.lock().clone()

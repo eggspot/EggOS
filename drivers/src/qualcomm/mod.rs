@@ -1,0 +1,22 @@
+//! Qualcomm Snapdragon's coprocessor plumbing (#230): TrustZone's secure channel manager and
+//! its authentication service, the split firmware images it checks, RPMh's power votes, the
+//! shared memory the processors talk through, GLINK on top of it, and the PMIC GLINK services
+//! that report USB-C plugs and the battery on Snapdragon laptops.
+
+pub mod glink;
+pub mod mdt;
+pub mod pmic_glink;
+pub mod rpmh;
+pub mod scm;
+pub mod smem;
+
+/// The device tree `compatible` strings of the audio DSPs (ADSP) whose firmware runs the PMIC
+/// GLINK services, with the PAS peripheral of the firmware and of its device tree image (0
+/// when it has none).
+pub const ADSP_COMPATIBLE: [(&[u8], u32, u32); 2] = [
+    (b"qcom,sc8280xp-adsp-pas", 1, 0),
+    (b"qcom,x1e80100-adsp-pas", 1, 0x24),
+];
+
+/// The power rails the ADSP needs voted up while it starts.
+pub const ADSP_RAILS: [&[u8]; 2] = [b"lcx.lvl", b"lmx.lvl"];

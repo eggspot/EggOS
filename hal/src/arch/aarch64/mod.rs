@@ -637,6 +637,23 @@ impl Platform for Aarch64 {
         timer::steer_device_interrupt(line, cpu)
     }
 
+    unsafe fn secure_monitor_call(registers: [u64; 8]) -> Option<[u64; 8]> {
+        let mut out = registers;
+        // SAFETY: guaranteed by the caller; the monitor reads and writes only x0 to x17.
+        unsafe {
+            core::arch::asm!(
+                "smc #0",
+                inout("x0") out[0], inout("x1") out[1], inout("x2") out[2],
+                inout("x3") out[3], inout("x4") out[4], inout("x5") out[5],
+                inout("x6") out[6], inout("x7") out[7],
+                out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _,
+                out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _,
+                options(nostack),
+            );
+        }
+        Some(out)
+    }
+
     fn exit(_status: ExitStatus) -> ! {
         psci_system_call(PSCI_SYSTEM_OFF);
         Self::halt()

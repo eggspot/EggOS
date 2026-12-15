@@ -866,8 +866,16 @@ fn dp_phy(
         .compatible_strings()
         .find_map(qualcomm_qmp_dp::Version::of_compatible);
     if let Some(version) = combo {
+        let plug = phy_node
+            .reg_entries()
+            .next()
+            .and_then(|(start, _)| type_c_plug(start));
         let regs = map_node(probe, tree, phy_ordinal)?;
-        return Some(DpPhy::Combo(QmpDpPhy { regs, version }));
+        return Some(DpPhy::Combo(QmpDpPhy {
+            regs,
+            version,
+            plug,
+        }));
     }
     let version = if phy_node.is_compatible(qualcomm_edp_phy::VERSION_6_COMPATIBLE) {
         PllVersion::Six
@@ -891,6 +899,14 @@ fn dp_phy(
         version,
         embedded,
     }))
+}
+
+#[cfg_attr(not(any(test, feature = "qualcomm-adsp")), expect(unused_variables))]
+fn type_c_plug(phy_start: u64) -> Option<qualcomm_qmp_dp::TypeCPlug> {
+    #[cfg(any(test, feature = "qualcomm-adsp"))]
+    return super::qualcomm_adsp::type_c_plug(phy_start);
+    #[cfg(not(any(test, feature = "qualcomm-adsp")))]
+    return None;
 }
 
 fn dp_output(

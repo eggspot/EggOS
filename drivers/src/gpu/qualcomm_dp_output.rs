@@ -111,8 +111,8 @@ impl<R: RegisterIo> DpPhy<R> {
         match self {
             Self::Edp(_) => ([false, true], 1),
             Self::Combo(phy) => {
-                let reversed = phy.firmware_reversed();
-                let tries = match phy.usb3_running() {
+                let reversed = phy.reversed();
+                let tries = match phy.orientation_known() {
                     true => 1,
                     false => 2,
                 };

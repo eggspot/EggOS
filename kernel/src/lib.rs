@@ -165,6 +165,7 @@ pub fn boot<P: Platform, W: Write>(console: &mut W) -> ExitStatus {
                 mount_system_file_systems::<P>();
                 devices::start_wifi::<P>();
                 devices::start_gpio::<P>();
+                devices::start_coprocessors::<P>();
                 devices::start_display_firmware::<P>();
                 let _ = devices::modules::start::<P>();
                 devices::pci_hotplug::start::<P>();

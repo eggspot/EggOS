@@ -7,7 +7,9 @@
 //! DisplayPort joins it on the two lanes USB3 leaves; otherwise DisplayPort takes all four. The
 //! PLL is set from fixed values per link rate, the link clock runs at a tenth of the rate and
 //! the VCO divider output feeds the display clock controller's pixel clock; a reversed plug
-//! swaps the lanes in the PHY's mode register.
+//! swaps the lanes in the PHY's mode register. On a Snapdragon laptop the USB-C port
+//! controller in the ADSP reports the plug's orientation and the pin assignment (#230), which
+//! then win over what the firmware left in the PHY.
 
 use crate::io::RegisterIo;
 
@@ -638,11 +640,22 @@ pub fn vco_divider(rate_khz: u32) -> Option<(u32, u64)> {
     }
 }
 
-/// The PHY, through its register window in `regs`.
+/// What the USB-C port controller reported about the plug behind the PHY (#230): its
+/// orientation and the lanes the DisplayPort pin assignment gives DisplayPort (four for pin
+/// assignments C and E, two beside USB3 for D and F).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeCPlug {
+    pub reversed: bool,
+    pub lanes: u32,
+}
+
+/// The PHY, through its register window in `regs`, and the plug the port controller reported,
+/// when it did.
 #[derive(Debug)]
 pub struct QmpDpPhy<R: RegisterIo> {
     pub regs: R,
     pub version: Version,
+    pub plug: Option<TypeCPlug>,
 }
 
 impl<R: RegisterIo> QmpDpPhy<R> {
@@ -692,8 +705,16 @@ impl<R: RegisterIo> QmpDpPhy<R> {
             && self.regs.read32(RESET_OVERRIDE) & USB3_IN_RESET == 0
     }
 
-    /// The most lanes DisplayPort gets: two beside a running USB3, otherwise four.
+    fn shares_with_usb3(&self) -> bool {
+        self.usb3_running() && self.plug.is_none_or(|plug| plug.lanes < 4)
+    }
+
+    /// The most lanes DisplayPort gets: what the plug's pin assignment gives, otherwise two
+    /// beside a running USB3 and four without.
     pub fn most_lanes(&self) -> u32 {
+        if let Some(plug) = self.plug {
+            return plug.lanes;
+        }
         match self.usb3_running() {
             true => 2,
             false => 4,
@@ -706,8 +727,20 @@ impl<R: RegisterIo> QmpDpPhy<R> {
         select & PORT_SELECT_BY_SOFTWARE != 0 && select & PORT_SELECT_REVERSED != 0
     }
 
+    /// The plug's orientation: the port controller's report, otherwise the firmware's choice.
+    pub fn reversed(&self) -> bool {
+        self.plug
+            .map_or_else(|| self.firmware_reversed(), |plug| plug.reversed)
+    }
+
+    /// Whether the orientation is known for sure: the port controller reported it, or USB3
+    /// already runs on the lanes the firmware chose.
+    pub fn orientation_known(&self) -> bool {
+        self.plug.is_some() || self.usb3_running()
+    }
+
     fn take_display_port(&self, reversed: bool) {
-        if self.usb3_running() {
+        if self.shares_with_usb3() {
             self.regs.write32(PHY_MODE, USB3_MODE | DP_MODE);
             self.clear_bits(RESET_OVERRIDE, DP_RESET);
             return;
@@ -729,7 +762,7 @@ impl<R: RegisterIo> QmpDpPhy<R> {
     /// AUX transactions reach the sink. `pause` waits the microseconds it is given.
     pub fn power_up_aux(&self, pause: &mut dyn FnMut(u32)) {
         let layout = self.layout();
-        self.take_display_port(self.firmware_reversed());
+        self.take_display_port(self.reversed());
         let down = POWERED | AUX_POWERED | PLL_POWERED | CLAMP;
         match self.version {
             Version::Three => {
@@ -899,7 +932,7 @@ impl<R: RegisterIo> QmpDpPhy<R> {
             return false;
         };
         let layout = self.layout();
-        if !self.usb3_running() {
+        if !self.shares_with_usb3() {
             self.take_display_port(reversed);
         }
         let serdes_values = layout.serdes_values.iter().chain(layout.rate_values[index]);
@@ -973,6 +1006,7 @@ mod tests {
         let phy = QmpDpPhy {
             regs,
             version: Version::Six,
+            plug: None,
         };
         assert_eq!(phy.most_lanes(), 2);
         phy.power_up_aux(&mut |_| {});
@@ -981,6 +1015,27 @@ mod tests {
         assert!(!writes.iter().any(|&(register, _)| register == TYPEC_CONTROL));
         assert!(writes.contains(&(0x2000 + 0x0dc, 0x17)));
         assert!(writes.contains(&(0x2200 + AUX_CONFIGS + 8 * 4, 0xb7)));
+    }
+
+    #[test]
+    fn the_port_controllers_plug_wins_over_the_firmwares_choice() {
+        let regs = FakeRegs::default();
+        regs.script_reads(PHY_MODE, &[USB3_MODE; 8]);
+        let phy = QmpDpPhy {
+            regs,
+            version: Version::Six,
+            plug: Some(TypeCPlug {
+                reversed: true,
+                lanes: 4,
+            }),
+        };
+        assert_eq!(phy.most_lanes(), 4);
+        assert!(phy.reversed());
+        assert!(phy.orientation_known());
+        phy.power_up_aux(&mut |_| {});
+        let select = PORT_SELECT_BY_SOFTWARE | PORT_SELECT_REVERSED;
+        assert!(phy.regs.writes().contains(&(TYPEC_CONTROL, select)));
+        assert!(phy.regs.writes().contains(&(PHY_MODE, DP_MODE)));
     }
 
     #[test]
@@ -1003,6 +1058,7 @@ mod tests {
         let phy = QmpDpPhy {
             regs: FakeRegs::default(),
             version: Version::Three,
+            plug: None,
         };
         assert!(phy.set_drive(162_000, 1, 1));
         let swing = (0x2200 + 0x01c, 0x1e | LEVEL_FROM_REGISTER);

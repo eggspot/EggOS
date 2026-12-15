@@ -206,6 +206,17 @@ pub trait Platform: 'static {
         Err("this machine has no interrupt remapping")
     }
 
+    /// Issues the secure monitor call `smc #0` with `registers` in the first eight argument
+    /// registers and returns them after it (#230): how Qualcomm's TrustZone services are
+    /// reached. `None` where the architecture has no secure monitor (the default).
+    ///
+    /// # Safety
+    /// The call must be one the firmware documents, and any physical memory it names must be
+    /// memory the caller owns for as long as the firmware uses it.
+    unsafe fn secure_monitor_call(_registers: [u64; 8]) -> Option<[u64; 8]> {
+        None
+    }
+
     /// Puts the machine in suspend to RAM (ACPI S3) from the boot CPU, with every other CPU held
     /// ([`Self::hold_cpu_for_suspend`]), and returns once it has woken, the HAL's interrupt
     /// routes set up again (D597). Fails where the machine cannot (the default), or when it did

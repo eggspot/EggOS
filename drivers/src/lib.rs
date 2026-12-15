@@ -27,6 +27,7 @@ pub mod interrupt;
 pub mod io;
 pub mod module;
 pub mod pci;
+pub mod qualcomm;
 pub mod rtc;
 pub mod serial;
 pub mod sound;
