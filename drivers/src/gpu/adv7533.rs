@@ -2,7 +2,8 @@
 //! I2C: its main register map at the device tree's address, its CEC and DSI map and its EDID
 //! map at addresses it is told. Powered up with hot-plug forced, it reads the screen's EDID
 //! itself into its EDID map once asked for a segment; then its DSI receiver takes the lanes and
-//! its timing generator the mode, and its HDMI side runs in DVI mode.
+//! its timing generator the mode, and its HDMI side runs in DVI mode, or in HDMI mode with an
+//! AVI InfoFrame for an HDMI sink (#229).
 
 use crate::i2c::I2cBus;
 
@@ -19,6 +20,11 @@ const POWERED_DOWN: u8 = 1 << 6;
 const EDID_MAP_ADDRESS: u8 = 0x43;
 const INTERRUPTS: u8 = 0x96;
 const EDID_READY: u8 = 1 << 2;
+const PACKET_ENABLE_1: u8 = 0x44;
+const AVI_PACKET: u8 = 1 << 4;
+const INFOFRAME_UPDATE: u8 = 0x4a;
+const AVI_HELD: u8 = 1 << 6;
+const AVI_VERSION: u8 = 0x52;
 const HDMI_CONFIG: u8 = 0xaf;
 const HDMI_MODE: u8 = 1 << 1;
 const EDID_SEGMENT: u8 = 0xc4;
@@ -119,10 +125,11 @@ impl<B: I2cBus> Adv7533<'_, B> {
         Ok(())
     }
 
-    /// Reads the screen's base EDID block into `out`: the bridge fetches it into its EDID
-    /// map, then the map is read.
+    /// Reads the screen's EDID block `block` (0 the base block, 1 its first extension) into
+    /// `out`: the bridge fetches the first segment into its EDID map, then the map is read.
     pub fn read_edid(
         &mut self,
+        block: u8,
         out: &mut [u8; crate::edid::BLOCK_BYTES],
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), BridgeError> {
@@ -140,11 +147,29 @@ impl<B: I2cBus> Adv7533<'_, B> {
                 return Err(BridgeError::NoScreen);
             }
         }
+        let first = usize::from(block.min(1)) * crate::edid::BLOCK_BYTES;
         for (index, chunk) in out.chunks_mut(EDID_CHUNK).enumerate() {
-            let offset = (index * EDID_CHUNK) as u8;
+            let offset = (first + index * EDID_CHUNK) as u8;
             self.read(EDID_ADDRESS, offset, chunk, keep_waiting)?;
         }
         Ok(())
+    }
+
+    /// Switches the HDMI side to HDMI mode and sends AVI InfoFrame `avi` (as the source builds
+    /// it: type, version, length, checksum, payload), held while it changes.
+    pub fn send_hdmi(
+        &mut self,
+        avi: &[u8],
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), BridgeError> {
+        let main = self.address;
+        self.update(INFOFRAME_UPDATE, AVI_HELD, AVI_HELD, keep_waiting)?;
+        for (index, &byte) in avi.iter().skip(1).enumerate() {
+            self.write(main, AVI_VERSION + index as u8, byte, keep_waiting)?;
+        }
+        self.update(INFOFRAME_UPDATE, AVI_HELD, 0, keep_waiting)?;
+        self.update(PACKET_ENABLE_1, AVI_PACKET, AVI_PACKET, keep_waiting)?;
+        self.update(HDMI_CONFIG, HDMI_MODE, HDMI_MODE, keep_waiting)
     }
 
     /// Takes `timing` on `lanes` DSI lanes (2 to 4) through its timing generator and sends it
@@ -255,6 +280,20 @@ mod tests {
     }
 
     #[test]
+    fn hdmi_mode_sends_the_avi_infoframe_from_its_version_byte_on() {
+        let mut bus = FakeBus::default();
+        let mut bridge = Adv7533 {
+            bus: &mut bus,
+            address: 0x39,
+        };
+        let avi = crate::gpu::hdmi_sink::avi_infoframe(0);
+        bridge.send_hdmi(&avi, &mut || false).unwrap();
+        assert!(bus.writes.contains(&(0x39, vec![AVI_VERSION, 2])));
+        assert!(bus.writes.contains(&(0x39, vec![AVI_VERSION + 1, 13])));
+        assert!(bus.writes.contains(&(0x39, vec![HDMI_CONFIG, HDMI_MODE])));
+    }
+
+    #[test]
     fn the_edid_is_read_from_its_own_map_once_ready() {
         let mut bus = FakeBus {
             reads: vec![EDID_READY],
@@ -265,7 +304,7 @@ mod tests {
             address: 0x39,
         };
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
-        bridge.read_edid(&mut block, &mut || false).unwrap();
+        bridge.read_edid(0, &mut block, &mut || false).unwrap();
         assert!(bus.writes.contains(&(0x39, vec![EDID_SEGMENT, 0])));
     }
 }

@@ -46,6 +46,12 @@ TLMM pin controller (`../gpio/qualcomm.rs`) were learned the same way from Linux
 `drivers/pinctrl/qcom/pinctrl-msm.c`, `pinctrl-sdm845.c`, `pinctrl-sc7180.c`, `pinctrl-sm8150.c`
 and `pinctrl-sc7280.c`; the DCS packets from the MIPI DSI and DCS specifications as Linux's
 `drm_mipi_dsi.c` builds them. The PHYs' tuning values and the pins' tiles are the hardware's.
+The MDP5's DSI output on the MSM8996 and its panels (#229: `qualcomm_dsi_phy_14nm.rs`, the
+28 nm HPM variant and the MSM8996 MMCC's DSI clocks, `Mdp5Dsi` in `qualcomm_display.rs`, the
+ADV7533's HDMI mode) were learned the same way from Linux's `dsi/phy/dsi_phy_14nm.c`,
+`dsi_phy_28nm.c` and `dsi_phy.c` with `dsi_phy_14nm.xml`, `drivers/clk/qcom/mmcc-msm8996.c`,
+and `drivers/gpu/drm/bridge/adv7511/adv7511_drv.c`, `adv7511.h` and `adv7533.c`. The PLL's
+loop values and the lanes' strengths are the hardware's register values.
 The MSM8916's DSI path (#224): the DSI host and 28 nm PHY (`qualcomm_dsi.rs`), the MDP5's
 shared-memory allocation, the QUP I2C controller (`../i2c/qup.rs`) and the ADV7533 bridge
 (`adv7533.rs`) were learned the same way from Linux's `disp/mdp5/mdp5_smp.c`, `dsi/dsi_host.c`,

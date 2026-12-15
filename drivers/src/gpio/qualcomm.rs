@@ -2,13 +2,15 @@
 //! Each pin has a configuration register (its function, drive and output enable) and an
 //! in/out register right after it, its pair `0x1000` from the next pin's within its tile. The
 //! SDM845 keeps its tiles in one window at fixed offsets; the SC7180 and SM8150 put each tile in
-//! a window the device tree names (`reg-names`); the SC7280, SM8350 and later chips have one
-//! flat window.
+//! a window the device tree names (`reg-names`); the MSM8916, MSM8996, SC7280, SM8350 and later
+//! chips have one flat window.
 
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` strings of the controllers this driver knows.
-pub const COMPATIBLE: [&[u8]; 8] = [
+pub const COMPATIBLE: [&[u8]; 10] = [
+    b"qcom,msm8916-pinctrl",
+    b"qcom,msm8996-pinctrl",
     b"qcom,sdm845-pinctrl",
     b"qcom,sc7180-pinctrl",
     b"qcom,sm8150-pinctrl",

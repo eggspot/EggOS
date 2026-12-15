@@ -1,8 +1,9 @@
-//! What an HDMI sink takes, from its EDID's CEA extension, and the SCDC registers that switch
-//! an HDMI 2.0 sink's descrambler on (#228): shared by every HDMI transmitter. Above a 340 MHz
-//! TMDS character rate the sink must offer SCDC (its HDMI Forum vendor block says so) and gets
-//! scrambling and the 1/40 TMDS bit clock ratio in its `TMDS_Config` register, at DDC address
-//! 0x54; its `Scrambler_Status` register shows when it locked.
+//! What an HDMI sink takes, from its EDID's CEA extension, the AVI and audio InfoFrames a source
+//! sends it, and the SCDC registers that switch an HDMI 2.0 sink's descrambler on (#228, #229):
+//! shared by every HDMI transmitter. Above a 340 MHz TMDS character rate the sink must offer
+//! SCDC (its HDMI Forum vendor block says so) and gets scrambling and the 1/40 TMDS bit clock
+//! ratio in its `TMDS_Config` register, at DDC address 0x54; its `Scrambler_Status` register
+//! shows when it locked.
 
 const SCDC_TMDS_CONFIG: u8 = 0x20;
 const SCDC_SCRAMBLING: u8 = 1 << 0;
@@ -16,6 +17,16 @@ const DEEP_COLOUR_36: u8 = 1 << 5;
 const SCDC_PRESENT: u8 = 1 << 7;
 const TMDS_STEP_KHZ: u32 = 5_000;
 const LEGACY_MAX_TMDS_KHZ: u32 = 165_000;
+const AVI_TYPE: u8 = 0x82;
+const AVI_VERSION: u8 = 2;
+const AVI_LENGTH: u8 = 13;
+const AUDIO_TYPE: u8 = 0x84;
+const AUDIO_VERSION: u8 = 1;
+const AUDIO_LENGTH: u8 = 10;
+const AVI_ACTIVE_FORMAT_PRESENT: u8 = 1 << 4;
+const AVI_UNDERSCAN: u8 = 2;
+const AVI_FULL_RANGE: u8 = 2 << 2;
+const AVI_SAME_AS_PICTURE: u8 = 8;
 /// The highest TMDS character rate HDMI 1.4 runs without scrambling, in kHz.
 pub const SCRAMBLING_ABOVE_KHZ: u32 = 340_000;
 /// The sink's SCDC address on the DDC.
@@ -69,6 +80,8 @@ pub struct HdmiSink {
     pub deep_colour_36: bool,
     /// HDMI 2.0's status and control data channel, needed for scrambling.
     pub scdc: bool,
+    /// Whether the sink takes HDMI (its HDMI vendor block is there), not DVI only.
+    pub hdmi: bool,
 }
 
 impl Default for HdmiSink {
@@ -78,6 +91,7 @@ impl Default for HdmiSink {
             deep_colour_30: false,
             deep_colour_36: false,
             scdc: false,
+            hdmi: false,
         }
     }
 }
@@ -98,6 +112,7 @@ pub fn hdmi_sink(extension: &[u8]) -> HdmiSink {
         };
         if tag == VENDOR_BLOCK && block.len() >= 3 {
             if block[..3] == HDMI_OUI {
+                sink.hdmi = true;
                 if let Some(&flags) = block.get(5) {
                     sink.deep_colour_30 = flags & DEEP_COLOUR_30 != 0;
                     sink.deep_colour_36 = flags & DEEP_COLOUR_36 != 0;
@@ -116,6 +131,33 @@ pub fn hdmi_sink(extension: &[u8]) -> HdmiSink {
         at += 1 + length;
     }
     sink
+}
+
+fn checksummed<const N: usize>(mut frame: [u8; N]) -> [u8; N] {
+    let sum = frame.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+    frame[3] = 0u8.wrapping_sub(sum);
+    frame
+}
+
+/// The AVI infoframe for an RGB picture with CEA video code `vic` (0 for none), full range,
+/// underscanned, as the source sends it: header, checksum, payload (D787).
+pub fn avi_infoframe(vic: u8) -> [u8; 4 + AVI_LENGTH as usize] {
+    let mut frame = [0u8; 4 + AVI_LENGTH as usize];
+    frame[..3].copy_from_slice(&[AVI_TYPE, AVI_VERSION, AVI_LENGTH]);
+    frame[4] = AVI_ACTIVE_FORMAT_PRESENT | AVI_UNDERSCAN;
+    frame[5] = AVI_SAME_AS_PICTURE;
+    frame[6] = AVI_FULL_RANGE;
+    frame[7] = vic;
+    checksummed(frame)
+}
+
+/// The audio infoframe for `channels` channels of PCM whose format the stream itself gives
+/// (D787), for the display audio codec to carry.
+pub fn audio_infoframe(channels: u8) -> [u8; 4 + AUDIO_LENGTH as usize] {
+    let mut frame = [0u8; 4 + AUDIO_LENGTH as usize];
+    frame[..3].copy_from_slice(&[AUDIO_TYPE, AUDIO_VERSION, AUDIO_LENGTH]);
+    frame[4] = channels.clamp(1, 8) - 1;
+    checksummed(frame)
 }
 
 #[cfg(test)]

@@ -3,11 +3,17 @@
 //! its DDC for the preferred timing; then the transmitter's timing, the PHY's PLL at the pixel
 //! clock, the pixel clock taken from that PLL, the MDP5's pipes, mixers and HDMI interface at
 //! the timing (split across two mixers when one does not reach), and the transmitter switched
-//! on in DVI mode. The DragonBoard 410c's HDMI port is lit the same way through its DSI host,
-//! 28 nm PHY and ADV7533 bridge on the MDP5's DSI interface (#224).
+//! on in DVI mode. An MDP5's DSI host 0 lights the ADV7533 HDMI bridge of the DragonBoard 410c
+//! and 820c (#224, #229; HDMI mode with an AVI InfoFrame for an HDMI sink) or a video-mode
+//! panel (its mode, power-on steps and control lines), through the MSM8916's 28 nm PHY or the
+//! MSM8996's 14 nm PHY.
 
 use super::adv7533::{self, Adv7533};
-use super::qualcomm_dsi::{self, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
+use super::hdmi_sink;
+use super::mipi_dsi::Step;
+use super::qualcomm_dsi::{self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
+use super::qualcomm_dsi_output::PanelLine;
+use super::qualcomm_dsi_phy_14nm::{self, Dsi14nmPhy};
 use super::qualcomm_hdmi::QualcommHdmi;
 use super::qualcomm_hdmi_phy::{self, HdmiPhy};
 use super::qualcomm_mdp5::{DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Scanout};
@@ -74,77 +80,197 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
     }
 }
 
-const MSM8916_MIXER_WIDTH: u32 = 2048;
+const MDP5_MIXER_WIDTH: u32 = 2048;
 
-/// The pieces the DragonBoard 410c's HDMI port needs: the DSI host, its 28 nm PHY, the global
-/// clock controller, and the ADV7533 bridge on its QUP I2C bus.
+/// The D-PHY behind an MDP5's DSI host 0 and the clock controller its PLL feeds.
 #[derive(Debug)]
-pub struct Msm8916Dsi<R: RegisterIo> {
-    pub host: DsiHost<R>,
-    pub phy: Dsi28nmPhy<R>,
-    pub clocks: Msm8916DisplayClocks<R>,
-    pub i2c: QupI2c<R>,
-    pub bridge_address: u8,
-    pub lanes: u8,
+pub enum Mdp5DsiPhy<R: RegisterIo> {
+    /// The MSM8916's 28 nm PHY, its byte, pixel and escape clocks in the global clock
+    /// controller.
+    TwentyEight {
+        phy: Dsi28nmPhy<R>,
+        clocks: Msm8916DisplayClocks<R>,
+    },
+    /// The MSM8996's 14 nm PHY, its clocks in the multimedia clock controller.
+    Fourteen { phy: Dsi14nmPhy<R>, clocks: Mmcc<R> },
 }
 
-impl<R: RegisterIo> Msm8916Dsi<R> {
-    fn bridge(&mut self) -> Adv7533<'_, QupI2c<R>> {
-        Adv7533 {
-            bus: &mut self.i2c,
-            address: self.bridge_address,
+impl<R: RegisterIo> Mdp5DsiPhy<R> {
+    fn reaches(&self, pixel_khz: u32, lanes: u32) -> bool {
+        match self {
+            Self::TwentyEight { .. } => qualcomm_dsi::dsi_clocks(pixel_khz, lanes).is_some(),
+            Self::Fourteen { .. } => qualcomm_dsi_phy_14nm::pll_setting(pixel_khz, lanes).is_some(),
         }
     }
 
-    /// The timing the screen behind the bridge prefers, when one answers and the bridge, the
-    /// DSI lanes and one layer mixer reach it.
+    fn start(
+        &self,
+        pixel_khz: u32,
+        lanes: u32,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<(u32, u32), &'static str> {
+        match self {
+            Self::TwentyEight { phy, clocks } => {
+                let setting = qualcomm_dsi::dsi_clocks(pixel_khz, lanes)
+                    .ok_or("the DSI PLL does not reach the mode")?;
+                let timings = qualcomm_dsi::lane_timings(setting.bit_hz);
+                if !phy.start_pll(&setting, keep_waiting, pause) {
+                    return Err("the DSI PLL did not lock");
+                }
+                if !clocks.start(keep_waiting) {
+                    return Err("the DSI clocks did not start");
+                }
+                phy.enable(&timings);
+                Ok((timings.clock_pre, timings.clock_post))
+            }
+            Self::Fourteen { phy, clocks } => {
+                let setting = qualcomm_dsi_phy_14nm::pll_setting(pixel_khz, lanes)
+                    .ok_or("the DSI PLL does not reach the mode")?;
+                let timings = qualcomm_dsi_phy_14nm::dphy_timings(setting.bit_hz);
+                phy.enable(&timings, &mut *pause);
+                if !phy.start_pll(&setting, keep_waiting, pause) {
+                    return Err("the DSI PLL did not lock");
+                }
+                if !clocks.start_dsi_0(keep_waiting) {
+                    return Err("the DSI clocks did not start");
+                }
+                Ok((timings.clock_pre, timings.clock_post))
+            }
+        }
+    }
+}
+
+/// What an MDP5's DSI host 0 drives.
+#[derive(Debug)]
+pub enum DsiSink<R: RegisterIo> {
+    /// An ADV7533 DSI-to-HDMI bridge on a QUP I2C bus at `address`, with its power-down line
+    /// when the device tree names one.
+    Bridge {
+        i2c: QupI2c<R>,
+        address: u8,
+        power_down: Option<PanelLine<R>>,
+    },
+    /// A video-mode DSI panel: its mode, its power-on steps, and its enable and reset lines.
+    Panel {
+        timing: crate::edid::Timing,
+        steps: &'static [Step],
+        enable: Option<PanelLine<R>>,
+        reset: Option<PanelLine<R>>,
+    },
+}
+
+/// The pieces an MDP5's DSI output needs: DSI host 0, its D-PHY and clocks, its lanes and what
+/// it drives.
+#[derive(Debug)]
+pub struct Mdp5Dsi<R: RegisterIo> {
+    pub host: DsiHost<R>,
+    pub phy: Mdp5DsiPhy<R>,
+    pub lanes: u8,
+    pub sink: DsiSink<R>,
+}
+
+impl<R: RegisterIo> Mdp5Dsi<R> {
+    /// The mode to show and whether its sink takes HDMI: the preferred timing of the screen
+    /// behind the bridge, when one answers and the bridge, the lanes and one layer mixer reach
+    /// it, or the panel's own mode.
     pub fn preferred_timing(
         &mut self,
         keep_waiting: &mut dyn FnMut() -> bool,
-    ) -> Option<crate::edid::Timing> {
-        let mut bridge = self.bridge();
-        bridge.power_up(keep_waiting).ok()?;
-        let mut block = [0u8; crate::edid::BLOCK_BYTES];
-        bridge.read_edid(&mut block, keep_waiting).ok()?;
-        let timing = crate::edid::Edid::parse(&block)?.preferred?;
-        let fits = timing.width <= MSM8916_MIXER_WIDTH
-            && timing.clock_khz <= adv7533::FASTEST_KHZ
-            && qualcomm_dsi::dsi_clocks(timing.clock_khz, u32::from(self.lanes)).is_some();
-        fits.then_some(timing)
+    ) -> Option<(crate::edid::Timing, bool)> {
+        let lanes = u32::from(self.lanes);
+        let (timing, hdmi) = match &mut self.sink {
+            DsiSink::Bridge {
+                i2c,
+                address,
+                power_down,
+            } => {
+                if let Some(line) = power_down {
+                    line.set(false);
+                }
+                let mut bridge = Adv7533 {
+                    bus: i2c,
+                    address: *address,
+                };
+                bridge.power_up(keep_waiting).ok()?;
+                let mut block = [0u8; crate::edid::BLOCK_BYTES];
+                bridge.read_edid(0, &mut block, keep_waiting).ok()?;
+                let timing = crate::edid::Edid::parse(&block)?.preferred?;
+                let mut extension = [0u8; crate::edid::BLOCK_BYTES];
+                let hdmi = hdmi_sink::extension_count(&block) > 0
+                    && bridge.read_edid(1, &mut extension, keep_waiting).is_ok()
+                    && hdmi_sink::hdmi_sink(&extension).hdmi;
+                if timing.clock_khz > adv7533::FASTEST_KHZ {
+                    return None;
+                }
+                (timing, hdmi)
+            }
+            DsiSink::Panel { timing, .. } => (*timing, false),
+        };
+        let fits = timing.width <= MDP5_MIXER_WIDTH && self.phy.reaches(timing.clock_khz, lanes);
+        fits.then_some((timing, hdmi))
     }
 
-    /// Shows the frame at `address` (below 4 GiB, rows `stride` bytes apart) on the bridge's
-    /// screen at `timing` through `mdp`: the scanout to flip. `pause` waits the microseconds it
-    /// is given.
+    fn power_panel(&self, pause: &mut dyn FnMut(u32)) {
+        if let DsiSink::Panel { enable, reset, .. } = &self.sink {
+            if let Some(enable) = enable {
+                enable.set(true);
+                pause(10_000);
+            }
+            if let Some(reset) = reset {
+                reset.set(false);
+                pause(5000);
+                reset.set(true);
+                pause(10_000);
+                reset.set(false);
+                pause(20_000);
+            }
+        }
+    }
+
+    /// Shows the frame at `address` (below 4 GiB, rows `stride` bytes apart) on what the host
+    /// drives at `timing` through `mdp`, in HDMI mode when `hdmi`: the scanout to flip. A
+    /// panel's commands go out through `commands`. `pause` waits the microseconds it is given.
     pub fn light<M: RegisterIo>(
         &mut self,
         mdp: &Mdp5<M>,
-        timing: &crate::edid::Timing,
+        (timing, hdmi): (&crate::edid::Timing, bool),
         (address, stride): (u64, u32),
+        commands: Option<&mut CommandBuffer<'_>>,
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> Result<Scanout, &'static str> {
         let lanes = u32::from(self.lanes);
-        let clocks = qualcomm_dsi::dsi_clocks(timing.clock_khz, lanes)
-            .ok_or("the DSI PLL does not reach the mode")?;
-        let lane_timings = qualcomm_dsi::lane_timings(clocks.bit_hz);
-        self.host.reset(pause);
-        if !self.phy.start_pll(&clocks, keep_waiting, pause) {
-            return Err("the DSI PLL did not lock");
+        self.power_panel(&mut *pause);
+        self.host.reset(&mut *pause);
+        let clock_lead_trail = self
+            .phy
+            .start(timing.clock_khz, lanes, keep_waiting, &mut *pause)?;
+        if let DsiSink::Panel { steps, .. } = &self.sink {
+            let commands = commands.ok_or("the panel's commands have no buffer")?;
+            self.host.enable_commands(lanes);
+            if !self.host.run(steps, commands, keep_waiting, &mut *pause) {
+                return Err("the panel did not take its commands");
+            }
         }
-        if !self.clocks.start(keep_waiting) {
-            return Err("the DSI clocks did not start");
-        }
-        self.phy.enable(&lane_timings);
-        let clock_lead_trail = (lane_timings.clock_pre, lane_timings.clock_post);
         self.host.start_video(timing, lanes, clock_lead_trail);
         let scanout = mdp
             .set_mode(DSI_INTERFACE, timing, address, stride)
             .ok_or("the MDP5 does not reach the mode")?;
-        let lanes = self.lanes;
-        self.bridge()
-            .start(timing, lanes, keep_waiting)
-            .map_err(|_| "the DSI bridge did not answer")?;
+        if let DsiSink::Bridge { i2c, address, .. } = &mut self.sink {
+            let mut bridge = Adv7533 {
+                bus: i2c,
+                address: *address,
+            };
+            bridge
+                .start(timing, self.lanes, keep_waiting)
+                .map_err(|_| "the DSI bridge did not answer")?;
+            if hdmi {
+                bridge
+                    .send_hdmi(&hdmi_sink::avi_infoframe(0), keep_waiting)
+                    .map_err(|_| "the DSI bridge did not take HDMI mode")?;
+            }
+        }
         Ok(scanout)
     }
 }

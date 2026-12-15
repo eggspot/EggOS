@@ -75,6 +75,7 @@ pub mod qualcomm_dpu;
 pub mod qualcomm_dsi;
 pub mod qualcomm_dsi_output;
 pub mod qualcomm_dsi_phy;
+pub mod qualcomm_dsi_phy_14nm;
 pub mod qualcomm_edp_phy;
 pub mod qualcomm_hdmi;
 pub mod qualcomm_hdmi_phy;

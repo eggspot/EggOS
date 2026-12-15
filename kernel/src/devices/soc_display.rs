@@ -37,9 +37,10 @@ use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::dw_mipi_dsi;
 use eggos_drivers::gpu::inno_dsi_dphy::InnoDsiDphy;
+use eggos_drivers::gpu::mipi_dsi;
 use eggos_drivers::gpu::panel;
 use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
-use eggos_drivers::gpu::qualcomm_display::{Msm8916Dsi, Msm8996Hdmi};
+use eggos_drivers::gpu::qualcomm_display::{DsiSink, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi};
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
@@ -48,6 +49,7 @@ use eggos_drivers::gpu::qualcomm_dsi::{
 };
 use eggos_drivers::gpu::qualcomm_dsi_output::{DsiPanelOutput, PanelLine};
 use eggos_drivers::gpu::qualcomm_dsi_phy::{self, DsiPhy};
+use eggos_drivers::gpu::qualcomm_dsi_phy_14nm::{self, Dsi14nmPhy};
 use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
@@ -583,45 +585,102 @@ fn light_qualcomm_hdmi(
 
 const DEFAULT_BRIDGE_LANES: u8 = 4;
 
-fn msm8916_dsi(probe: &mut dyn Probe) -> Option<Msm8916Dsi<Mmio>> {
-    let blob = probe.device_tree()?;
-    let tree = fdt::Fdt::new(blob).ok()?;
-    let bridge = tree.compatible(adv7533::COMPATIBLE)?;
-    let bridge_address = device_tree::cell(tree.property(bridge, b"reg")?, 0)? as u8;
-    let lanes = tree
-        .property(bridge, b"adi,dsi-lanes")
-        .and_then(|value| device_tree::cell(value, 0))
-        .map_or(DEFAULT_BRIDGE_LANES, |lanes| lanes as u8);
-    let i2c = map_node(probe, &tree, tree.parent(bridge)?)?;
-    let [pll, phy, regulator] = mapped_entries::<3>(probe, blob, qualcomm_dsi::PHY_COMPATIBLE)?;
-    Some(Msm8916Dsi {
-        host: DsiHost {
-            regs: mapped_node(probe, blob, qualcomm_dsi::HOST_COMPATIBLE)?,
-        },
+fn mdp5_dsi_phy(
+    probe: &mut dyn Probe,
+    blob: &'static [u8],
+    phy_node: fdt::Node<'_>,
+) -> Option<Mdp5DsiPhy<Mmio>> {
+    if phy_node.is_compatible(qualcomm_dsi_phy_14nm::COMPATIBLE) {
+        let [phy, lanes, pll] = node_entries::<3>(probe, phy_node)?;
+        return Some(Mdp5DsiPhy::Fourteen {
+            phy: Dsi14nmPhy { phy, lanes, pll },
+            clocks: Mmcc {
+                regs: mapped_node(probe, blob, qualcomm_mmcc::COMPATIBLE)?,
+            },
+        });
+    }
+    if !phy_node.is_compatible(qualcomm_dsi::PHY_COMPATIBLE) {
+        return None;
+    }
+    let [pll, phy, regulator] = node_entries::<3>(probe, phy_node)?;
+    Some(Mdp5DsiPhy::TwentyEight {
         phy: Dsi28nmPhy {
             phy,
             pll,
             regulator,
+            high_performance: false,
         },
         clocks: Msm8916DisplayClocks {
             regs: mapped_node(probe, blob, qualcomm_dsi::GCC_COMPATIBLE)?,
         },
-        i2c: QupI2c::new(i2c),
-        bridge_address,
-        lanes,
     })
 }
 
-fn light_msm8916_dsi(
+fn mdp5_dsi_sink(
+    probe: &mut dyn Probe,
+    tree: &fdt::Fdt<'_>,
+    host: usize,
+) -> Option<(DsiSink<Mmio>, u8)> {
+    if let Some(bridge) = tree.compatible(adv7533::COMPATIBLE) {
+        let address = device_tree::cell(tree.property(bridge, b"reg")?, 0)? as u8;
+        let lanes = tree
+            .property(bridge, b"adi,dsi-lanes")
+            .and_then(|value| device_tree::cell(value, 0))
+            .map_or(DEFAULT_BRIDGE_LANES, |lanes| lanes as u8);
+        let sink = DsiSink::Bridge {
+            i2c: QupI2c::new(map_node(probe, tree, tree.parent(bridge)?)?),
+            address,
+            power_down: panel_line(probe, tree, bridge, b"pd-gpios"),
+        };
+        return Some((sink, lanes));
+    }
+    let panel = panel::panel_of(tree, host)?;
+    let known = tree
+        .property(panel, b"compatible")
+        .and_then(|list| list.split(|&byte| byte == 0).find_map(dsi_panels::known));
+    let timing = panel::panel_timing(tree, panel).or(known.map(|panel| panel.timing))?;
+    let lanes = known.map_or(panel::dsi_lanes(tree, host), |panel| panel.lanes);
+    let sink = DsiSink::Panel {
+        timing,
+        steps: known.map_or(&mipi_dsi::WAKE[..], |panel| panel.steps),
+        enable: panel_line(probe, tree, panel, b"enable-gpios"),
+        reset: panel_line(probe, tree, panel, b"reset-gpios"),
+    };
+    Some((sink, lanes as u8))
+}
+
+fn mdp5_dsi(probe: &mut dyn Probe) -> Option<Mdp5Dsi<Mmio>> {
+    let blob = probe.device_tree()?;
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let (host, host_node) = tree
+        .nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .find(|(_, node)| node.enabled && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE))?;
+    let phy_ordinal = device_tree::follow(&tree, host, b"phys")?;
+    let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
+    let phy = mdp5_dsi_phy(probe, blob, phy_node)?;
+    let (sink, lanes) = mdp5_dsi_sink(probe, &tree, host)?;
+    Some(Mdp5Dsi {
+        host: DsiHost {
+            regs: map_entry(probe, host_node, 0)?,
+        },
+        phy,
+        lanes,
+        sink,
+    })
+}
+
+fn light_mdp5_dsi(
     probe: &mut dyn Probe,
     mdp: &Mdp5<Mmio>,
 ) -> Option<Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError>> {
     if mdp.lit_pipe().is_some() || !mdp.interface_free(DSI_INTERFACE) {
         return None;
     }
-    let mut output = msm8916_dsi(probe)?;
+    let mut output = mdp5_dsi(probe)?;
     let mut deadline = probe.deadline(SINK_ANSWER_MS);
-    let timing = output.preferred_timing(&mut || deadline.keep_waiting())?;
+    let (timing, hdmi) = output.preferred_timing(&mut || deadline.keep_waiting())?;
     let stride = timing.width * 4;
     let bytes = u64::from(stride) * u64::from(timing.height);
     Some((|| -> Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError> {
@@ -629,12 +688,29 @@ fn light_msm8916_dsi(
             own_buffer(probe, bytes, true)?,
             own_buffer(probe, bytes, true)?,
         ];
+        let commands = DmaRegion::allocate(DSI_COMMAND_BYTES)
+            .ok()
+            .filter(|region| region.physical() + DSI_COMMAND_BYTES as u64 <= FOUR_GIGABYTES)
+            .ok_or(ProbeError::Refused("no memory below 4 GiB for DSI commands"))?;
+        // SAFETY: the region is this function's own, `DSI_COMMAND_BYTES` long and direct-mapped.
+        let memory =
+            unsafe { core::slice::from_raw_parts_mut(commands.as_mut_ptr(), DSI_COMMAND_BYTES) };
+        let mut write_back = |written: &[u8]| {
+            // SAFETY: `written` lies in the command region, which this function owns.
+            unsafe { eggos_hal::cache::write_back_for_device(written.as_ptr(), written.len()) }
+        };
+        let mut buffer = CommandBuffer {
+            bytes: memory,
+            address: commands.physical(),
+            write_back: &mut write_back,
+        };
         let mut deadline = probe.deadline(PANEL_MS);
         let scanout = output
             .light(
                 mdp,
-                &timing,
+                (&timing, hdmi),
                 (buffers[0].address, stride),
+                Some(&mut buffer),
                 &mut || deadline.keep_waiting(),
                 &mut |microseconds| pause_on(&*probe, microseconds),
             )
@@ -660,7 +736,7 @@ fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
         .ok_or(ProbeError::Refused("the display processor is not an MDP5"))?;
     let lighted = match light_qualcomm_hdmi(probe, &mdp, mmcc) {
         Some(lit) => Some(lit),
-        None => light_msm8916_dsi(probe, &mdp),
+        None => light_mdp5_dsi(probe, &mdp),
     };
     if let Some(lit) = lighted {
         let (width, height, stride, buffers, scanout) = lit?;

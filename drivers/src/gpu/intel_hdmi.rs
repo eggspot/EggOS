@@ -4,7 +4,9 @@
 //! a divider; the divider, even ones first, is then split into the PLL's three dividers.
 //! Pure arithmetic and a register walk over [`RegisterIo`], tested on the host.
 
-pub use super::hdmi_sink::{HdmiSink, SCRAMBLING_ABOVE_KHZ, hdmi_sink, scdc_tmds_config};
+pub use super::hdmi_sink::{
+    HdmiSink, SCRAMBLING_ABOVE_KHZ, audio_infoframe, avi_infoframe, hdmi_sink, scdc_tmds_config,
+};
 use crate::io::RegisterIo;
 
 const GMBUS_SELECT: usize = 0xc5100;
@@ -24,16 +26,6 @@ const ACTIVE: u32 = 1 << 9;
 const EDID_ADDRESS: u32 = 0x50;
 const SCDC_ADDRESS: u32 = 0x54;
 const INDEX_SHIFT: u32 = 8;
-const AVI_TYPE: u8 = 0x82;
-const AVI_VERSION: u8 = 2;
-const AVI_LENGTH: u8 = 13;
-const AUDIO_TYPE: u8 = 0x84;
-const AUDIO_VERSION: u8 = 1;
-const AUDIO_LENGTH: u8 = 10;
-const AVI_ACTIVE_FORMAT_PRESENT: u8 = 1 << 4;
-const AVI_UNDERSCAN: u8 = 2;
-const AVI_FULL_RANGE: u8 = 2 << 2;
-const AVI_SAME_AS_PICTURE: u8 = 8;
 /// The bytes a data island packet register block holds.
 pub const DIP_BYTES: usize = 32;
 const REFERENCE_KHZ: u64 = 24_000;
@@ -181,33 +173,6 @@ pub fn deep_colour(sink: &HdmiSink, pixel_khz: u32, source_max_khz: u32) -> (u32
         .filter(|(_, offered)| *offered)
         .find_map(|(bits, _)| fits(bits).map(|tmds| (bits, tmds)))
         .unwrap_or((8, pixel_khz))
-}
-
-fn checksummed<const N: usize>(mut frame: [u8; N]) -> [u8; N] {
-    let sum = frame.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
-    frame[3] = 0u8.wrapping_sub(sum);
-    frame
-}
-
-/// The AVI infoframe for an RGB picture with CEA video code `vic` (0 for none), full range,
-/// underscanned, as the source sends it: header, checksum, payload (D787).
-pub fn avi_infoframe(vic: u8) -> [u8; 4 + AVI_LENGTH as usize] {
-    let mut frame = [0u8; 4 + AVI_LENGTH as usize];
-    frame[..3].copy_from_slice(&[AVI_TYPE, AVI_VERSION, AVI_LENGTH]);
-    frame[4] = AVI_ACTIVE_FORMAT_PRESENT | AVI_UNDERSCAN;
-    frame[5] = AVI_SAME_AS_PICTURE;
-    frame[6] = AVI_FULL_RANGE;
-    frame[7] = vic;
-    checksummed(frame)
-}
-
-/// The audio infoframe for `channels` channels of PCM whose format the stream itself gives
-/// (D787), for the display audio codec to carry.
-pub fn audio_infoframe(channels: u8) -> [u8; 4 + AUDIO_LENGTH as usize] {
-    let mut frame = [0u8; 4 + AUDIO_LENGTH as usize];
-    frame[..3].copy_from_slice(&[AUDIO_TYPE, AUDIO_VERSION, AUDIO_LENGTH]);
-    frame[4] = channels.clamp(1, 8) - 1;
-    checksummed(frame)
 }
 
 /// `frame` as the data island packet registers take it: little-endian words, zero-padded.

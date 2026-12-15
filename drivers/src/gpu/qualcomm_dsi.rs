@@ -15,6 +15,10 @@ pub const HOST_COMPATIBLE: &[u8] = b"qcom,mdss-dsi-ctrl";
 /// The device tree `compatible` string of the MSM8916's 28 nm D-PHY.
 pub const PHY_COMPATIBLE: &[u8] = b"qcom,dsi-phy-28nm-lp";
 
+/// The device tree `compatible` string of the 28 nm high-performance PHY of the MSM8974 and
+/// APQ8084.
+pub const HPM_PHY_COMPATIBLE: &[u8] = b"qcom,dsi-phy-28nm-hpm";
+
 /// The device tree `compatible` string of the MSM8916's global clock controller.
 pub const GCC_COMPATIBLE: &[u8] = b"qcom,gcc-msm8916";
 
@@ -418,6 +422,8 @@ pub struct Dsi28nmPhy<R: RegisterIo> {
     pub phy: R,
     pub pll: R,
     pub regulator: R,
+    /// Whether it is the high-performance variant, whose PLL powers up more slowly.
+    pub high_performance: bool,
 }
 
 impl<R: RegisterIo> Dsi28nmPhy<R> {
@@ -498,6 +504,9 @@ impl<R: RegisterIo> Dsi28nmPhy<R> {
             }
         }
         pause(1000);
+        if self.high_performance {
+            return self.power_up_high_performance_pll(keep_waiting, pause);
+        }
         self.pll.write32(PLL_CALIBRATION[1], 0x34);
         let mut global = PLL_POWERED;
         self.pll.write32(PLL_GLOBAL, global);
@@ -523,6 +532,44 @@ impl<R: RegisterIo> Dsi28nmPhy<R> {
         }
     }
 
+    fn power_up_high_performance_pll(
+        &self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        for _ in 0..2 {
+            let mut global = PLL_POWERED;
+            self.pll.write32(PLL_GLOBAL, global);
+            pause(1);
+            global |= PLL_GENERATOR_POWERED;
+            self.pll.write32(PLL_GLOBAL, global);
+            pause(200);
+            global |= PLL_LDO_POWERED;
+            self.pll.write32(PLL_GLOBAL, global);
+            pause(500);
+            global |= PLL_RUNNING;
+            self.pll.write32(PLL_GLOBAL, global);
+            pause(600);
+            self.pll.write32(PLL_LOCK_DETECT_2, 0x0c);
+            pause(100);
+            self.pll.write32(PLL_LOCK_DETECT_2, 0x0d);
+            for _ in 0..5 {
+                if self.pll.read32(PLL_STATUS) & PLL_READY != 0 {
+                    return true;
+                }
+                pause(100);
+            }
+            if !keep_waiting() {
+                return false;
+            }
+            self.pll.write32(PLL_TEST, 1);
+            pause(1);
+            self.pll.write32(PLL_TEST, 0);
+            pause(1);
+        }
+        false
+    }
+
     /// Powers the PHY's regulator in LDO mode and its lanes up at `timings`.
     pub fn enable(&self, timings: &LaneTimings) {
         self.phy.write32(STRENGTH_0, 0xff);
@@ -532,7 +579,11 @@ impl<R: RegisterIo> Dsi28nmPhy<R> {
         for (register, value) in REGULATOR_CONTROLS.into_iter().zip(regulator).skip(1) {
             self.regulator.write32(register, value);
         }
-        self.phy.write32(LDO_CONTROL, 0x05);
+        let ldo = match self.high_performance {
+            true => 0x0d,
+            false => 0x05,
+        };
+        self.phy.write32(LDO_CONTROL, ldo);
         let timing_values = [
             timings.clock_zero & 0xff,
             timings.clock_trail,

@@ -1,9 +1,10 @@
-//! The MSM8996's multimedia clock controller, as far as the display needs it (#198): the MDSS
-//! power domains, the MDP's core clock (300 MHz from GPLL0 when the bootloader left it off), the
-//! HDMI transmitter's 19.2 MHz core and bus clocks, and the pixel clock taken straight from the
-//! HDMI PHY's PLL. A root clock generator takes a new source and divider in its configuration
-//! register and applies them on `UPDATE`, which clears once done; a branch clock is switched on
-//! in its control register and reports itself running by clearing `CLOCK_OFF`.
+//! The MSM8996's multimedia clock controller, as far as the display needs it (#198, #229): the
+//! MDSS power domains, the MDP's core clock (300 MHz from GPLL0 when the bootloader left it
+//! off), the HDMI transmitter's 19.2 MHz core and bus clocks, the pixel clock taken straight
+//! from the HDMI PHY's PLL, and DSI 0's byte, pixel and escape clocks. A root clock generator
+//! takes a new source and divider in its configuration register and applies them on `UPDATE`,
+//! which clears once done; a branch clock is switched on in its control register and reports
+//! itself running by clearing `CLOCK_OFF`.
 
 use crate::io::RegisterIo;
 
@@ -18,6 +19,10 @@ const POWERED_ON: u32 = 1 << 31;
 const MDP_ROOT: usize = 0x2040;
 const PIXEL_ROOT: usize = 0x2060;
 const HDMI_ROOT: usize = 0x2100;
+const DSI_0_PIXEL_ROOT: usize = 0x2000;
+const DSI_0_BYTE_ROOT: usize = 0x2120;
+const DSI_0_ESCAPE_ROOT: usize = 0x2160;
+const FROM_DSI_0_PLL: u32 = 1 << SOURCE_SHIFT;
 const ROOT_UPDATE: u32 = 1 << 0;
 const ROOT_ENABLED: u32 = 1 << 1;
 const ROOT_CONFIGURATION: usize = 4;
@@ -33,6 +38,9 @@ const MDSS_AXI: usize = 0x2310;
 const MDP_CORE: usize = 0x231c;
 const PIXEL: usize = 0x2324;
 const HDMI_CORE: usize = 0x2338;
+const DSI_0_PIXEL: usize = 0x2314;
+const DSI_0_BYTE: usize = 0x233c;
+const DSI_0_ESCAPE: usize = 0x2344;
 const BRANCH_ENABLED: u32 = 1 << 0;
 const CLOCK_OFF: u32 = 1 << 31;
 
@@ -108,6 +116,17 @@ impl<R: RegisterIo> Mmcc<R> {
         self.root(HDMI_ROOT, FROM_CRYSTAL, keep_waiting)
             && self.branch(HDMI_AHB, keep_waiting)
             && self.branch(HDMI_CORE, keep_waiting)
+    }
+
+    /// Takes DSI 0's byte and pixel clocks straight from its PHY's PLL, which must be running,
+    /// and its escape clock from the crystal (#229).
+    pub fn start_dsi_0(&self, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        self.root(DSI_0_ESCAPE_ROOT, FROM_CRYSTAL, keep_waiting)
+            && self.root(DSI_0_BYTE_ROOT, FROM_DSI_0_PLL, keep_waiting)
+            && self.root(DSI_0_PIXEL_ROOT, FROM_DSI_0_PLL, keep_waiting)
+            && [DSI_0_ESCAPE, DSI_0_BYTE, DSI_0_PIXEL]
+                .into_iter()
+                .all(|branch| self.branch(branch, keep_waiting))
     }
 
     /// Takes the pixel clock straight from the HDMI PHY's PLL, which must be running.
