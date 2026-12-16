@@ -47,7 +47,7 @@ use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
 use eggos_drivers::gpu::qualcomm_dsi::{
     self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks,
 };
-use eggos_drivers::gpu::qualcomm_dsi_output::{DsiPanelOutput, PanelLine};
+use eggos_drivers::gpu::qualcomm_dsi_output::{BondedLink, DsiPanelOutput, PanelLine};
 use eggos_drivers::gpu::qualcomm_dsi_phy::{self, DsiPhy};
 use eggos_drivers::gpu::qualcomm_dsi_phy_14nm::{self, Dsi14nmPhy};
 use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
@@ -1258,6 +1258,51 @@ fn dsi_panel_output(
         steps: known.map_or(&mipi_dsi::WAKE[..], |panel| panel.steps),
         command_mode: known.is_some_and(|panel| panel.command_mode),
         dsc: known.and_then(|panel| panel.dsc),
+        dcs_brightness: known.and_then(|panel| panel.dcs_brightness),
+        bonded: match device_tree::has(&tree, host_ordinal, b"qcom,dual-dsi-mode") {
+            true => Some(bonded_link(probe, &tree, host_ordinal, clock_controller)?),
+            false => None,
+        },
+    })
+}
+
+fn bonded_link(
+    probe: &mut dyn Probe,
+    tree: &fdt::Fdt<'_>,
+    first: usize,
+    clock_controller: usize,
+) -> Option<BondedLink<Mmio>> {
+    let mut nodes = tree.nodes().map_while(Result::ok).enumerate();
+    let (ordinal, node) = nodes.find(|(ordinal, node)| {
+        *ordinal != first
+            && node.enabled
+            && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+            && device_tree::has(tree, *ordinal, b"qcom,dual-dsi-mode")
+    })?;
+    let phy_ordinal = device_tree::follow(tree, ordinal, b"phys")?;
+    let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
+    let version = phy_node
+        .compatible_strings()
+        .find_map(qualcomm_dsi_phy::Version::of_compatible)?;
+    let [phy, lanes, pll] = node_entries::<3>(probe, phy_node)?;
+    let places = tree
+        .property(clock_controller, b"compatible")?
+        .split(|&byte| byte == 0)
+        .find_map(DsiClockPlaces::second_of)?;
+    Some(BondedLink {
+        host: DsiHost {
+            regs: map_entry(probe, node, 0)?,
+        },
+        phy: DsiPhy {
+            phy,
+            lanes,
+            pll,
+            version,
+        },
+        clocks: DsiClocks {
+            regs: map_node(probe, tree, clock_controller)?,
+            places,
+        },
     })
 }
 
@@ -1347,7 +1392,9 @@ fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeEr
         },
     };
     let firmware_route = dpu.lit_pipe().map(|lit| lit.scanout);
+    let bonded_panel = matches!(&lighted, Some(Ok(lit)) if lit.4.bonded);
     let route = match firmware_route {
+        _ if bonded_panel => qualcomm_dpu::THIRD_ROUTE,
         Some(lit) if lit == qualcomm_dpu::SECOND_ROUTE => qualcomm_dpu::FIRST_ROUTE,
         _ => qualcomm_dpu::SECOND_ROUTE,
     };

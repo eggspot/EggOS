@@ -90,6 +90,7 @@ const DEFAULT_GROUP: u32 = 0xf << 28;
 const MERGE_ACTIVE: usize = 0xe4;
 const INTERFACE_ACTIVE: usize = 0xf4;
 const FETCH_ACTIVE: usize = 0xfc;
+const INTERFACE_MASTER: usize = 0x134;
 const INTERFACE_FLUSH: usize = 0x110;
 const PERIPHERAL_FLUSH: usize = 0x128;
 
@@ -181,6 +182,11 @@ impl Generation {
         }
     }
 
+    /// Whether a panel can be bonded to two DSI hosts (DPU 5 and later).
+    pub fn bonds_dsi(self) -> bool {
+        self != Self::Four
+    }
+
     /// Whether the DSC encoders are DSC 1.2's (DPU 7 and later).
     pub fn dsc_1_2(self) -> bool {
         self == Self::Later
@@ -236,6 +242,13 @@ impl Pipe {
         }
     }
 
+    fn partner(self) -> Pipe {
+        match self {
+            Pipe::Vig(index) => Pipe::Vig(index + 1),
+            Pipe::Dma(index) => Pipe::Dma(index + 1),
+        }
+    }
+
     fn flush_bit(self) -> u32 {
         let bit = match self {
             Pipe::Vig(index) => [0, 1, 2, 18][index & 3],
@@ -279,6 +292,30 @@ pub struct Scanout {
     pub control_path: usize,
     /// Whether each flip starts a frame itself: a command-mode panel (#232).
     pub command_mode: bool,
+    /// Whether the picture is split across two pipes, mixers and interfaces for a panel bonded
+    /// to two DSI hosts (#232): the right half on the next pipe and mixer.
+    pub bonded: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Link {
+    pipe: Pipe,
+    mixer: usize,
+    interface: usize,
+    x: u32,
+}
+
+/// One link's half of `timing` for a panel bonded to two DSI hosts: half the width, the
+/// horizontal blanking and the pixel clock.
+pub fn halved(timing: &crate::edid::Timing) -> crate::edid::Timing {
+    crate::edid::Timing {
+        clock_khz: timing.clock_khz / 2,
+        width: timing.width / 2,
+        horizontal_blank: timing.horizontal_blank / 2,
+        horizontal_sync_offset: timing.horizontal_sync_offset / 2,
+        horizontal_sync_width: timing.horizontal_sync_width / 2,
+        ..*timing
+    }
 }
 
 /// What a DPU interface drives: a DisplayPort controller or a DSI host, by interface number.
@@ -303,6 +340,7 @@ pub const FIRST_ROUTE: Scanout = Scanout {
     mixer: 0,
     control_path: 0,
     command_mode: false,
+    bonded: false,
 };
 
 /// The route for a second screen beside the first: DMA pipe 1, layer mixer 1, control path 1.
@@ -311,6 +349,7 @@ pub const SECOND_ROUTE: Scanout = Scanout {
     mixer: 1,
     control_path: 1,
     command_mode: false,
+    bonded: false,
 };
 
 /// How a DSI interface is lit beyond video mode (#232): in command mode, and with the DSC
@@ -319,6 +358,8 @@ pub const SECOND_ROUTE: Scanout = Scanout {
 pub struct Lighting {
     pub command_mode: bool,
     pub dsc: Option<DscRoute>,
+    /// Whether the panel is bonded to this interface and the next (DPU 5 and later).
+    pub bonded: bool,
 }
 
 /// The DSC encoder compressing a route's picture, and the width of a compressed line in
@@ -328,6 +369,33 @@ pub struct DscRoute {
     pub encoder: usize,
     pub compressed_width: u32,
 }
+
+/// How a DSC encoder's picture is sent: in command mode or video mode, and whether it is one
+/// of two encoders splitting a panel bonded to two DSI hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DscLayout {
+    pub command_mode: bool,
+    pub split: bool,
+}
+
+impl DscLayout {
+    fn encoders(self) -> u32 {
+        match self.split {
+            true => 2,
+            false => 1,
+        }
+    }
+}
+
+/// The route for a second screen beside a panel bonded to two DSI hosts, which takes the
+/// first two pipes and mixers (#232): DMA pipe 2, layer mixer 2, control path 1.
+pub const THIRD_ROUTE: Scanout = Scanout {
+    pipe: Pipe::Dma(2),
+    mixer: 2,
+    control_path: 1,
+    command_mode: false,
+    bonded: false,
+};
 
 /// What the firmware left a pipe showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +418,11 @@ pub struct Dpu<R: RegisterIo> {
 impl<R: RegisterIo> Dpu<R> {
     pub const fn new(regs: R, generation: Generation) -> Self {
         Self { regs, generation }
+    }
+
+    /// Its generation.
+    pub fn generation(&self) -> Generation {
+        self.generation
     }
 
     fn staged(&self, control: usize, mixer: usize, pipe: Pipe) -> bool {
@@ -401,6 +474,7 @@ impl<R: RegisterIo> Dpu<R> {
                             command_mode: self.regs.read32(control + CONTROL_TOP)
                                 & COMMAND_MODE_SELECT
                                 != 0,
+                            bonded: false,
                         },
                         address,
                         width,
@@ -414,7 +488,10 @@ impl<R: RegisterIo> Dpu<R> {
 
     fn flush(&self, scanout: Scanout) -> (usize, u32) {
         let control = self.generation.control_path(scanout.control_path);
-        let bits = scanout.pipe.flush_bit() | mixer_flush_bit(scanout.mixer) | FLUSH_CONTROL;
+        let mut bits = scanout.pipe.flush_bit() | mixer_flush_bit(scanout.mixer) | FLUSH_CONTROL;
+        if scanout.bonded {
+            bits |= scanout.pipe.partner().flush_bit() | mixer_flush_bit(scanout.mixer + 1);
+        }
         (control + CONTROL_FLUSH, bits)
     }
 
@@ -422,6 +499,10 @@ impl<R: RegisterIo> Dpu<R> {
     pub fn flip(&self, scanout: Scanout, address: u64) {
         self.regs
             .write32(scanout.pipe.base() + SOURCE_ADDRESS, address as u32);
+        if scanout.bonded {
+            let partner = scanout.pipe.partner().base();
+            self.regs.write32(partner + SOURCE_ADDRESS, address as u32);
+        }
         let (register, bits) = self.flush(scanout);
         self.regs.write32(register, bits);
         if scanout.command_mode {
@@ -570,26 +651,35 @@ impl<R: RegisterIo> Dpu<R> {
     }
 
     /// Sets DSC encoder `encoder` to compress `dsc` from ping-pong `ping_pong` (#232): DSC
-    /// 1.1's encoders on DPU 4 to 6, DSC 1.2's (two to a block) from DPU 7.
+    /// 1.1's encoders on DPU 4 to 6, DSC 1.2's (two to a block) from DPU 7. With
+    /// `layout.split` it is one of two encoders sharing a panel bonded to two DSI hosts.
     pub fn set_dsc(
         &self,
         encoder: usize,
         ping_pong: usize,
         dsc: &super::dsc::Dsc,
-        command_mode: bool,
+        layout: DscLayout,
     ) {
         match self.generation.dsc_1_2() {
-            true => self.set_dsc_1_2(encoder, ping_pong, dsc, command_mode),
-            false => self.set_dsc_1_1(encoder, ping_pong, dsc, command_mode),
+            true => self.set_dsc_1_2(encoder, ping_pong, dsc, layout),
+            false => self.set_dsc_1_1(encoder, ping_pong, dsc, layout),
         }
     }
 
-    fn set_dsc_1_1(&self, encoder: usize, ping_pong: usize, dsc: &super::dsc::Dsc, command: bool) {
+    fn set_dsc_1_1(
+        &self,
+        encoder: usize,
+        ping_pong: usize,
+        dsc: &super::dsc::Dsc,
+        layout: DscLayout,
+    ) {
+        let (command, encoders) = (layout.command_mode, layout.encoders());
         let base = 0x80000 + encoder * 0x400;
         let video = if command { 0 } else { 1 << 2 };
+        let mode = video | u32::from(layout.split);
         let ten_bits = u32::from(dsc.panel.bits_per_component == 10);
         let last_group = (dsc.panel.slice_width + 2) % 3;
-        let encoding = dsc.initial_lines(command) << 20
+        let encoding = dsc.initial_lines(command, encoders) << 20
             | last_group << 18
             | dsc.bits_per_pixel_x16 << 8
             | u32::from(dsc.panel.block_prediction) << 7
@@ -597,7 +687,7 @@ impl<R: RegisterIo> Dpu<R> {
             | 1 << 1
             | ten_bits;
         let writes = [
-            (0x000, video),
+            (0x000, mode),
             (0x004, encoding),
             (0x008, dsc.width << 16 | dsc.height),
             (0x00c, dsc.panel.slice_width << 16 | dsc.panel.slice_height),
@@ -646,17 +736,25 @@ impl<R: RegisterIo> Dpu<R> {
         }
     }
 
-    fn set_dsc_1_2(&self, encoder: usize, ping_pong: usize, dsc: &super::dsc::Dsc, command: bool) {
+    fn set_dsc_1_2(
+        &self,
+        encoder: usize,
+        ping_pong: usize,
+        dsc: &super::dsc::Dsc,
+        layout: DscLayout,
+    ) {
+        let (command, encoders) = (layout.command_mode, layout.encoders());
         let block = 0x80000 + (encoder / 2) * 0x1000;
         let encoding = block + 0x100 + (encoder % 2) * 0x100;
         let control = block + 0xf00 + (encoder % 2) * 0x80;
         let slices = dsc.panel.slice_count;
-        self.regs.write32(block, (slices & 0x3) << 7);
+        self.regs
+            .write32(block, ((slices & 0x3) << 7) | u32::from(layout.split));
         let buffer_top = 2400 / slices.max(1) - 1;
         let video = if command { 0 } else { 1 << 9 };
         self.regs.write32(
             encoding,
-            (dsc.initial_lines(command) & 0xff) | video | buffer_top << 18,
+            (dsc.initial_lines(command, encoders) & 0xff) | video | buffer_top << 18,
         );
         let main = u32::from(dsc.panel.version_minor & 0xf) << 28
             | dsc.bits_per_pixel_x16 << 10
@@ -735,6 +833,9 @@ impl<R: RegisterIo> Dpu<R> {
         if command {
             wrapper |= 1 << 17;
         }
+        if layout.split {
+            wrapper |= 1 << 12;
+        }
         self.regs.write32(control + 0x04, wrapper);
         self.regs.write32(control, ping_pong as u32 & 0x7);
     }
@@ -761,21 +862,19 @@ impl<R: RegisterIo> Dpu<R> {
         }
     }
 
-    fn light(
+    fn stage_link(
         &self,
-        route: Scanout,
-        output: Output,
+        link: &Link,
+        control: usize,
         timing: &crate::edid::Timing,
-        (address, stride): (u64, u32),
-        lighting: Lighting,
-    ) -> Scanout {
-        let interface = output.interface();
-        let display_port = matches!(output, Output::DisplayPort(_));
-        let size = timing.height << 16 | timing.width;
-        let pipe = route.pipe.base();
+        framebuffer: (u64, u32),
+    ) {
+        let (address, stride) = framebuffer;
+        let size = (timing.height << 16) | timing.width;
+        let pipe = link.pipe.base();
         let pipe_writes = [
             (SOURCE_SIZE, size),
-            (SOURCE_POSITION, 0),
+            (SOURCE_POSITION, link.x),
             (OUTPUT_SIZE, size),
             (OUTPUT_POSITION, 0),
             (SOURCE_ADDRESS, address as u32),
@@ -789,7 +888,7 @@ impl<R: RegisterIo> Dpu<R> {
         for (register, value) in pipe_writes {
             self.regs.write32(pipe + register, value);
         }
-        let mixer = MIXER_BASE + route.mixer * MIXER_STRIDE;
+        let mixer = MIXER_BASE + link.mixer * MIXER_STRIDE;
         for (register, value) in [
             (MIXER_OPERATION, 0),
             (MIXER_OUTPUT_SIZE, size),
@@ -798,16 +897,15 @@ impl<R: RegisterIo> Dpu<R> {
         ] {
             self.regs.write32(mixer + register, value);
         }
-        let control = self.generation.control_path(route.control_path);
-        let per_mixer = 4 * route.mixer;
+        let per_mixer = 4 * link.mixer;
         let mut stages = [
-            (layer_register(route.mixer), BORDER_OUT),
+            (layer_register(link.mixer), BORDER_OUT),
             (LAYER_EXTENSION + per_mixer, 0),
             (LAYER_EXTENSION_2 + per_mixer, 0),
             (LAYER_EXTENSION_3 + per_mixer, 0),
             (LAYER_EXTENSION_4 + per_mixer, 0),
         ];
-        match route.pipe.stage_field() {
+        match link.pipe.stage_field() {
             StageField::Layer(shift) => stages[0].1 |= BASE_STAGE << shift,
             StageField::Extension2(shift) => stages[2].1 |= BASE_STAGE << shift,
             StageField::Extension4(shift) => stages[4].1 |= BASE_STAGE << shift,
@@ -815,52 +913,23 @@ impl<R: RegisterIo> Dpu<R> {
         for (register, value) in stages {
             self.regs.write32(control + register, value);
         }
-        let interface_bit = 1u32 << interface;
-        let (flush, mut bits) = self.flush(route);
-        match self.generation {
-            Generation::Four => {
-                let mut selected = (interface as u32 + 1) << INTERFACE_SELECT_SHIFT;
-                if lighting.command_mode {
-                    selected |= COMMAND_MODE_SELECT;
-                }
-                self.regs.write32(control + CONTROL_TOP, selected);
-                bits |= 1 << (31 - interface.min(3));
-            }
-            Generation::Early | Generation::Later => {
-                let mut top = match self.generation {
-                    Generation::Later => DEFAULT_GROUP,
-                    _ => 0,
-                };
-                if lighting.command_mode {
-                    top |= COMMAND_MODE_SELECT;
-                }
-                self.regs.write32(control + CONTROL_TOP, top);
-                let encoders = lighting.dsc.map_or(0, |dsc| 1 << dsc.encoder);
-                self.regs.write32(control + DSC_ACTIVE, encoders);
-                if encoders != 0 {
-                    bits |= FLUSH_DSC;
-                    self.regs.write32(control + DSC_FLUSH, encoders);
-                }
-                self.regs.write32(control + INTERFACE_ACTIVE, interface_bit);
-                self.regs.write32(control + MERGE_ACTIVE, 0);
-                if self.generation == Generation::Later {
-                    self.regs
-                        .write32(control + FETCH_ACTIVE, route.pipe.fetch_bit());
-                }
-                bits |= FLUSH_INTERFACE;
-                if display_port {
-                    bits |= FLUSH_PERIPHERAL;
-                }
-            }
-        }
-        let base = self.generation.interface(interface);
+    }
+
+    fn time_link(
+        &self,
+        link: &Link,
+        display_port: bool,
+        timing: &crate::edid::Timing,
+        lighting: &Lighting,
+    ) {
+        let base = self.generation.interface(link.interface);
         if self.generation != Generation::Four {
             let mux = self.regs.read32(base + INTERFACE_MUX) & !PING_PONG_MASK;
             self.regs
-                .write32(base + INTERFACE_MUX, mux | route.mixer as u32);
+                .write32(base + INTERFACE_MUX, mux | link.mixer as u32);
         }
         if lighting.dsc.is_some() && !self.generation.dsc_1_2() {
-            let ping_pong = self.generation.ping_pong(route.mixer);
+            let ping_pong = self.generation.ping_pong(link.mixer);
             self.regs.write32(ping_pong + PING_PONG_DSC_MODE, 1);
         }
         match (display_port, lighting.command_mode) {
@@ -890,27 +959,122 @@ impl<R: RegisterIo> Dpu<R> {
                 }
                 let tear_check = match self.generation {
                     Generation::Later => base + INTERFACE_TEAR_CHECK,
-                    _ => self.generation.ping_pong(route.mixer),
+                    _ => self.generation.ping_pong(link.mixer),
                 };
                 self.set_tear_check(tear_check, timing);
             }
         }
+    }
+
+    fn light(
+        &self,
+        route: Scanout,
+        output: Output,
+        timing: &crate::edid::Timing,
+        framebuffer: (u64, u32),
+        lighting: Lighting,
+    ) -> Scanout {
+        let interface = output.interface();
+        let display_port = matches!(output, Output::DisplayPort(_));
+        let bonded = lighting.bonded && self.generation != Generation::Four && !display_port;
+        let link_timing = match bonded {
+            true => halved(timing),
+            false => *timing,
+        };
+        let first = Link {
+            pipe: route.pipe,
+            mixer: route.mixer,
+            interface,
+            x: 0,
+        };
+        let second = Link {
+            pipe: route.pipe.partner(),
+            mixer: route.mixer + 1,
+            interface: interface + 1,
+            x: link_timing.width,
+        };
+        let pair = [first, second];
+        let links = match bonded {
+            true => &pair[..],
+            false => &pair[..1],
+        };
+        let control = self.generation.control_path(route.control_path);
+        for link in links {
+            self.stage_link(link, control, &link_timing, framebuffer);
+        }
+        let scanout = Scanout {
+            command_mode: lighting.command_mode,
+            bonded,
+            ..route
+        };
+        let interfaces = links
+            .iter()
+            .fold(0u32, |bits, link| bits | (1 << link.interface));
+        let (flush, mut bits) = self.flush(scanout);
+        match self.generation {
+            Generation::Four => {
+                let mut selected = (interface as u32 + 1) << INTERFACE_SELECT_SHIFT;
+                if lighting.command_mode {
+                    selected |= COMMAND_MODE_SELECT;
+                }
+                self.regs.write32(control + CONTROL_TOP, selected);
+                bits |= 1 << (31 - interface.min(3));
+            }
+            Generation::Early | Generation::Later => {
+                let mut top = match self.generation {
+                    Generation::Later => DEFAULT_GROUP,
+                    _ => 0,
+                };
+                if lighting.command_mode {
+                    top |= COMMAND_MODE_SELECT;
+                }
+                self.regs.write32(control + CONTROL_TOP, top);
+                let encoders = lighting.dsc.map_or(0, |dsc| match bonded {
+                    true => 0b11 << dsc.encoder,
+                    false => 1 << dsc.encoder,
+                });
+                self.regs.write32(control + DSC_ACTIVE, encoders);
+                if encoders != 0 {
+                    bits |= FLUSH_DSC;
+                    self.regs.write32(control + DSC_FLUSH, encoders);
+                }
+                self.regs.write32(control + INTERFACE_ACTIVE, interfaces);
+                self.regs.write32(control + MERGE_ACTIVE, 0);
+                if bonded && lighting.command_mode {
+                    self.regs
+                        .write32(control + INTERFACE_MASTER, 1 << interface);
+                }
+                if self.generation == Generation::Later {
+                    let fetch = links
+                        .iter()
+                        .fold(0u32, |bits, link| bits | link.pipe.fetch_bit());
+                    self.regs.write32(control + FETCH_ACTIVE, fetch);
+                }
+                bits |= FLUSH_INTERFACE;
+                if display_port {
+                    bits |= FLUSH_PERIPHERAL;
+                }
+            }
+        }
+        for link in links {
+            self.time_link(link, display_port, &link_timing, &lighting);
+        }
         if self.generation != Generation::Four {
-            self.regs.write32(control + INTERFACE_FLUSH, interface_bit);
+            self.regs.write32(control + INTERFACE_FLUSH, interfaces);
             if display_port {
-                self.regs.write32(control + PERIPHERAL_FLUSH, interface_bit);
+                self.regs.write32(control + PERIPHERAL_FLUSH, interfaces);
             }
         }
         self.regs.write32(flush, bits);
         if lighting.command_mode {
             self.regs.write32(control + CONTROL_START, 1);
         } else {
-            self.regs.write32(base + TIMING_ENGINE, 1);
+            for link in links {
+                let base = self.generation.interface(link.interface);
+                self.regs.write32(base + TIMING_ENGINE, 1);
+            }
         }
-        Scanout {
-            command_mode: lighting.command_mode,
-            ..route
-        }
+        scanout
     }
 }
 
@@ -942,6 +1106,7 @@ mod tests {
                     mixer: 0,
                     control_path: 1,
                     command_mode: false,
+                    bonded: false,
                 },
                 address: 0xe000_0000,
                 width: 2880,

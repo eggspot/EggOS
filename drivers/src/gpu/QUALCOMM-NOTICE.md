@@ -69,8 +69,10 @@ settings and power-on sequences (`dsi_panels.rs`, #232) were learned from Linux'
 `panel-visionox-vtdr6130.c`), read as facts about the hardware; the panels' register values are
 the panel controllers' own. DSC's rate control (`dsc.rs`) follows the VESA DSC 1.1 standard's
 pre-SCR parameters and `drivers/gpu/drm/display/drm_dsc_helper.c`. SM8250's pin tiles
-(`gpio/qualcomm.rs`) are from `drivers/pinctrl/qcom/pinctrl-sm8250.c`. Linux is GPL-2.0; nothing
-was copied.
+(`gpio/qualcomm.rs`) are from `drivers/pinctrl/qcom/pinctrl-sm8250.c`. Bonded dual-DSI (the
+slave PHY's external bit clock in `qualcomm_dsi_phy.rs`, DSI 1's clocks in `qualcomm_dispcc.rs`
+and the split picture in `qualcomm_dpu.rs`) follows `dsi/phy/dsi_phy_7nm.c`, `dsi_host.c` and
+`drivers/clk/qcom/dispcc-sdm845.c` and `dispcc-sm8250.c`. Linux is GPL-2.0; nothing was copied.
 
 ## Qualcomm Little Kernel
 

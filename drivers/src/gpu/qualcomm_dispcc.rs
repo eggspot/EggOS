@@ -231,7 +231,11 @@ fn wait<R: RegisterIo>(
 fn apply<R: RegisterIo>(regs: &R, root: usize, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
     let command = regs.read32(root);
     regs.write32(root, command | ROOT_UPDATE | ROOT_ENABLED);
-    wait(regs, &|regs| regs.read32(root) & ROOT_UPDATE == 0, keep_waiting)
+    wait(
+        regs,
+        &|regs| regs.read32(root) & ROOT_UPDATE == 0,
+        keep_waiting,
+    )
 }
 
 fn branch<R: RegisterIo>(
@@ -241,7 +245,11 @@ fn branch<R: RegisterIo>(
 ) -> bool {
     let value = regs.read32(register);
     regs.write32(register, value | BRANCH_ENABLED);
-    wait(regs, &|regs| regs.read32(register) & CLOCK_OFF == 0, keep_waiting)
+    wait(
+        regs,
+        &|regs| regs.read32(register) & CLOCK_OFF == 0,
+        keep_waiting,
+    )
 }
 
 impl<R: RegisterIo> DisplayClocks<R> {
@@ -269,8 +277,10 @@ impl<R: RegisterIo> DisplayClocks<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> bool {
         let link = self.places.link_root;
-        self.regs
-            .write32(link + ROOT_CONFIGURATION, self.places.link_source << SOURCE_SHIFT);
+        self.regs.write32(
+            link + ROOT_CONFIGURATION,
+            self.places.link_source << SOURCE_SHIFT,
+        );
         if !self.apply(link, keep_waiting) {
             return false;
         }
@@ -285,12 +295,15 @@ impl<R: RegisterIo> DisplayClocks<R> {
         if m != n {
             configuration |= DUAL_EDGE;
         }
-        self.regs
-            .write32(pixel + ROOT_CONFIGURATION, configuration);
+        self.regs.write32(pixel + ROOT_CONFIGURATION, configuration);
         self.apply(pixel, keep_waiting)
-            && [self.places.link, self.places.link_interface, self.places.pixel]
-                .into_iter()
-                .all(|branch| self.branch(branch, keep_waiting))
+            && [
+                self.places.link,
+                self.places.link_interface,
+                self.places.pixel,
+            ]
+            .into_iter()
+            .all(|branch| self.branch(branch, keep_waiting))
     }
 }
 
@@ -340,6 +353,28 @@ const SC7280_DSI: DsiClockPlaces = DsiClockPlaces {
     escape: 0x1038,
 };
 
+const SDM845_DSI_1: DsiClockPlaces = DsiClockPlaces {
+    byte_root: 0x20ec,
+    byte_interface_divider: 0x2104,
+    pixel_root: 0x2070,
+    escape_root: 0x2120,
+    byte: 0x2030,
+    byte_interface: 0x2034,
+    pixel: 0x2008,
+    escape: 0x203c,
+};
+
+const SM8150_DSI_1: DsiClockPlaces = DsiClockPlaces {
+    byte_root: 0x212c,
+    byte_interface_divider: 0x2144,
+    pixel_root: 0x20b0,
+    escape_root: 0x2160,
+    byte: 0x2030,
+    byte_interface: 0x2034,
+    pixel: 0x2008,
+    escape: 0x203c,
+};
+
 const FROM_DSI_PHY: u32 = 1;
 const HALVED: u32 = 1;
 
@@ -352,6 +387,16 @@ impl DsiClockPlaces {
                 Some(SC7180_DSI)
             }
             b"qcom,sc7280-dispcc" => Some(SC7280_DSI),
+            _ => None,
+        }
+    }
+
+    /// The DSI 1 clocks of the display clock controller with `compatible`, for a panel bonded
+    /// to both hosts (#232): run, like DSI 0's, from DSI 0's PHY.
+    pub fn second_of(compatible: &[u8]) -> Option<Self> {
+        match compatible {
+            b"qcom,sdm845-dispcc" => Some(SDM845_DSI_1),
+            b"qcom,sm8150-dispcc" | b"qcom,sm8250-dispcc" => Some(SM8150_DSI_1),
             _ => None,
         }
     }
@@ -381,11 +426,15 @@ impl<R: RegisterIo> DsiClocks<R> {
                 return false;
             }
         }
-        self.regs
-            .write32(places.byte_interface_divider, HALVED);
-        [places.byte, places.byte_interface, places.pixel, places.escape]
-            .into_iter()
-            .all(|clock| branch(&self.regs, clock, keep_waiting))
+        self.regs.write32(places.byte_interface_divider, HALVED);
+        [
+            places.byte,
+            places.byte_interface,
+            places.pixel,
+            places.escape,
+        ]
+        .into_iter()
+        .all(|clock| branch(&self.regs, clock, keep_waiting))
     }
 }
 

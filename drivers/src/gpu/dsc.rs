@@ -467,15 +467,15 @@ impl Dsc {
 
     /// The lines the encoder buffers before it sends (Qualcomm's rule): the sub-stream
     /// multiplexer's delay, the initial transmit delay and the encoder's own pipeline, in
-    /// lines of a slice, plus one in command mode.
-    pub fn initial_lines(&self, command_mode: bool) -> u32 {
+    /// lines of a slice, plus one in command mode; `encoders` share the picture's width.
+    pub fn initial_lines(&self, command_mode: bool, encoders: u32) -> u32 {
         let multiplexer_delay = if self.panel.bits_per_component < 10 {
             84
         } else {
             92
         };
         let mut pixels = multiplexer_delay * 3 + self.initial_transmit_delay + 47;
-        if self.width / self.panel.slice_width > 1 {
+        if self.width / encoders.max(1) / self.panel.slice_width > 1 {
             pixels += multiplexer_delay * 3;
         }
         pixels.div_ceil(self.panel.slice_width) + u32::from(command_mode)

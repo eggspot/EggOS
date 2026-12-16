@@ -24,6 +24,9 @@ pub struct KnownPanel {
     pub command_mode: bool,
     /// How the panel's DSC decoder takes compressed pictures, when it does.
     pub dsc: Option<DscPanel>,
+    /// The brightest value of an OLED panel's own DCS brightness, which is set to it once the
+    /// panel shows; `None` for a panel lit by a backlight.
+    pub dcs_brightness: Option<u16>,
 }
 
 /// The known panel with `compatible`.
@@ -508,10 +511,11 @@ const VISIONOX_VTDR6130_STEPS: [Step; 40] = [
     Step::Pause(20),
 ];
 
-const RETROID_POCKET_6_STEPS: [Step; 32] = [
+const RETROID_POCKET_6_STEPS: [Step; 33] = [
     Step::Write(&[0x03, 0x01]),
     Step::Write(&[0x35, 0x00]),
     Step::Write(&[0x53, 0x20]),
+    Step::Write(&[0x51, 0x07, 0xff]),
     Step::Write(&[0x6f, 0x02]),
     Step::Write(&[0x36, 0x02]),
     Step::Write(&[0x59, 0x00]),
@@ -580,6 +584,8 @@ const fn timing(
     }
 }
 
+const OLED_BRIGHTEST: u16 = 4095;
+
 const SLICES_540: DscPanel = DscPanel {
     slice_width: 540,
     slice_height: 40,
@@ -612,6 +618,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &BOE_TH101MB31IG002_STEPS,
         command_mode: false,
         dsc: None,
+        dcs_brightness: None,
     },
     KnownPanel {
         compatible: b"starry,er88577",
@@ -633,6 +640,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &STARRY_ER88577_STEPS,
         command_mode: false,
         dsc: None,
+        dcs_brightness: None,
     },
     KnownPanel {
         compatible: b"hannstar,hsd060bhw4",
@@ -654,6 +662,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &HANNSTAR_HSD060BHW4_STEPS,
         command_mode: false,
         dsc: None,
+        dcs_brightness: None,
     },
     KnownPanel {
         compatible: b"powkiddy,x55-panel",
@@ -675,6 +684,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &POWKIDDY_X55_STEPS,
         command_mode: false,
         dsc: None,
+        dcs_brightness: None,
     },
     KnownPanel {
         compatible: b"huiling,hl055fhav028c",
@@ -696,6 +706,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &HUILING_HL055FHAV028C_STEPS,
         command_mode: false,
         dsc: None,
+        dcs_brightness: None,
     },
     KnownPanel {
         compatible: b"microchip,ac40t08a-mipi-panel",
@@ -717,6 +728,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &MICROCHIP_AC40T08A_STEPS,
         command_mode: false,
         dsc: None,
+        dcs_brightness: None,
     },
     KnownPanel {
         compatible: b"waveshare,5.0-dsi-touch-a",
@@ -738,6 +750,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &WAVESHARE_5_0_A_STEPS,
         command_mode: false,
         dsc: None,
+        dcs_brightness: None,
     },
     KnownPanel {
         compatible: b"waveshare,5.5-dsi-touch-a",
@@ -759,6 +772,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &WAVESHARE_5_5_A_STEPS,
         command_mode: false,
         dsc: None,
+        dcs_brightness: None,
     },
     KnownPanel {
         compatible: b"visionox,rm69299-1080p-display",
@@ -768,6 +782,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &VISIONOX_RM69299_STEPS,
         command_mode: false,
         dsc: None,
+        dcs_brightness: None,
     },
     KnownPanel {
         compatible: b"visionox,vtdr6130",
@@ -777,6 +792,7 @@ pub const KNOWN: [KnownPanel; 11] = [
         steps: &VISIONOX_VTDR6130_STEPS,
         command_mode: false,
         dsc: Some(SLICES_540),
+        dcs_brightness: Some(OLED_BRIGHTEST),
     },
     KnownPanel {
         compatible: b"retroidpocket,rp6-panel",
@@ -791,6 +807,7 @@ pub const KNOWN: [KnownPanel; 11] = [
             compression_mode_command: true,
             ..SLICES_540
         }),
+        dcs_brightness: Some(OLED_BRIGHTEST),
     },
 ];
 

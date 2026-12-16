@@ -8,12 +8,14 @@
 //! A panel the table knows (#232) runs its own power-on sequence instead of the plain wake-up,
 //! and may take its frames in command mode, paced by its tear signal, or DSC-compressed: then
 //! the link runs at the compressed line's rate, the panel is sent its picture parameter set
-//! after waking, and DSC encoder 0 compresses the route's ping-pong.
+//! after waking, and DSC encoder 0 compresses the route's ping-pong. A panel bonded to both
+//! DSI hosts takes half of every line from each: DSI 1's PHY runs from DSI 0's PLL, both hosts
+//! send at half the timing, and the DPU splits the picture over two pipes and interfaces.
 
 use super::dsc::{self, Dsc, DscPanel};
 use super::mipi_dsi::{self, Step};
 use super::qualcomm_dispcc::DsiClocks;
-use super::qualcomm_dpu::{Dpu, DscRoute, Lighting, Scanout};
+use super::qualcomm_dpu::{self, Dpu, DscLayout, DscRoute, Lighting, Scanout};
 use super::qualcomm_dsi::{CommandBuffer, Compression, DsiHost};
 use super::qualcomm_dsi_phy::{self, DsiPhy};
 use crate::gpio::qualcomm as tlmm;
@@ -53,9 +55,23 @@ pub struct DsiPanelOutput<R: RegisterIo> {
     pub steps: &'static [Step],
     pub command_mode: bool,
     pub dsc: Option<DscPanel>,
+    /// An OLED panel's brightest DCS brightness, set once it is woken.
+    pub dcs_brightness: Option<u16>,
+    /// DSI 1's host, PHY and clocks when the panel is bonded to both hosts, each link carrying
+    /// half of every line.
+    pub bonded: Option<BondedLink<R>>,
+}
+
+/// DSI host 1 and its PHY and clocks, the second link of a bonded panel (#232).
+#[derive(Debug)]
+pub struct BondedLink<R: RegisterIo> {
+    pub host: DsiHost<R>,
+    pub phy: DsiPhy<R>,
+    pub clocks: DsiClocks<R>,
 }
 
 const DSC_ENCODER: usize = 0;
+const SET_DISPLAY_BRIGHTNESS: u8 = 0x51;
 const BYTES_PER_PIXEL_CLOCK: u32 = 3;
 
 impl<R: RegisterIo> DsiPanelOutput<R> {
@@ -83,19 +99,33 @@ impl<R: RegisterIo> DsiPanelOutput<R> {
         }
     }
 
-    /// The timing the link runs at: the panel's, or with a DSC-compressed line its compressed
-    /// width (a line's bytes over three a pixel clock) and the pixel clock slowed to match.
+    fn links(&self) -> u32 {
+        match self.bonded {
+            Some(_) => 2,
+            None => 1,
+        }
+    }
+
+    /// The timing each link runs at: the panel's (one link's half of it when bonded), or with
+    /// a DSC-compressed line the link's share of its bytes over three a pixel clock, the pixel
+    /// clock slowed to match.
     fn link_timing(&self, compressed: Option<&Dsc>) -> crate::edid::Timing {
-        let Some(dsc) = compressed else {
-            return self.timing;
+        let links = self.links();
+        let timing = match links {
+            2 => qualcomm_dpu::halved(&self.timing),
+            _ => self.timing,
         };
-        let width = (dsc.chunk_bytes * dsc.panel.slice_count).div_ceil(BYTES_PER_PIXEL_CLOCK);
-        let total = u64::from(self.timing.width + self.timing.horizontal_blank);
-        let compressed_total = u64::from(width + self.timing.horizontal_blank);
+        let Some(dsc) = compressed else {
+            return timing;
+        };
+        let bytes = dsc.chunk_bytes * dsc.panel.slice_count / links;
+        let width = bytes.div_ceil(BYTES_PER_PIXEL_CLOCK);
+        let total = u64::from(timing.width + timing.horizontal_blank);
+        let compressed_total = u64::from(width + timing.horizontal_blank);
         crate::edid::Timing {
             width,
-            clock_khz: (u64::from(self.timing.clock_khz) * compressed_total / total.max(1)) as u32,
-            ..self.timing
+            clock_khz: (u64::from(timing.clock_khz) * compressed_total / total.max(1)) as u32,
+            ..timing
         }
     }
 
@@ -138,6 +168,9 @@ impl<R: RegisterIo> DsiPanelOutput<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> Result<Scanout, &'static str> {
+        if self.bonded.is_some() && !dpu.generation().bonds_dsi() {
+            return Err("a panel bonded to two DSI hosts needs DPU 5 or later");
+        }
         let version = self.phy.version;
         let compressed = self.compression()?;
         let link = self.link_timing(compressed.as_ref());
@@ -146,16 +179,28 @@ impl<R: RegisterIo> DsiPanelOutput<R> {
         let timings = qualcomm_dsi_phy::dphy_timings(version, setting.bit_hz);
         self.power_panel(pause);
         self.host.reset(pause);
-        if !self
-            .phy
-            .enable(setting.bit_hz, &timings, keep_waiting, &mut *pause)
-        {
+        let mut phys =
+            core::iter::once(&self.phy).chain(self.bonded.as_ref().map(|second| &second.phy));
+        if let Some(second) = &self.bonded {
+            second.host.reset(pause);
+        }
+        if !phys.all(|phy| phy.enable(setting.bit_hz, &timings, &mut *keep_waiting, &mut *pause)) {
             return Err("the DSI PHY's reference did not come up");
         }
-        if !self.phy.start_pll(&setting, keep_waiting) {
+        let locked = match &self.bonded {
+            Some(second) => self
+                .phy
+                .start_bonded_pll(&second.phy, &setting, keep_waiting),
+            None => self.phy.start_pll(&setting, keep_waiting),
+        };
+        if !locked {
             return Err("the DSI PLL did not lock");
         }
-        if !self.clocks.start(keep_waiting) {
+        let second_clocks = self.bonded.as_ref().map(|second| &second.clocks);
+        if !core::iter::once(&self.clocks)
+            .chain(second_clocks)
+            .all(|clocks| clocks.start(&mut *keep_waiting))
+        {
             return Err("the DSI clocks did not start");
         }
         self.host.enable_commands(self.lanes);
@@ -170,25 +215,42 @@ impl<R: RegisterIo> DsiPanelOutput<R> {
         {
             return Err("the panel did not take its DSC parameters");
         }
+        if let Some(brightness) = self.dcs_brightness {
+            let [high, low] = brightness.to_be_bytes();
+            let command = [SET_DISPLAY_BRIGHTNESS, high, low];
+            let sent = mipi_dsi::dcs_write(&command)
+                .is_some_and(|packet| self.host.send(&packet, commands, keep_waiting));
+            if !sent {
+                return Err("the panel did not take its brightness");
+            }
+        }
         let clock_lead_trail = (timings.clock_pre, timings.clock_post);
         let packing = compressed.as_ref().map(|dsc| Compression {
             chunk_bytes: dsc.chunk_bytes,
-            slices: dsc.panel.slice_count,
+            slices: dsc.panel.slice_count / self.links(),
             slices_per_packet: 1,
         });
-        match (self.command_mode, packing) {
-            (true, _) => {
-                self.host
-                    .start_command(&self.timing, self.lanes, clock_lead_trail, packing)
+        let second_host = self.bonded.as_ref().map(|second| &second.host);
+        for host in core::iter::once(&self.host).chain(second_host) {
+            match (self.command_mode, packing) {
+                (true, _) => host.start_command(&link, self.lanes, clock_lead_trail, packing),
+                (false, Some(packing)) => {
+                    host.compress_video(packing);
+                    host.start_video(&link, self.lanes, clock_lead_trail);
+                }
+                (false, None) => host.start_video(&link, self.lanes, clock_lead_trail),
             }
-            (false, Some(packing)) => {
-                self.host.compress_video(packing);
-                self.host.start_video(&link, self.lanes, clock_lead_trail);
-            }
-            (false, None) => self.host.start_video(&link, self.lanes, clock_lead_trail),
         }
+        let bonded = self.bonded.is_some();
         if let Some(dsc) = &compressed {
-            dpu.set_dsc(DSC_ENCODER, route.mixer, dsc, self.command_mode);
+            let layout = DscLayout {
+                command_mode: self.command_mode,
+                split: bonded,
+            };
+            dpu.set_dsc(DSC_ENCODER, route.mixer, dsc, layout);
+            if bonded {
+                dpu.set_dsc(DSC_ENCODER + 1, route.mixer + 1, dsc, layout);
+            }
         }
         let lighting = Lighting {
             command_mode: self.command_mode,
@@ -196,6 +258,7 @@ impl<R: RegisterIo> DsiPanelOutput<R> {
                 encoder: DSC_ENCODER,
                 compressed_width: link.width,
             }),
+            bonded,
         };
         Ok(dpu.set_dsi_mode(
             route,

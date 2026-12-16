@@ -29,6 +29,8 @@ const BITS_PER_PIXEL: u64 = 24;
 const CLOCK_CONFIG_0: usize = 0x010;
 const CLOCK_CONFIG_1: usize = 0x014;
 const CLOCK_ENABLED: u32 = 1 << 5;
+const BIT_CLOCK_SELECT_MASK: u32 = 0x3 << 2;
+const EXTERNAL_BIT_CLOCK: u32 = 1 << 2;
 const CLOCK_ENABLED_SELECT: u32 = 1 << 4;
 const PIXEL_SOURCE_MASK: u32 = 0x3;
 const GLOBAL_CONTROL: usize = 0x018;
@@ -226,10 +228,16 @@ pub fn dphy_timings(version: Version, bit_hz: u64) -> DphyTimings {
             (between(63, pre_low, 10).min(63), between(63, post_low, 10))
         }
         _ => {
-            let post_low = up(60 * thousand + 52 * ui + (high_speed_trail + 1) * byte, 16 * ui) - 1;
+            let post_low = up(
+                60 * thousand + 52 * ui + (high_speed_trail + 1) * byte,
+                16 * ui,
+            ) - 1;
             let pre_time = 52 * thousand + (clock_prepare + clock_zero + 1) * byte + 54 * thousand;
             let pre_low = up(pre_time, 16 * ui) - 1;
-            (up((255 - pre_low) * 125, 10_000) + pre_low, between(255, post_low, 5))
+            (
+                up((255 - pre_low) * 125, 10_000) + pre_low,
+                between(255, post_low, 5),
+            )
         }
     };
     let as_register = |value: i64| value.clamp(0, 511) as u32;
@@ -423,8 +431,7 @@ impl<R: RegisterIo> DsiPhy<R> {
         if !self.poll(&self.phy, status, keep_waiting) {
             return false;
         }
-        self.phy
-            .write32(CONTROL_0, DIGITAL_POWERED | PLL_POWERED);
+        self.phy.write32(CONTROL_0, DIGITAL_POWERED | PLL_POWERED);
         let (pll_control, lane_config, lane_control) = match seven {
             true => (SEVEN_PLL_CONTROL, SEVEN_LANE_CONFIG_0, SEVEN_LANE_CONTROL_0),
             false => (TEN_PLL_CONTROL, TEN_LANE_CONFIG_0, TEN_LANE_CONTROL_0),
@@ -499,13 +506,44 @@ impl<R: RegisterIo> DsiPhy<R> {
         }
     }
 
-    /// Runs the PLL for `setting` and hands its byte and pixel clocks to the display clock
-    /// controller: whether it locked before `keep_waiting` gave up.
-    pub fn start_pll(
+    /// Runs this PHY's PLL for `setting` for both links of a bonded panel (#232): `slave`, DSI
+    /// 1's PHY, takes its bit clock from this PLL instead of its own, its dividers set the same.
+    /// Whether the PLL locked before `keep_waiting` gave up.
+    pub fn start_bonded_pll(
         &self,
+        slave: &Self,
         setting: &PllSetting,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> bool {
+        let seven = self.version.seven();
+        let power = slave.phy.read32(CONTROL_0);
+        slave.phy.write32(CONTROL_0, power | PLL_POWERED);
+        slave.pll.write32(pll_layout(seven).system_muxes, 0xc0);
+        slave.update(CLOCK_CONFIG_1, BIT_CLOCK_SELECT_MASK, EXTERNAL_BIT_CLOCK);
+        slave
+            .phy
+            .write32(CLOCK_CONFIG_0, (setting.pixel_divider << 4) | 1);
+        let pixel_source = u32::from(setting.pixel_from_half_bit_clock);
+        slave.update(CLOCK_CONFIG_1, PIXEL_SOURCE_MASK, pixel_source);
+        if !self.start_pll(setting, keep_waiting) {
+            return false;
+        }
+        if seven {
+            slave.phy.write32(SEVEN_DIGITAL_RESET, 1);
+            slave.phy.write32(SEVEN_DIGITAL_RESET, 0);
+        }
+        let enables = match seven {
+            true => CLOCK_ENABLED | CLOCK_ENABLED_SELECT,
+            false => CLOCK_ENABLED,
+        };
+        slave.update(CLOCK_CONFIG_1, enables, enables);
+        slave.phy.write32(RESYNC_BUFFER, 1);
+        true
+    }
+
+    /// Runs the PLL for `setting` and hands its byte and pixel clocks to the display clock
+    /// controller: whether it locked before `keep_waiting` gave up.
+    pub fn start_pll(&self, setting: &PllSetting, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
         let seven = self.version.seven();
         let (decimal, fraction) = feedback_divider(setting.vco_hz);
         let control = self.phy.read32(CONTROL_0);
@@ -721,12 +759,18 @@ mod tests {
         assert_eq!(setting.bit_hz, 891_000_000);
         assert_eq!(setting.vco_hz, 891_000_000);
         assert_eq!(setting.output_divider_log2, 0);
-        assert_eq!((setting.pixel_from_half_bit_clock, setting.pixel_divider), (false, 6));
+        assert_eq!(
+            (setting.pixel_from_half_bit_clock, setting.pixel_divider),
+            (false, 6)
+        );
         assert_eq!(setting.pixel_hz, 148_500_000);
         let slow = pll_setting(Version::V3_0, 25_000, 2).unwrap();
         assert_eq!(slow.output_divider_log2, 2);
         let single = pll_setting(Version::V4_1, 40_000, 1).unwrap();
-        assert_eq!((single.pixel_from_half_bit_clock, single.pixel_divider), (true, 12));
+        assert_eq!(
+            (single.pixel_from_half_bit_clock, single.pixel_divider),
+            (true, 12)
+        );
         assert_eq!(pll_setting(Version::V4_0, 400_000, 2), None);
     }
 
