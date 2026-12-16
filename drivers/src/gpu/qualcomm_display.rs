@@ -6,7 +6,10 @@
 //! on in DVI mode. An MDP5's DSI host 0 lights the ADV7533 HDMI bridge of the DragonBoard 410c
 //! and 820c (#224, #229; HDMI mode with an AVI InfoFrame for an HDMI sink) or a video-mode
 //! panel (its mode, power-on steps and control lines), through the MSM8916's 28 nm PHY or the
-//! MSM8996's 14 nm PHY.
+//! MSM8996's 14 nm PHY. The MSM8974 lights its DSI outputs through its 28 nm high-performance
+//! PHY and multimedia clocks; a command-mode panel takes its frames from the MDP5's control
+//! start, and a panel bonded to both DSI hosts gets half its width from each, the second PHY
+//! clocked from the first PHY's PLL (#234).
 
 use super::adv7533::{self, Adv7533};
 use super::hdmi_sink;
@@ -16,7 +19,9 @@ use super::qualcomm_dsi_output::PanelLine;
 use super::qualcomm_dsi_phy_14nm::{self, Dsi14nmPhy};
 use super::qualcomm_hdmi::QualcommHdmi;
 use super::qualcomm_hdmi_phy::{self, HdmiPhy};
-use super::qualcomm_mdp5::{DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Scanout};
+use super::qualcomm_mdp5::{
+    DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Output, SECOND_DSI_INTERFACE, Scanout,
+};
 use super::qualcomm_mmcc::Mmcc;
 use crate::i2c::qup::QupI2c;
 use crate::io::RegisterIo;
@@ -82,7 +87,7 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
 
 const MDP5_MIXER_WIDTH: u32 = 2048;
 
-/// The D-PHY behind an MDP5's DSI host 0 and the clock controller its PLL feeds.
+/// The D-PHY behind one of an MDP5's DSI hosts and the clock controller its PLL feeds.
 #[derive(Debug)]
 pub enum Mdp5DsiPhy<R: RegisterIo> {
     /// The MSM8916's 28 nm PHY, its byte, pixel and escape clocks in the global clock
@@ -91,6 +96,9 @@ pub enum Mdp5DsiPhy<R: RegisterIo> {
         phy: Dsi28nmPhy<R>,
         clocks: Msm8916DisplayClocks<R>,
     },
+    /// The MSM8974's and APQ8084's 28 nm high-performance PHY, its clocks in the multimedia
+    /// clock controller.
+    TwentyEightHighPerformance { phy: Dsi28nmPhy<R>, clocks: Mmcc<R> },
     /// The MSM8996's 14 nm PHY, its clocks in the multimedia clock controller.
     Fourteen { phy: Dsi14nmPhy<R>, clocks: Mmcc<R> },
 }
@@ -98,8 +106,19 @@ pub enum Mdp5DsiPhy<R: RegisterIo> {
 impl<R: RegisterIo> Mdp5DsiPhy<R> {
     fn reaches(&self, pixel_khz: u32, lanes: u32) -> bool {
         match self {
-            Self::TwentyEight { .. } => qualcomm_dsi::dsi_clocks(pixel_khz, lanes).is_some(),
+            Self::TwentyEight { .. } | Self::TwentyEightHighPerformance { .. } => {
+                qualcomm_dsi::dsi_clocks(pixel_khz, lanes).is_some()
+            }
             Self::Fourteen { .. } => qualcomm_dsi_phy_14nm::pll_setting(pixel_khz, lanes).is_some(),
+        }
+    }
+
+    fn start_vsync(&self, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        match self {
+            Self::TwentyEight { clocks, .. } => clocks.start_vsync(keep_waiting),
+            Self::TwentyEightHighPerformance { clocks, .. } | Self::Fourteen { clocks, .. } => {
+                clocks.start_vsync(keep_waiting)
+            }
         }
     }
 
@@ -107,6 +126,7 @@ impl<R: RegisterIo> Mdp5DsiPhy<R> {
         &self,
         pixel_khz: u32,
         lanes: u32,
+        host: usize,
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> Result<(u32, u32), &'static str> {
@@ -124,6 +144,22 @@ impl<R: RegisterIo> Mdp5DsiPhy<R> {
                 phy.enable(&timings);
                 Ok((timings.clock_pre, timings.clock_post))
             }
+            Self::TwentyEightHighPerformance { phy, clocks } => {
+                let setting = qualcomm_dsi::dsi_clocks(pixel_khz, lanes)
+                    .ok_or("the DSI PLL does not reach the mode")?;
+                let timings = qualcomm_dsi::lane_timings(setting.bit_hz);
+                if host == 0 && !phy.start_pll(&setting, keep_waiting, pause) {
+                    return Err("the DSI PLL did not lock");
+                }
+                if !clocks.start_dsi(host, 0, keep_waiting) {
+                    return Err("the DSI clocks did not start");
+                }
+                phy.enable(&timings);
+                if host != 0 {
+                    phy.use_partner_clock();
+                }
+                Ok((timings.clock_pre, timings.clock_post))
+            }
             Self::Fourteen { phy, clocks } => {
                 let setting = qualcomm_dsi_phy_14nm::pll_setting(pixel_khz, lanes)
                     .ok_or("the DSI PLL does not reach the mode")?;
@@ -132,13 +168,20 @@ impl<R: RegisterIo> Mdp5DsiPhy<R> {
                 if !phy.start_pll(&setting, keep_waiting, pause) {
                     return Err("the DSI PLL did not lock");
                 }
-                if !clocks.start_dsi_0(keep_waiting) {
+                if !clocks.start_dsi(host, 0, keep_waiting) {
                     return Err("the DSI clocks did not start");
                 }
                 Ok((timings.clock_pre, timings.clock_post))
             }
         }
     }
+}
+
+/// The second DSI host and its PHY, for a panel bonded to both hosts.
+#[derive(Debug)]
+pub struct SecondDsi<R: RegisterIo> {
+    pub host: DsiHost<R>,
+    pub phy: Mdp5DsiPhy<R>,
 }
 
 /// What an MDP5's DSI host 0 drives.
@@ -151,21 +194,24 @@ pub enum DsiSink<R: RegisterIo> {
         address: u8,
         power_down: Option<PanelLine<R>>,
     },
-    /// A video-mode DSI panel: its mode, its power-on steps, and its enable and reset lines.
+    /// A DSI panel: its mode, whether it takes frames as commands, its power-on steps, and its
+    /// enable and reset lines.
     Panel {
         timing: crate::edid::Timing,
+        command_mode: bool,
         steps: &'static [Step],
         enable: Option<PanelLine<R>>,
         reset: Option<PanelLine<R>>,
     },
 }
 
-/// The pieces an MDP5's DSI output needs: DSI host 0, its D-PHY and clocks, its lanes and what
-/// it drives.
+/// The pieces an MDP5's DSI output needs: DSI host 0, its D-PHY and clocks, the second host
+/// when the panel is bonded to both, its lanes and what it drives.
 #[derive(Debug)]
 pub struct Mdp5Dsi<R: RegisterIo> {
     pub host: DsiHost<R>,
     pub phy: Mdp5DsiPhy<R>,
+    pub second: Option<SecondDsi<R>>,
     pub lanes: u8,
     pub sink: DsiSink<R>,
 }
@@ -207,7 +253,12 @@ impl<R: RegisterIo> Mdp5Dsi<R> {
             }
             DsiSink::Panel { timing, .. } => (*timing, false),
         };
-        let fits = timing.width <= MDP5_MIXER_WIDTH && self.phy.reaches(timing.clock_khz, lanes);
+        let links = match self.second {
+            Some(_) => 2,
+            None => 1,
+        };
+        let fits = timing.width <= MDP5_MIXER_WIDTH * links
+            && self.phy.reaches(timing.clock_khz / links, lanes);
         fits.then_some((timing, hdmi))
     }
 
@@ -243,19 +294,55 @@ impl<R: RegisterIo> Mdp5Dsi<R> {
         let lanes = u32::from(self.lanes);
         self.power_panel(&mut *pause);
         self.host.reset(&mut *pause);
-        let clock_lead_trail = self
-            .phy
-            .start(timing.clock_khz, lanes, keep_waiting, &mut *pause)?;
+        let link = match self.second {
+            Some(_) => super::qualcomm_dpu::halved(timing),
+            None => *timing,
+        };
+        let clock_lead_trail =
+            self.phy
+                .start(link.clock_khz, lanes, 0, &mut *keep_waiting, &mut *pause)?;
+        if let Some(second) = &self.second {
+            second.host.reset(&mut *pause);
+            second
+                .phy
+                .start(link.clock_khz, lanes, 1, &mut *keep_waiting, &mut *pause)?;
+        }
+        let command_mode = matches!(
+            self.sink,
+            DsiSink::Panel {
+                command_mode: true,
+                ..
+            }
+        );
+        if command_mode && !self.phy.start_vsync(&mut *keep_waiting) {
+            return Err("the vsync clock did not start");
+        }
+        let hosts = [
+            Some(&self.host),
+            self.second.as_ref().map(|second| &second.host),
+        ];
         if let DsiSink::Panel { steps, .. } = &self.sink {
             let commands = commands.ok_or("the panel's commands have no buffer")?;
-            self.host.enable_commands(lanes);
-            if !self.host.run(steps, commands, keep_waiting, &mut *pause) {
-                return Err("the panel did not take its commands");
+            for host in hosts.into_iter().flatten() {
+                host.enable_commands(lanes);
+                if !host.run(steps, &mut *commands, &mut *keep_waiting, &mut *pause) {
+                    return Err("the panel did not take its commands");
+                }
             }
         }
-        self.host.start_video(timing, lanes, clock_lead_trail);
+        for host in hosts.into_iter().flatten() {
+            match command_mode {
+                true => host.start_command(&link, lanes, clock_lead_trail, None),
+                false => host.start_video(&link, lanes, clock_lead_trail),
+            }
+        }
+        let output = Output {
+            interface: DSI_INTERFACE,
+            bonded: self.second.as_ref().map(|_| SECOND_DSI_INTERFACE),
+            command_mode,
+        };
         let scanout = mdp
-            .set_mode(DSI_INTERFACE, timing, address, stride)
+            .light(output, timing, address, stride)
             .ok_or("the MDP5 does not reach the mode")?;
         if let DsiSink::Bridge { i2c, address, .. } = &mut self.sink {
             let mut bridge = Adv7533 {

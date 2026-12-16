@@ -10,6 +10,13 @@
 //! and the interface's timing generator at the screen's timing. A mode wider than one layer
 //! mixer reaches splits the frame in two: RGB pipe 1 shows the right half through layer mixer 1,
 //! its right-hand pair, and the control path packs both halves side by side.
+//!
+//! The older narrow layout (MSM8974, APQ8084) lights the same way (#234), its mixers, ping-pongs
+//! and interfaces at their own places, and every chip with a shared memory pool hands its RGB
+//! pipes their blocks. A command-mode panel's frames go out when control path 0 is started, the
+//! ping-pong's tear check pacing them from the 19.2 MHz vsync clock. A panel bonded to both DSI
+//! hosts takes its left half from interface 1 through control path 0 and its right half from
+//! interface 2 through control path 1, the split display registers keeping the two in step.
 
 use crate::io::RegisterIo;
 
@@ -20,7 +27,6 @@ const HARDWARE_REVISION: usize = 0x0;
 const MAJOR_SHIFT: u32 = 28;
 const MINOR_SHIFT: u32 = 16;
 const MINOR_MASK: u32 = 0xfff;
-const FIRST_WIDE_LAYOUT_MINOR: u32 = 5;
 const WIDE_MIXER_MINORS: [u32; 3] = [7, 8, 11];
 const NARROW_MIXER_WIDTH: u32 = 2048;
 const WIDE_MIXER_WIDTH: u32 = 2560;
@@ -54,11 +60,18 @@ const FIFO_WATERMARKS: [usize; 3] = [0x50, 0x54, 0x58];
 const SMP_WRITE_ALLOCATION: usize = 0x080;
 const SMP_READ_ALLOCATION: usize = 0x130;
 const SMP_CLIENTS_A_REGISTER: usize = 3;
-const SMP_ENTRIES_A_BLOCK: u32 = 512;
-const MSM8916_MINOR: u32 = 6;
-const MSM8916_SMP_BLOCKS: usize = 8;
-const MSM8916_RGB0_CLIENT: u32 = 7;
+const SMP_CLIENT_BITS: usize = 8;
+const SMP_BYTES_AN_ENTRY: u32 = 16;
+const FIRST_SINGLE_FLUSH_MINOR: u32 = 3;
 const DSI_KIND: u32 = 1;
+const SPARE: usize = 0x028;
+const SINGLE_FLUSH: u32 = 1 << 0;
+const SPLIT_DISPLAY: usize = 0x2f4;
+const SPLIT_DISPLAY_UPPER: usize = 0x2f8;
+const SPLIT_DISPLAY_LOWER: usize = 0x3f0;
+const SMART_PANEL: u32 = 1 << 1;
+const INTERFACE_2_SOFTWARE_TRIGGER: u32 = 1 << 8;
+const INTERFACE_2_TIMING_SYNC: u32 = 1 << 8;
 const SIZE_MASK: u32 = 0xffff;
 
 const CONTROL_LAYERS: [usize; 6] = [0x000, 0x004, 0x008, 0x00c, 0x010, 0x024];
@@ -66,19 +79,17 @@ const CONTROL_LAYERS_HIGH: usize = 0x040;
 const CONTROL_OPERATION: usize = 0x014;
 const INTERFACE_NUMBER_SHIFT: u32 = 4;
 const PACK_SIDE_BY_SIDE: u32 = 1 << 19 | 1 << 20;
+const COMMAND_MODE: u32 = 1 << 17;
 const CONTROL_FLUSH: usize = 0x18;
+const CONTROL_START: usize = 0x1c;
 const FLUSH_CONTROL: u32 = 1 << 17;
 const BASE_STAGE: u32 = 1;
 
-const MIXER_BASE: usize = 0x44000;
-const MIXER_STRIDE: usize = 0x1000;
 const MIXER_COLOR_OUT: usize = 0x000;
 const SPLIT_RIGHT_HALF: u32 = 1 << 31;
 const MIXER_OUTPUT_SIZE: usize = 0x004;
 const MIXER_BORDER: usize = 0x008;
 
-const INTERFACE_BASE: usize = 0x6a000;
-const INTERFACE_STRIDE: usize = 0x800;
 const TIMING_ENGINE: usize = 0x000;
 const HSYNC_CONTROL: usize = 0x008;
 const VSYNC_PERIOD: usize = 0x00c;
@@ -99,6 +110,20 @@ const PANEL_FORMAT: usize = 0x090;
 const EIGHT_BITS_A_COMPONENT: u32 = 0x213f;
 const FRAME_AND_LINE_COUNTS: usize = 0x0a8;
 const UNDERFLOW_BLUE: u32 = 0xff;
+
+const TEAR_CHECK: usize = 0x000;
+const SYNC_CONFIG_VSYNC: usize = 0x004;
+const VSYNC_COUNTER: u32 = 1 << 19;
+const VSYNC_IN: u32 = 1 << 20;
+const VSYNC_COUNT_MASK: u32 = 0x7ffff;
+const SYNC_CONFIG_HEIGHT: usize = 0x008;
+const VSYNC_INIT_VALUE: usize = 0x010;
+const SYNC_THRESHOLD: usize = 0x018;
+const SYNC_THRESHOLD_LINES: u32 = 4;
+const START_POSITION: usize = 0x01c;
+const READ_POINTER_INTERRUPT: usize = 0x020;
+const AUTOREFRESH: usize = 0x030;
+const VSYNC_CLOCK_HZ: u32 = 19_200_000;
 
 const PIPES: [(Pipe, u32); 4] = [
     (Pipe::Vig0, 1 << 0),
@@ -139,6 +164,10 @@ impl Pipe {
 pub struct Scanout {
     pub pipe: Pipe,
     pub right: Option<Pipe>,
+    /// Whether the right half goes through control path 1 to a second DSI interface.
+    pub bonded: bool,
+    /// Whether each frame is sent by starting control path 0.
+    pub command_mode: bool,
 }
 
 /// One of the processor's interfaces: its number and the kind of output it drives.
@@ -157,30 +186,169 @@ pub const DSI_INTERFACE: Interface = Interface {
     kind: DSI_KIND,
 };
 
+/// The second DSI host's interface, which shows the right half of a panel bonded to both
+/// hosts.
+pub const SECOND_DSI_INTERFACE: Interface = Interface {
+    number: 2,
+    kind: DSI_KIND,
+};
+
+/// How a frame reaches its screen or panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Output {
+    pub interface: Interface,
+    /// The interface that shows the right half of a panel bonded to two DSI hosts.
+    pub bonded: Option<Interface>,
+    /// Whether the panel takes its frames as commands, each sent when control path 0 is
+    /// started and paced by the ping-pong's tear check.
+    pub command_mode: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SharedMemory {
+    blocks: usize,
+    block_bytes: u32,
+    first_free: usize,
+    reserved_a_pipe: u32,
+    rgb_clients: [u32; 2],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
+    wide: bool,
     control: usize,
+    control_stride: usize,
     vig: usize,
     rgb: usize,
     rgb_stride: usize,
     dma: usize,
+    mixer: usize,
+    mixer_stride: usize,
+    display_mixers: usize,
+    ping_pong: usize,
+    ping_pong_stride: usize,
+    interface: usize,
+    interface_stride: usize,
+    shared_memory: Option<SharedMemory>,
 }
 
 const NARROW: Layout = Layout {
+    wide: false,
     control: 0x500,
+    control_stride: 0x100,
     vig: 0x1100,
     rgb: 0x1d00,
     rgb_stride: 0x400,
     dma: 0x2900,
+    mixer: 0x3100,
+    mixer_stride: 0x400,
+    display_mixers: 3,
+    ping_pong: 0x12c00,
+    ping_pong_stride: 0x100,
+    interface: 0x12400,
+    interface_stride: 0x200,
+    shared_memory: Some(SharedMemory {
+        blocks: 22,
+        block_bytes: 4096,
+        first_free: 0,
+        reserved_a_pipe: 0,
+        rgb_clients: [16, 17],
+    }),
 };
 
 const WIDE: Layout = Layout {
+    wide: true,
     control: 0x1000,
+    control_stride: 0x200,
     vig: 0x4000,
     rgb: 0x14000,
     rgb_stride: 0x2000,
     dma: 0x24000,
+    mixer: 0x44000,
+    mixer_stride: 0x1000,
+    display_mixers: 2,
+    ping_pong: 0x70000,
+    ping_pong_stride: 0x800,
+    interface: 0x6a000,
+    interface_stride: 0x800,
+    shared_memory: None,
 };
+
+const SMALL_POOL: SharedMemory = SharedMemory {
+    blocks: 8,
+    block_bytes: 8192,
+    first_free: 0,
+    reserved_a_pipe: 0,
+    rgb_clients: [7, 8],
+};
+
+fn layout_of(minor: u32) -> Layout {
+    match minor {
+        0 => Layout {
+            ping_pong: 0x21a00,
+            interface: 0x21000,
+            ..NARROW
+        },
+        1 => Layout {
+            ping_pong: 0x21a00,
+            interface: 0x21000,
+            display_mixers: 1,
+            shared_memory: Some(SharedMemory {
+                blocks: 7,
+                block_bytes: 4096,
+                ..SMALL_POOL
+            }),
+            ..NARROW
+        },
+        2 | 4 => NARROW,
+        3 => Layout {
+            rgb: 0x2100,
+            dma: 0x3100,
+            mixer: 0x3900,
+            ping_pong: 0x12e00,
+            shared_memory: Some(SharedMemory {
+                blocks: 44,
+                block_bytes: 8192,
+                first_free: 8,
+                reserved_a_pipe: 2,
+                rgb_clients: [16, 17],
+            }),
+            ..NARROW
+        },
+        6 => Layout {
+            display_mixers: 1,
+            shared_memory: Some(SMALL_POOL),
+            ..WIDE
+        },
+        8 => Layout {
+            display_mixers: 1,
+            shared_memory: Some(SharedMemory {
+                block_bytes: 10240,
+                ..SMALL_POOL
+            }),
+            ..WIDE
+        },
+        9 => Layout {
+            shared_memory: Some(SharedMemory {
+                blocks: 44,
+                block_bytes: 8192,
+                first_free: 24,
+                reserved_a_pipe: 5,
+                rgb_clients: [16, 17],
+            }),
+            ..WIDE
+        },
+        11 => Layout {
+            shared_memory: Some(SharedMemory {
+                blocks: 10,
+                block_bytes: 10240,
+                ..SMALL_POOL
+            }),
+            ..WIDE
+        },
+        _ => WIDE,
+    }
+}
 
 /// What the bootloader left a pipe showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +367,8 @@ impl LitPipe {
         Scanout {
             pipe: self.pipe,
             right: None,
+            bonded: false,
+            command_mode: false,
         }
     }
 }
@@ -211,19 +381,11 @@ pub struct Mdp5<R: RegisterIo> {
     minor: u32,
 }
 
-fn mixer_base(mixer: usize) -> usize {
-    MIXER_BASE + mixer * MIXER_STRIDE
-}
-
 fn mixer_flush_bit(mixer: usize) -> u32 {
     match mixer {
         5 => 1 << 20,
         _ => 1 << (6 + mixer),
     }
-}
-
-fn interface_base(interface: usize) -> usize {
-    INTERFACE_BASE + interface * INTERFACE_STRIDE
 }
 
 fn timing_flush_bit(interface: usize) -> u32 {
@@ -242,13 +404,9 @@ impl<R: RegisterIo> Mdp5<R> {
             return None;
         }
         let minor = revision >> MINOR_SHIFT & MINOR_MASK;
-        let layout = match minor {
-            minor if minor >= FIRST_WIDE_LAYOUT_MINOR => WIDE,
-            _ => NARROW,
-        };
         Some(Self {
             regs,
-            layout,
+            layout: layout_of(minor),
             minor,
         })
     }
@@ -282,12 +440,39 @@ impl<R: RegisterIo> Mdp5<R> {
         })
     }
 
-    fn flush_bits(scanout: Scanout) -> u32 {
-        let mut bits = scanout.pipe.flush_bit() | mixer_flush_bit(0) | FLUSH_CONTROL;
-        if let Some(right) = scanout.right {
-            bits |= right.flush_bit() | mixer_flush_bit(1);
+    fn control(&self, path: usize) -> usize {
+        self.layout.control + path * self.layout.control_stride
+    }
+
+    fn mixer_base(&self, mixer: usize) -> usize {
+        self.layout.mixer + mixer * self.layout.mixer_stride
+    }
+
+    fn interface_base(&self, interface: usize) -> usize {
+        self.layout.interface + interface * self.layout.interface_stride
+    }
+
+    fn ping_pong_base(&self, ping_pong: usize) -> usize {
+        self.layout.ping_pong + ping_pong * self.layout.ping_pong_stride
+    }
+
+    fn single_flush(&self, scanout: Scanout) -> bool {
+        scanout.bonded && !scanout.command_mode && self.minor >= FIRST_SINGLE_FLUSH_MINOR
+    }
+
+    fn flushes(&self, scanout: Scanout, timing: [u32; 2]) -> [(usize, u32); 2] {
+        let left = scanout.pipe.flush_bit() | mixer_flush_bit(0) | FLUSH_CONTROL | timing[0];
+        let right = scanout
+            .right
+            .map_or(0, |pipe| pipe.flush_bit() | mixer_flush_bit(1))
+            | timing[1];
+        match (scanout.bonded, self.single_flush(scanout)) {
+            (true, false) => [
+                (self.control(0) + CONTROL_FLUSH, left),
+                (self.control(1) + CONTROL_FLUSH, right | FLUSH_CONTROL),
+            ],
+            _ => [(self.control(0) + CONTROL_FLUSH, left | right), (0, 0)],
         }
-        bits
     }
 
     /// Shows the frame at `address` (below 4 GiB) through `scanout` from the next frame.
@@ -296,13 +481,21 @@ impl<R: RegisterIo> Mdp5<R> {
             self.regs
                 .write32(self.pipe_base(pipe) + SOURCE_ADDRESS, address as u32);
         }
-        self.regs
-            .write32(self.layout.control + CONTROL_FLUSH, Self::flush_bits(scanout));
+        for (register, bits) in self.flushes(scanout, [0, 0]) {
+            if bits != 0 {
+                self.regs.write32(register, bits);
+            }
+        }
+        if scanout.command_mode {
+            self.regs.write32(self.control(0) + CONTROL_START, 1);
+        }
     }
 
     /// Whether the last flip through `scanout` was taken.
     pub fn flipped(&self, scanout: Scanout) -> bool {
-        self.regs.read32(self.layout.control + CONTROL_FLUSH) & Self::flush_bits(scanout) == 0
+        self.flushes(scanout, [0, 0])
+            .into_iter()
+            .all(|(register, bits)| bits == 0 || self.regs.read32(register) & bits == 0)
     }
 
     /// The widest line one layer mixer blends.
@@ -313,18 +506,14 @@ impl<R: RegisterIo> Mdp5<R> {
         }
     }
 
-    /// Whether `interface` is free to light: the processor has the wide layout and no other
-    /// interface's timing generator is running.
+    /// Whether `interface` is free to light: no other interface's timing generator is running.
     pub fn interface_free(&self, interface: Interface) -> bool {
-        if self.layout != WIDE {
-            return false;
-        }
         let selected = self.regs.read32(INTERFACE_SELECT);
         (0..INTERFACES).all(|other| {
             let kind = selected >> (other as u32 * INTERFACE_FIELD_BITS) & INTERFACE_FIELD_MASK;
             other == interface.number
                 || kind == 0
-                || self.regs.read32(interface_base(other) + TIMING_ENGINE) == 0
+                || self.regs.read32(self.interface_base(other) + TIMING_ENGINE) == 0
         })
     }
 
@@ -357,7 +546,7 @@ impl<R: RegisterIo> Mdp5<R> {
     }
 
     fn set_mixer(&self, mixer: usize, width: u32, height: u32, right_half: bool) {
-        let base = mixer_base(mixer);
+        let base = self.mixer_base(mixer);
         self.regs
             .write32(base + MIXER_OUTPUT_SIZE, packed(height, width));
         self.regs.write32(base + MIXER_BORDER, 0);
@@ -368,32 +557,66 @@ impl<R: RegisterIo> Mdp5<R> {
         self.regs.write32(base + MIXER_COLOR_OUT, color_out);
     }
 
-    fn allocate_shared_memory(&self) {
-        if self.minor != MSM8916_MINOR {
+    fn allocate_shared_memory(&self, pipes: usize) {
+        let Some(pool) = self.layout.shared_memory else {
             return;
-        }
-        let registers = MSM8916_SMP_BLOCKS / SMP_CLIENTS_A_REGISTER + 1;
+        };
+        let free = pool.blocks - pool.first_free;
+        let each = free / pipes;
+        let registers = pool.blocks.div_ceil(SMP_CLIENTS_A_REGISTER);
         for index in 0..registers {
-            let blocks = (MSM8916_SMP_BLOCKS - index * SMP_CLIENTS_A_REGISTER)
-                .min(SMP_CLIENTS_A_REGISTER);
-            let value = (0..blocks).fold(0, |value, field| {
-                value | MSM8916_RGB0_CLIENT << (8 * field)
-            });
-            self.regs
-                .write32(SMP_WRITE_ALLOCATION + 4 * index, value);
-            self.regs
-                .write32(SMP_READ_ALLOCATION + 4 * index, value);
+            let mut value = self.regs.read32(SMP_WRITE_ALLOCATION + 4 * index);
+            for field in 0..SMP_CLIENTS_A_REGISTER {
+                let block = index * SMP_CLIENTS_A_REGISTER + field;
+                if block < pool.first_free || block >= pool.first_free + each * pipes {
+                    continue;
+                }
+                let client = pool.rgb_clients[(block - pool.first_free) / each];
+                let shift = SMP_CLIENT_BITS * field;
+                value = value & !(0xff << shift) | client << shift;
+            }
+            self.regs.write32(SMP_WRITE_ALLOCATION + 4 * index, value);
+            self.regs.write32(SMP_READ_ALLOCATION + 4 * index, value);
         }
-        let quarter = MSM8916_SMP_BLOCKS as u32 * SMP_ENTRIES_A_BLOCK / 4;
-        let base = self.pipe_base(Pipe::Rgb0);
-        for (step, register) in FIFO_WATERMARKS.into_iter().enumerate() {
-            self.regs
-                .write32(base + register, quarter * (step as u32 + 1));
+        let entries = (each as u32 + pool.reserved_a_pipe) * pool.block_bytes / SMP_BYTES_AN_ENTRY;
+        let quarter = entries / 4;
+        for pipe in [Pipe::Rgb0, Pipe::Rgb1].into_iter().take(pipes) {
+            let base = self.pipe_base(pipe);
+            for (step, register) in FIFO_WATERMARKS.into_iter().enumerate() {
+                self.regs
+                    .write32(base + register, quarter * (step as u32 + 1));
+            }
+        }
+    }
+
+    fn set_tear_check(&self, ping_pong: usize, timing: &crate::edid::Timing) {
+        let base = self.ping_pong_base(ping_pong);
+        let v_total = timing.height + timing.vertical_blank;
+        let refresh_hz = (timing.refresh_mhz() / 1000).max(1);
+        let clocks_a_line = VSYNC_CLOCK_HZ / (v_total * refresh_hz).max(1);
+        let writes = [
+            (
+                SYNC_CONFIG_VSYNC,
+                VSYNC_COUNTER | VSYNC_IN | clocks_a_line & VSYNC_COUNT_MASK,
+            ),
+            (SYNC_CONFIG_HEIGHT, 2 * v_total),
+            (VSYNC_INIT_VALUE, timing.height),
+            (READ_POINTER_INTERRUPT, timing.height + 1),
+            (START_POSITION, timing.height),
+            (
+                SYNC_THRESHOLD,
+                SYNC_THRESHOLD_LINES << 16 | SYNC_THRESHOLD_LINES,
+            ),
+            (AUTOREFRESH, 0),
+            (TEAR_CHECK, 1),
+        ];
+        for (register, value) in writes {
+            self.regs.write32(base + register, value);
         }
     }
 
     fn set_interface_timing(&self, interface: Interface, timing: &crate::edid::Timing) {
-        let base = interface_base(interface.number);
+        let base = self.interface_base(interface.number);
         let h_total = timing.width + timing.horizontal_blank;
         let v_total = timing.height + timing.vertical_blank;
         let hsync_start = timing.width + timing.horizontal_sync_offset;
@@ -436,8 +659,8 @@ impl<R: RegisterIo> Mdp5<R> {
     }
 
     /// Lights `interface` at `timing`, showing the frame at `address` (below 4 GiB, rows
-    /// `stride` bytes apart) through control path 0: the scanout to flip, or `None` on the
-    /// narrow layout or a mode two layer mixers do not reach.
+    /// `stride` bytes apart) through control path 0: the scanout to flip, or `None` for a mode
+    /// two layer mixers do not reach.
     pub fn set_mode(
         &self,
         interface: Interface,
@@ -445,57 +668,141 @@ impl<R: RegisterIo> Mdp5<R> {
         address: u64,
         stride: u32,
     ) -> Option<Scanout> {
-        if self.layout != WIDE {
+        let output = Output {
+            interface,
+            bonded: None,
+            command_mode: false,
+        };
+        self.light(output, timing, address, stride)
+    }
+
+    fn select_interface(&self, interface: Interface) {
+        let shift = interface.number as u32 * INTERFACE_FIELD_BITS;
+        let selected = self.regs.read32(INTERFACE_SELECT) & !(INTERFACE_FIELD_MASK << shift);
+        self.regs
+            .write32(INTERFACE_SELECT, selected | interface.kind << shift);
+    }
+
+    fn set_split_display(&self, output: Output) {
+        let Some(_) = output.bonded else {
+            self.regs.write32(SPLIT_DISPLAY, 0);
+            self.regs.write32(SPARE, 0);
+            return;
+        };
+        let (upper, lower) = match output.command_mode {
+            true => (INTERFACE_2_SOFTWARE_TRIGGER | SMART_PANEL, SMART_PANEL),
+            false => (0, INTERFACE_2_TIMING_SYNC),
+        };
+        self.regs.write32(SPLIT_DISPLAY_UPPER, upper);
+        self.regs.write32(SPLIT_DISPLAY_LOWER, lower);
+        self.regs.write32(SPLIT_DISPLAY, 1);
+        let single = !output.command_mode && self.minor >= FIRST_SINGLE_FLUSH_MINOR;
+        self.regs
+            .write32(SPARE, if single { SINGLE_FLUSH } else { 0 });
+    }
+
+    /// Lights `output` at `timing`, showing the frame at `address` (below 4 GiB, rows `stride`
+    /// bytes apart): the scanout to flip, or `None` for a mode the layer mixers do not reach or
+    /// a bonded output that is not DSI interfaces 1 and 2.
+    pub fn light(
+        &self,
+        output: Output,
+        timing: &crate::edid::Timing,
+        address: u64,
+        stride: u32,
+    ) -> Option<Scanout> {
+        let bonded = output.bonded.is_some();
+        if bonded
+            && (output.interface != DSI_INTERFACE || output.bonded != Some(SECOND_DSI_INTERFACE))
+        {
             return None;
         }
-        let split = timing.width > self.mixer_width();
-        if split && (timing.width > 2 * self.mixer_width() || timing.width % 2 != 0) {
+        let split = bonded || timing.width > self.mixer_width();
+        let fits = timing.width <= 2 * self.mixer_width()
+            && timing.width % 2 == 0
+            && self.layout.display_mixers >= 2;
+        if split && !fits {
             return None;
         }
         let scanout = Scanout {
             pipe: Pipe::Rgb0,
             right: split.then_some(Pipe::Rgb1),
+            bonded,
+            command_mode: output.command_mode,
         };
         let half = match split {
             true => timing.width / 2,
             false => timing.width,
         };
-        let control = self.layout.control;
-        self.allocate_shared_memory();
+        self.allocate_shared_memory(if split { 2 } else { 1 });
         self.set_pipe(Pipe::Rgb0, timing, (0, half), stride);
         self.set_mixer(0, half, timing.height, false);
-        let mut layers = [0u32; 2];
-        layers[0] = BASE_STAGE << Pipe::Rgb0.stage_shift().unwrap_or(0);
+        let rgb0 = BASE_STAGE << Pipe::Rgb0.stage_shift().unwrap_or(0);
+        let rgb1 = BASE_STAGE << Pipe::Rgb1.stage_shift().unwrap_or(0);
+        let mut layers = [[rgb0, 0], [0, 0]];
         if split {
             self.set_pipe(Pipe::Rgb1, timing, (half, half), stride);
-            self.set_mixer(1, half, timing.height, true);
-            layers[1] = BASE_STAGE << Pipe::Rgb1.stage_shift().unwrap_or(0);
+            self.set_mixer(1, half, timing.height, !bonded);
+            match bonded {
+                true => layers[1][1] = rgb1,
+                false => layers[0][1] = rgb1,
+            }
         }
-        for (mixer, layer) in layers.iter().enumerate() {
-            self.regs
-                .write32(control + CONTROL_LAYERS[mixer], *layer);
-            self.regs
-                .write32(control + CONTROL_LAYERS_HIGH + 4 * mixer, 0);
+        let paths = if bonded { 2 } else { 1 };
+        let command = match output.command_mode {
+            true => COMMAND_MODE,
+            false => 0,
+        };
+        let interfaces = [Some(output.interface), output.bonded];
+        for (path, interface) in interfaces.into_iter().enumerate().take(paths) {
+            let control = self.control(path);
+            for (mixer, layer) in layers[path].iter().enumerate() {
+                self.regs.write32(control + CONTROL_LAYERS[mixer], *layer);
+                self.regs
+                    .write32(control + CONTROL_LAYERS_HIGH + 4 * mixer, 0);
+            }
+            let interface = interface.unwrap_or(output.interface);
+            let mut operation = (interface.number as u32 + 1) << INTERFACE_NUMBER_SHIFT | command;
+            if split && !bonded {
+                operation |= PACK_SIDE_BY_SIDE;
+            }
+            self.regs.write32(control + CONTROL_OPERATION, operation);
         }
-        let mut operation = (interface.number as u32 + 1) << INTERFACE_NUMBER_SHIFT;
-        if split {
-            operation |= PACK_SIDE_BY_SIDE;
+        let shown = match bonded {
+            true => super::qualcomm_dpu::halved(timing),
+            false => *timing,
+        };
+        let mut timing_bits = [0u32; 2];
+        for (index, interface) in interfaces.into_iter().flatten().enumerate() {
+            self.select_interface(interface);
+            timing_bits[index] = timing_flush_bit(interface.number);
+            match output.command_mode {
+                true => self.set_tear_check(index, &shown),
+                false => self.set_interface_timing(interface, &shown),
+            }
         }
-        self.regs
-            .write32(control + CONTROL_OPERATION, operation);
-        let shift = interface.number as u32 * INTERFACE_FIELD_BITS;
-        let selected = self.regs.read32(INTERFACE_SELECT) & !(INTERFACE_FIELD_MASK << shift);
-        self.regs
-            .write32(INTERFACE_SELECT, selected | interface.kind << shift);
-        self.set_interface_timing(interface, timing);
+        self.set_split_display(output);
         for pipe in [Some(scanout.pipe), scanout.right].into_iter().flatten() {
             self.regs
                 .write32(self.pipe_base(pipe) + SOURCE_ADDRESS, address as u32);
         }
-        let flush = Self::flush_bits(scanout) | timing_flush_bit(interface.number);
-        self.regs.write32(control + CONTROL_FLUSH, flush);
-        self.regs
-            .write32(interface_base(interface.number) + TIMING_ENGINE, 1);
+        if !bonded {
+            timing_bits = [timing_bits[0], 0];
+        }
+        for (register, bits) in self.flushes(scanout, timing_bits) {
+            if bits != 0 {
+                self.regs.write32(register, bits);
+            }
+        }
+        match output.command_mode {
+            true => self.regs.write32(self.control(0) + CONTROL_START, 1),
+            false => {
+                for interface in interfaces.into_iter().flatten() {
+                    self.regs
+                        .write32(self.interface_base(interface.number) + TIMING_ENGINE, 1);
+                }
+            }
+        }
         Some(scanout)
     }
 }
@@ -563,7 +870,7 @@ mod tests {
         let narrow = Mdp5::new(regs).unwrap();
         assert_eq!(narrow.layout, NARROW);
         assert_eq!(narrow.mixer_width(), 2048);
-        assert!(!narrow.interface_free(HDMI_INTERFACE));
+        assert!(narrow.interface_free(HDMI_INTERFACE));
         let other = FakeRegs::default();
         other.script_reads(0, &[3 << 28]);
         assert!(Mdp5::new(other).is_none());
@@ -573,7 +880,7 @@ mod tests {
     fn hdmi_is_free_unless_another_interface_s_timing_generator_runs() {
         let mdp = msm8996();
         mdp.regs.script_reads(INTERFACE_SELECT, &[1 << 8, 1 << 8]);
-        mdp.regs.script_reads(interface_base(1), &[1, 0]);
+        mdp.regs.script_reads(mdp.interface_base(1), &[1, 0]);
         assert!(!mdp.interface_free(HDMI_INTERFACE));
         assert!(mdp.interface_free(HDMI_INTERFACE));
     }
@@ -589,11 +896,13 @@ mod tests {
             scanout,
             Scanout {
                 pipe: Pipe::Rgb0,
-                right: None
+                right: None,
+                bonded: false,
+                command_mode: false,
             }
         );
         let writes = mdp.regs.writes();
-        let hdmi = interface_base(3);
+        let hdmi = mdp.interface_base(3);
         assert!(writes.contains(&(0x14000, 2160 << 16 | 1920)));
         assert!(writes.contains(&(0x44004, 2160 << 16 | 1920)));
         assert!(writes.contains(&(0x1000, 1 << 9)));
@@ -627,7 +936,10 @@ mod tests {
         assert!(writes.contains(&(0x16014, 0x9100_0000)));
         let flush = 1 << 3 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 17;
         assert_eq!(writes.last(), Some(&(0x1018, flush)));
-        assert!(mdp.set_mode(HDMI_INTERFACE, &timing(5200, 600_000), 0, 0).is_none());
+        assert!(
+            mdp.set_mode(HDMI_INTERFACE, &timing(5200, 600_000), 0, 0)
+                .is_none()
+        );
     }
 
     #[test]
@@ -636,12 +948,64 @@ mod tests {
         regs.script_reads(0, &[1 << 28 | 6 << 16]);
         let mdp = Mdp5::new(regs).unwrap();
         let mode = timing(1280, 74_250);
-        mdp.set_mode(DSI_INTERFACE, &mode, 0x9000_0000, 5120).unwrap();
+        mdp.set_mode(DSI_INTERFACE, &mode, 0x9000_0000, 5120)
+            .unwrap();
         let writes = mdp.regs.writes();
         assert!(writes.contains(&(0x080, 7 | 7 << 8 | 7 << 16)));
         assert!(writes.contains(&(0x138, 7 | 7 << 8)));
         assert!(writes.contains(&(0x14000 + 0x58, 3072)));
-        assert!(writes.contains(&(interface_base(1) + SYNC_POLARITY, 0)));
+        assert!(writes.contains(&(mdp.interface_base(1) + SYNC_POLARITY, 0)));
         assert!(writes.contains(&(INTERFACE_SELECT, 1 << 8)));
+    }
+
+    #[test]
+    fn the_msm8974_lights_dsi_on_its_narrow_layout_from_its_shared_memory() {
+        let regs = FakeRegs::default();
+        regs.script_reads(0, &[1 << 28 | 2 << 16]);
+        let mdp = Mdp5::new(regs).unwrap();
+        mdp.set_mode(DSI_INTERFACE, &timing(1080, 148_500), 0x9000_0000, 4320)
+            .unwrap();
+        let writes = mdp.regs.writes();
+        assert!(writes.contains(&(0x080, 16 | 16 << 8 | 16 << 16)));
+        assert!(writes.contains(&(0x1d00 + 0x58, 3 * 22 * 256 / 4)));
+        assert!(writes.contains(&(0x3104, 2160 << 16 | 1080)));
+        assert!(writes.contains(&(0x514, 2 << 4)));
+        assert_eq!(writes.last(), Some(&(0x12600 + TIMING_ENGINE, 1)));
+    }
+
+    #[test]
+    fn a_bonded_command_mode_panel_runs_two_control_paths_started_together() {
+        let mdp = msm8996();
+        let output = Output {
+            interface: DSI_INTERFACE,
+            bonded: Some(SECOND_DSI_INTERFACE),
+            command_mode: true,
+        };
+        let scanout = mdp
+            .light(output, &timing(1440, 300_000), 0x9000_0000, 5760)
+            .unwrap();
+        assert!(scanout.bonded && scanout.command_mode);
+        let writes = mdp.regs.writes();
+        assert!(writes.contains(&(0x1000, 1 << 9)));
+        assert!(writes.contains(&(0x1204, 1 << 12)));
+        assert!(writes.contains(&(0x1014, 2 << 4 | COMMAND_MODE)));
+        assert!(writes.contains(&(0x1214, 3 << 4 | COMMAND_MODE)));
+        assert!(writes.contains(&(
+            SPLIT_DISPLAY_UPPER,
+            INTERFACE_2_SOFTWARE_TRIGGER | SMART_PANEL
+        )));
+        assert!(writes.contains(&(SPLIT_DISPLAY, 1)));
+        assert!(writes.contains(&(0x70000 + TEAR_CHECK, 1)));
+        assert!(writes.contains(&(0x70800 + TEAR_CHECK, 1)));
+        assert!(writes.contains(&(0x45000, 0)));
+        assert!(writes.contains(&(0x1218, 1 << 4 | 1 << 7 | 1 << 17 | 1 << 29)));
+        assert_eq!(writes.last(), Some(&(0x101c, 1)));
+        mdp.flip(scanout, 0x9100_0000);
+        assert_eq!(mdp.regs.writes().last(), Some(&(0x101c, 1)));
+        assert!(
+            !mdp.regs
+                .writes()
+                .contains(&(mdp.interface_base(1) + TIMING_ENGINE, 1))
+        );
     }
 }

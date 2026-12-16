@@ -52,6 +52,13 @@ ADV7533's HDMI mode) were learned the same way from Linux's `dsi/phy/dsi_phy_14n
 `dsi_phy_28nm.c` and `dsi_phy.c` with `dsi_phy_14nm.xml`, `drivers/clk/qcom/mmcc-msm8996.c`,
 and `drivers/gpu/drm/bridge/adv7511/adv7511_drv.c`, `adv7511.h` and `adv7533.c`. The PLL's
 loop values and the lanes' strengths are the hardware's register values.
+The MDP5's narrow layout, its command mode and bonded DSI (#234: `qualcomm_mdp5.rs`, the
+MSM8974 and DSI 1 clocks in `qualcomm_mmcc.rs`, the vsync clocks and the 28 nm PHY's partner
+clock in `qualcomm_dsi.rs`, `Mdp5Dsi` in `qualcomm_display.rs`) were learned the same way from
+Linux's `disp/mdp5/mdp5_cfg.c`, `mdp5_ctl.c`, `mdp5_cmd_encoder.c` and `mdp5_smp.c` (v6.12),
+`mdp5_encoder.c`, `mdp5_cmd_encoder.c` and `mdp5_ctl.c` as of v5.4 (split display and control
+path pairing), the register description `registers/display/mdp5.xml`, `dsi/phy/dsi_phy_28nm.c`,
+and `drivers/clk/qcom/mmcc-msm8974.c`, `mmcc-msm8996.c` and `gcc-msm8916.c`.
 The MSM8916's DSI path (#224): the DSI host and 28 nm PHY (`qualcomm_dsi.rs`), the MDP5's
 shared-memory allocation, the QUP I2C controller (`../i2c/qup.rs`) and the ADV7533 bridge
 (`adv7533.rs`) were learned the same way from Linux's `disp/mdp5/mdp5_smp.c`, `dsi/dsi_host.c`,

@@ -40,7 +40,9 @@ use eggos_drivers::gpu::inno_dsi_dphy::InnoDsiDphy;
 use eggos_drivers::gpu::mipi_dsi;
 use eggos_drivers::gpu::panel;
 use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
-use eggos_drivers::gpu::qualcomm_display::{DsiSink, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi};
+use eggos_drivers::gpu::qualcomm_display::{
+    DsiSink, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi, SecondDsi,
+};
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
@@ -599,6 +601,20 @@ fn mdp5_dsi_phy(
             },
         });
     }
+    if phy_node.is_compatible(qualcomm_dsi::HPM_PHY_COMPATIBLE) {
+        let [pll, phy, regulator] = node_entries::<3>(probe, phy_node)?;
+        return Some(Mdp5DsiPhy::TwentyEightHighPerformance {
+            phy: Dsi28nmPhy {
+                phy,
+                pll,
+                regulator,
+                high_performance: true,
+            },
+            clocks: Mmcc {
+                regs: mapped_node(probe, blob, qualcomm_mmcc::MSM8974_COMPATIBLE)?,
+            },
+        });
+    }
     if !phy_node.is_compatible(qualcomm_dsi::PHY_COMPATIBLE) {
         return None;
     }
@@ -642,6 +658,7 @@ fn mdp5_dsi_sink(
     let lanes = known.map_or(panel::dsi_lanes(tree, host), |panel| panel.lanes);
     let sink = DsiSink::Panel {
         timing,
+        command_mode: known.is_some_and(|panel| panel.command_mode),
         steps: known.map_or(&mipi_dsi::WAKE[..], |panel| panel.steps),
         enable: panel_line(probe, tree, panel, b"enable-gpios"),
         reset: panel_line(probe, tree, panel, b"reset-gpios"),
@@ -661,13 +678,42 @@ fn mdp5_dsi(probe: &mut dyn Probe) -> Option<Mdp5Dsi<Mmio>> {
     let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
     let phy = mdp5_dsi_phy(probe, blob, phy_node)?;
     let (sink, lanes) = mdp5_dsi_sink(probe, &tree, host)?;
+    let second = match tree.property(host, DUAL_DSI).is_some() {
+        true => Some(second_dsi(probe, blob, &tree, host)?),
+        false => None,
+    };
     Some(Mdp5Dsi {
         host: DsiHost {
             regs: map_entry(probe, host_node, 0)?,
         },
         phy,
+        second,
         lanes,
         sink,
+    })
+}
+
+const DUAL_DSI: &[u8] = b"qcom,dual-dsi-mode";
+
+fn second_dsi(
+    probe: &mut dyn Probe,
+    blob: &'static [u8],
+    tree: &fdt::Fdt<'_>,
+    first: usize,
+) -> Option<SecondDsi<Mmio>> {
+    let (host, host_node) = tree.nodes().map_while(Result::ok).enumerate().find(|(ordinal, node)| {
+        *ordinal != first
+            && node.enabled
+            && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+            && tree.property(*ordinal, DUAL_DSI).is_some()
+    })?;
+    let phy_ordinal = device_tree::follow(tree, host, b"phys")?;
+    let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
+    Some(SecondDsi {
+        host: DsiHost {
+            regs: map_entry(probe, host_node, 0)?,
+        },
+        phy: mdp5_dsi_phy(probe, blob, phy_node)?,
     })
 }
 
@@ -724,13 +770,23 @@ fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
         .device_tree()
         .and_then(|tree| mapped_node(probe, tree, qualcomm_mmcc::COMPATIBLE))
         .map(|regs| Mmcc { regs });
-    if let Some(mmcc) = mmcc.as_ref() {
-        let mut deadline = probe.deadline(MODE_SET_MS);
-        if !mmcc.power_up_display(&mut || deadline.keep_waiting()) {
-            return Err(ProbeError::Refused(
-                "the display's power domain did not come up",
-            ));
-        }
+    let msm8974_mmcc = match mmcc {
+        Some(_) => None,
+        None => probe
+            .device_tree()
+            .and_then(|tree| mapped_node(probe, tree, qualcomm_mmcc::MSM8974_COMPATIBLE))
+            .map(|regs| Mmcc { regs }),
+    };
+    let mut deadline = probe.deadline(MODE_SET_MS);
+    let powered = match (&mmcc, &msm8974_mmcc) {
+        (Some(mmcc), _) => mmcc.power_up_display(&mut || deadline.keep_waiting()),
+        (None, Some(mmcc)) => mmcc.power_up_msm8974_display(&mut || deadline.keep_waiting()),
+        (None, None) => true,
+    };
+    if !powered {
+        return Err(ProbeError::Refused(
+            "the display's power domain did not come up",
+        ));
     }
     let mdp = Mdp5::new(registers(probe, id)?)
         .ok_or(ProbeError::Refused("the display processor is not an MDP5"))?;

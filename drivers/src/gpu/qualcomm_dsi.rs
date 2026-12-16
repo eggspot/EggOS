@@ -154,6 +154,8 @@ const ROOT_CONFIGURATION: usize = 0x4;
 const ROOT_UPDATE: u32 = 1 << 0;
 const FROM_DSI_PLL: u32 = 1 << 8;
 const ESCAPE_FROM_CRYSTAL: u32 = 0;
+const VSYNC_ROOT: usize = 0x4d02c;
+const VSYNC_BRANCH: usize = 0x4d090;
 const BRANCHES: [usize; 7] = [
     0x4d07c, 0x4d080, 0x4d088, 0x4d090, 0x4d094, 0x4d084, 0x4d098,
 ];
@@ -730,6 +732,13 @@ impl<R: RegisterIo> Dsi28nmPhy<R> {
         let test = self.phy.read32(GLOBAL_TEST);
         self.phy.write32(GLOBAL_TEST, test | HIGH_SPEED_BIT_CLOCK);
     }
+
+    /// Clocks the lanes from the partner PHY's PLL rather than its own, as the second PHY of a
+    /// panel bonded to both DSI hosts does once enabled.
+    pub fn use_partner_clock(&self) {
+        let test = self.phy.read32(GLOBAL_TEST);
+        self.phy.write32(GLOBAL_TEST, test & !HIGH_SPEED_BIT_CLOCK);
+    }
 }
 
 /// The MSM8916's global clock controller, through its registers in `regs`.
@@ -750,6 +759,24 @@ impl<R: RegisterIo> Msm8916DisplayClocks<R> {
         self.regs.write32(root, command | ROOT_UPDATE);
         loop {
             if self.regs.read32(root) & ROOT_UPDATE == 0 {
+                return true;
+            }
+            if !keep_waiting() {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Runs the 19.2 MHz vsync clock that paces a command-mode panel's tear check.
+    pub fn start_vsync(&self, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        if !self.root(VSYNC_ROOT, ESCAPE_FROM_CRYSTAL, keep_waiting) {
+            return false;
+        }
+        let value = self.regs.read32(VSYNC_BRANCH);
+        self.regs.write32(VSYNC_BRANCH, value | BRANCH_ENABLED);
+        loop {
+            if self.regs.read32(VSYNC_BRANCH) & CLOCK_OFF == 0 {
                 return true;
             }
             if !keep_waiting() {

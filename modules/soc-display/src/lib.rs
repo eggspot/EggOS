@@ -32,7 +32,9 @@ use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::dsi_panels;
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::adv7533;
-use eggos_drivers::gpu::qualcomm_display::{DsiSink, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi};
+use eggos_drivers::gpu::qualcomm_display::{
+    DsiSink, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi, SecondDsi,
+};
 use eggos_drivers::gpu::qualcomm_dsi::{
     self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks,
 };
@@ -836,14 +838,21 @@ fn mapped_entries<const N: usize>(
 }
 
 fn powered_clocks(calls: &ProbeCalls) -> Result<Option<Mmcc<Mmio>>, &'static str> {
-    let Some(regs) = device_tree(calls).and_then(|tree| {
-        mapped_node(calls, tree, qualcomm_mmcc::COMPATIBLE)
-    }) else {
+    let tree = device_tree(calls);
+    if let Some(regs) = tree.and_then(|tree| mapped_node(calls, tree, qualcomm_mmcc::COMPATIBLE)) {
+        let mmcc = Mmcc { regs };
+        return match mmcc.power_up_display(&mut waiting(MODE_SET_MS)) {
+            true => Ok(Some(mmcc)),
+            false => Err("the display's power domain did not come up"),
+        };
+    }
+    let Some(regs) =
+        tree.and_then(|tree| mapped_node(calls, tree, qualcomm_mmcc::MSM8974_COMPATIBLE))
+    else {
         return Ok(None);
     };
-    let mmcc = Mmcc { regs };
-    match mmcc.power_up_display(&mut waiting(MODE_SET_MS)) {
-        true => Ok(Some(mmcc)),
+    match (Mmcc { regs }).power_up_msm8974_display(&mut waiting(MODE_SET_MS)) {
+        true => Ok(None),
         false => Err("the display's power domain did not come up"),
     }
 }
@@ -885,6 +894,20 @@ fn mdp5_dsi_phy(
             phy: Dsi14nmPhy { phy, lanes, pll },
             clocks: Mmcc {
                 regs: mapped_node(calls, blob, qualcomm_mmcc::COMPATIBLE)?,
+            },
+        });
+    }
+    if phy_node.is_compatible(qualcomm_dsi::HPM_PHY_COMPATIBLE) {
+        let [pll, phy, regulator] = node_entries::<3>(calls, phy_node)?;
+        return Some(Mdp5DsiPhy::TwentyEightHighPerformance {
+            phy: Dsi28nmPhy {
+                phy,
+                pll,
+                regulator,
+                high_performance: true,
+            },
+            clocks: Mmcc {
+                regs: mapped_node(calls, blob, qualcomm_mmcc::MSM8974_COMPATIBLE)?,
             },
         });
     }
@@ -931,11 +954,36 @@ fn mdp5_dsi_sink(
     let lanes = known.map_or(panel::dsi_lanes(tree, host), |panel| panel.lanes);
     let sink = DsiSink::Panel {
         timing,
+        command_mode: known.is_some_and(|panel| panel.command_mode),
         steps: known.map_or(&mipi_dsi::WAKE[..], |panel| panel.steps),
         enable: panel_line(calls, tree, panel, b"enable-gpios"),
         reset: panel_line(calls, tree, panel, b"reset-gpios"),
     };
     Some((sink, lanes as u8))
+}
+
+const DUAL_DSI: &[u8] = b"qcom,dual-dsi-mode";
+
+fn second_dsi(
+    calls: &ProbeCalls,
+    blob: &'static [u8],
+    tree: &fdt::Fdt<'_>,
+    first: usize,
+) -> Option<SecondDsi<Mmio>> {
+    let (host, host_node) = tree.nodes().map_while(Result::ok).enumerate().find(|(ordinal, node)| {
+        *ordinal != first
+            && node.enabled
+            && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+            && tree.property(*ordinal, DUAL_DSI).is_some()
+    })?;
+    let phy_ordinal = device_tree::follow(tree, host, b"phys")?;
+    let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
+    Some(SecondDsi {
+        host: DsiHost {
+            regs: map_entry(calls, host_node, 0)?,
+        },
+        phy: mdp5_dsi_phy(calls, blob, phy_node)?,
+    })
 }
 
 fn mdp5_dsi_screen(host: &Host, calls: &ProbeCalls, mdp: &Mdp5<Mmio>) -> Option<Mdp5Screen> {
@@ -953,11 +1001,16 @@ fn mdp5_dsi_screen(host: &Host, calls: &ProbeCalls, mdp: &Mdp5<Mmio>) -> Option<
     let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
     let phy = mdp5_dsi_phy(calls, blob, phy_node)?;
     let (sink, lanes) = mdp5_dsi_sink(calls, &tree, host_ordinal)?;
+    let second = match tree.property(host_ordinal, DUAL_DSI).is_some() {
+        true => Some(second_dsi(calls, blob, &tree, host_ordinal)?),
+        false => None,
+    };
     let mut output = Mdp5Dsi {
         host: DsiHost {
             regs: map_entry(calls, host_node, 0)?,
         },
         phy,
+        second,
         lanes,
         sink,
     };
