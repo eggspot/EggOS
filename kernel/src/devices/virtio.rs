@@ -532,20 +532,25 @@ pub use gpu::GPU_DRIVER;
 #[cfg(any(test, feature = "virtio-gpu"))]
 mod gpu {
     use super::*;
+    use crate::display::hot_plug::Connector;
     use crate::display::{Mode, Rect, Scanout};
     use crate::rendering::{Renderer, ThreeDCommand};
+    use crate::sync::{SleepLock, Sleeping};
+    use alloc::sync::Arc;
     use eggos_drivers::virtio::gpu::{
         CURSOR_BYTES, CURSOR_SIDE, FALLBACK_MODE, MEMORY_BYTES, Released, THREE_D_BYTES, VirtioGpu,
     };
 
     type Gpu = VirtioGpu<AnyTransport, DmaRegion>;
+    type SharedGpu = Arc<SleepLock<Gpu>>;
 
     const _: () = assert!(CURSOR_SIDE == eggos_drivers::desktop::CURSOR_SIDE);
 
     const ANSWER_TIMEOUT_MS: u64 = 1000;
 
     /// The polled virtio GPU (virtio 1.2, 5.7), 2D: one framebuffer on scanout 0, installed as
-    /// the kernel's display ([`crate::display`]), and the cursor, which draws the desktop's
+    /// the kernel's display ([`crate::display`]), each further scanout a screen of its own once
+    /// a monitor is on it (#236), and the cursor, which draws the desktop's
     /// pointer when the device has a cursor queue (D186). A device that takes 3D commands
     /// also serves the rendering contexts ([`crate::rendering`], D415).
     pub static GPU_DRIVER: DriverDescriptor = DriverDescriptor {
@@ -556,7 +561,7 @@ mod gpu {
     };
 
     struct GpuScanout {
-        gpu: Gpu,
+        gpu: SharedGpu,
         mode: Mode,
         cursor: bool,
         events: Option<&'static DeviceEvents>,
@@ -566,23 +571,30 @@ mod gpu {
 
     impl Renderer for GpuScanout {
         fn capset_count(&self) -> u32 {
-            self.gpu.capset_count()
+            self.gpu.lock().capset_count()
         }
 
         fn takes_context_init(&self) -> bool {
-            self.gpu.takes_context_init()
+            self.gpu.lock().takes_context_init()
         }
 
         fn takes_blobs(&self) -> bool {
-            self.gpu.takes_blobs()
+            self.gpu.lock().takes_blobs()
         }
 
         fn free_stream(&mut self) -> Option<usize> {
-            self.gpu.free_stream()
+            self.gpu.lock().free_stream()
         }
 
         fn stream(&mut self, slot: usize) -> &mut [u8] {
-            self.gpu.stream(slot).unwrap_or_default()
+            let mut gpu = self.gpu.lock();
+            let Some(stream) = gpu.stream(slot) else {
+                return &mut [];
+            };
+            let (start, length) = (stream.as_mut_ptr(), stream.len());
+            drop(gpu);
+            // SAFETY: the slot stays attached while the scanout lives; only `&mut self` writes it.
+            unsafe { core::slice::from_raw_parts_mut(start, length) }
         }
 
         fn start_stream(
@@ -593,16 +605,17 @@ mod gpu {
             ring: Option<u8>,
         ) -> Result<u64, &'static str> {
             self.gpu
+                .lock()
                 .start_stream(slot, context, length, ring)
                 .map_err(virtio::Error::description)
         }
 
         fn oldest_stream(&mut self) -> Option<u64> {
-            self.gpu.oldest_stream()
+            self.gpu.lock().oldest_stream()
         }
 
         fn abandon_streams(&mut self) {
-            self.gpu.abandon_streams();
+            self.gpu.lock().abandon_streams();
         }
 
         fn events(&self) -> Option<&'static DeviceEvents> {
@@ -615,8 +628,8 @@ mod gpu {
             answer: &mut [u8],
             deadline: &mut Deadline,
         ) -> Result<usize, &'static str> {
-            let data = self
-                .gpu
+            let mut gpu = self.gpu.lock();
+            let data = gpu
                 .run_three_d(command, &mut || deadline.keep_waiting())
                 .map_err(virtio::Error::description)?;
             let copied = data.len().min(answer.len());
@@ -629,7 +642,7 @@ mod gpu {
 
     impl Scanout for GpuScanout {
         fn shown_scanouts(&self) -> u16 {
-            1 | self.gpu.mirrored_scanouts()
+            1 | self.gpu.lock().mirrored_scanouts()
         }
 
         fn mode(&self) -> Mode {
@@ -637,7 +650,14 @@ mod gpu {
         }
 
         fn pixels(&mut self) -> &mut [u32] {
-            self.gpu.pixels().unwrap_or_default()
+            let mut gpu = self.gpu.lock();
+            let Some(pixels) = gpu.pixels() else {
+                return &mut [];
+            };
+            let (start, length) = (pixels.as_mut_ptr(), pixels.len());
+            drop(gpu);
+            // SAFETY: only this scanout's `change_mode` (`&mut self`) replaces the framebuffer.
+            unsafe { core::slice::from_raw_parts_mut(start, length) }
         }
 
         fn flush(
@@ -646,6 +666,7 @@ mod gpu {
             deadline: &mut Deadline,
         ) -> Result<usize, &'static str> {
             self.gpu
+                .lock()
                 .flush(rects, &mut || deadline.keep_waiting())
                 .map_err(virtio::Error::description)
         }
@@ -655,7 +676,12 @@ mod gpu {
         }
 
         fn pointer_image(&mut self) -> Option<&mut [u32]> {
-            self.gpu.cursor_pixels()
+            let mut gpu = self.gpu.lock();
+            let image = gpu.cursor_pixels()?;
+            let (start, length) = (image.as_mut_ptr(), image.len());
+            drop(gpu);
+            // SAFETY: the cursor image stays attached for the scanout's life; `&mut self` owns it.
+            Some(unsafe { core::slice::from_raw_parts_mut(start, length) })
         }
 
         fn show_pointer(
@@ -665,6 +691,7 @@ mod gpu {
             deadline: &mut Deadline,
         ) -> Result<(), &'static str> {
             self.gpu
+                .lock()
                 .show_cursor(hotspot, at, &mut || deadline.keep_waiting())
                 .map_err(virtio::Error::description)
         }
@@ -675,12 +702,14 @@ mod gpu {
             deadline: &mut Deadline,
         ) -> Result<(), &'static str> {
             self.gpu
+                .lock()
                 .move_cursor(at, &mut || deadline.keep_waiting())
                 .map_err(virtio::Error::description)
         }
 
         fn hide_pointer(&mut self, deadline: &mut Deadline) -> Result<(), &'static str> {
             self.gpu
+                .lock()
                 .hide_cursor(&mut || deadline.keep_waiting())
                 .map_err(virtio::Error::description)
         }
@@ -695,16 +724,20 @@ mod gpu {
 
         fn start_flush(&mut self, rects: &[Rect]) -> Result<usize, &'static str> {
             self.gpu
+                .lock()
                 .start_flush(rects)
                 .map_err(virtio::Error::description)
         }
 
         fn finish_flush(&mut self) -> Result<Option<usize>, &'static str> {
-            self.gpu.finish_flush().map_err(virtio::Error::description)
+            self.gpu
+                .lock()
+                .finish_flush()
+                .map_err(virtio::Error::description)
         }
 
         fn abandon_flush(&mut self) {
-            self.gpu.abandon_flush();
+            self.gpu.lock().abandon_flush();
         }
 
         fn renderer(&mut self) -> Option<&mut dyn Renderer> {
@@ -715,14 +748,13 @@ mod gpu {
         }
 
         fn preferred_mode(&mut self, deadline: &mut Deadline) -> Option<Mode> {
-            if !self.gpu.display_event_pending() {
-                return Some(self.gpu.display_mode());
+            let mut gpu = self.gpu.lock();
+            if !gpu.display_event_pending() {
+                return Some(gpu.display_mode());
             }
-            self.gpu.clear_display_event();
-            let _ = self.gpu.follow_scanouts(&mut || deadline.keep_waiting());
-            self.gpu
-                .preferred_mode(&mut || deadline.keep_waiting())
-                .ok()
+            gpu.clear_display_event();
+            let _ = gpu.follow_scanouts(&mut || deadline.keep_waiting());
+            gpu.preferred_mode(&mut || deadline.keep_waiting()).ok()
         }
 
         fn change_mode(&mut self, mode: Mode, deadline: &mut Deadline) -> Result<(), &'static str> {
@@ -736,10 +768,11 @@ mod gpu {
                     DmaRegion::allocate(mode.bytes()).map_err(|_| "no memory for the framebuffer")?
                 }
             };
-            match self
+            let replaced = self
                 .gpu
-                .replace_framebuffer(framebuffer, mode, &mut || deadline.keep_waiting())
-            {
+                .lock()
+                .replace_framebuffer(framebuffer, mode, &mut || deadline.keep_waiting());
+            match replaced {
                 Ok(old) => {
                     match old.is_mapped() {
                         true => self.spare = Some(old),
@@ -807,6 +840,7 @@ mod gpu {
                 gpu.interrupt_on_cursor_answers();
                 &GPU_EVENTS
             });
+        let shared: SharedGpu = Arc::new(SleepLock::new(gpu, Sleeping::spinning()));
         let installed = |gpu, mode| GpuScanout {
             gpu,
             mode,
@@ -816,23 +850,140 @@ mod gpu {
             spare: None,
         };
         let refused = match shown {
-            Ok(mode) => match crate::display::install(installed(gpu, mode)) {
+            Ok(mode) => match crate::display::install(installed(shared.clone(), mode)) {
                 Ok(()) => {
                     if three_d {
                         crate::rendering::set_present();
                     }
+                    register_scanout_connectors(&shared, probe.deadline(0));
                     return Ok(());
                 }
-                Err(scanout) => (scanout.gpu, "a display is already in use"),
+                Err(scanout) => {
+                    drop(scanout);
+                    (unshared(shared), "a display is already in use")
+                }
             },
-            Err(reason) => (gpu, reason),
+            Err(reason) => (unshared(shared), reason),
         };
-        release(
-            refused.0,
-            &node.identity,
-            &mut probe.deadline(ANSWER_TIMEOUT_MS),
-        );
+        if let Some(gpu) = refused.0 {
+            release(gpu, &node.identity, &mut probe.deadline(ANSWER_TIMEOUT_MS));
+        }
         Err(ProbeError::Refused(refused.1))
+    }
+
+    fn unshared(shared: SharedGpu) -> Option<Gpu> {
+        Arc::try_unwrap(shared).ok().map(SleepLock::into_inner)
+    }
+
+    struct ExtendedScanout {
+        gpu: SharedGpu,
+        index: usize,
+        mode: Mode,
+    }
+
+    impl Scanout for ExtendedScanout {
+        fn mode(&self) -> Mode {
+            self.mode
+        }
+
+        fn pixels(&mut self) -> &mut [u32] {
+            let mut gpu = self.gpu.lock();
+            let Some(pixels) = gpu.extended_pixels(self.index) else {
+                return &mut [];
+            };
+            let (start, length) = (pixels.as_mut_ptr(), pixels.len());
+            drop(gpu);
+            // SAFETY: the framebuffer stays attached until this scanout is given back.
+            unsafe { core::slice::from_raw_parts_mut(start, length) }
+        }
+
+        fn flush(
+            &mut self,
+            rects: &[Rect],
+            deadline: &mut Deadline,
+        ) -> Result<usize, &'static str> {
+            self.gpu
+                .lock()
+                .flush_extended(self.index, rects, &mut || deadline.keep_waiting())
+                .map_err(virtio::Error::description)
+        }
+    }
+
+    struct ScanoutConnector {
+        gpu: SharedGpu,
+        index: usize,
+        template: Deadline,
+    }
+
+    impl ScanoutConnector {
+        fn monitor_mode(&mut self) -> Option<Mode> {
+            let mut deadline = self.template.again_after(ANSWER_TIMEOUT_MS);
+            let modes = self
+                .gpu
+                .lock()
+                .scanout_modes(&mut || deadline.keep_waiting())
+                .ok()?;
+            modes.get(self.index).copied().flatten()
+        }
+    }
+
+    impl Connector for ScanoutConnector {
+        fn name(&self) -> alloc::string::String {
+            alloc::format!("Virtual {}", self.index + 1)
+        }
+
+        fn sink_present(&mut self) -> bool {
+            self.monitor_mode().is_some()
+        }
+
+        fn light(&mut self) -> Option<alloc::boxed::Box<dyn Scanout>> {
+            let mode = self.monitor_mode()?;
+            let framebuffer = DmaRegion::allocate(mode.bytes()).ok()?;
+            let mut deadline = self.template.again_after(ANSWER_TIMEOUT_MS);
+            let extended = self
+                .gpu
+                .lock()
+                .extend(self.index, framebuffer, mode, &mut || {
+                    deadline.keep_waiting()
+                });
+            if let Err((_, framebuffer)) = extended {
+                if let Some(framebuffer) = framebuffer {
+                    // SAFETY: `extend` hands it back only when the device never had it.
+                    unsafe { framebuffer.free() };
+                }
+                return None;
+            }
+            Some(alloc::boxed::Box::new(ExtendedScanout {
+                gpu: self.gpu.clone(),
+                index: self.index,
+                mode,
+            }))
+        }
+
+        fn dark(&mut self, scanout: alloc::boxed::Box<dyn Scanout>) {
+            drop(scanout);
+            let mut deadline = self.template.again_after(ANSWER_TIMEOUT_MS);
+            let retracted = self
+                .gpu
+                .lock()
+                .retract(self.index, &mut || deadline.keep_waiting());
+            if let Ok(Some(framebuffer)) = retracted {
+                // SAFETY: `retract` hands it back once the device destroyed its resource.
+                unsafe { framebuffer.free() };
+            }
+        }
+    }
+
+    fn register_scanout_connectors(gpu: &SharedGpu, template: Deadline) {
+        let count = gpu.lock().scanout_count();
+        for index in 1..count {
+            let connector = ScanoutConnector {
+                gpu: gpu.clone(),
+                index,
+                template,
+            };
+            crate::display::hot_plug::register(alloc::boxed::Box::new(connector), None);
+        }
     }
 
     fn attach_framebuffer(

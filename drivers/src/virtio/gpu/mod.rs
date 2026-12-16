@@ -13,6 +13,10 @@
 //! answer. Contexts' command streams go through [`STREAM_SLOTS`] slots of their own, posted
 //! with [`VirtioGpu::start_stream`] and answered in any order, so several are in flight while
 //! the display keeps flushing (D460): answers are told apart by their chain's head.
+//!
+//! A scanout besides scanout 0 either mirrors scanout 0's resource or, extended (#236), shows
+//! a resource and framebuffer of its own, flushed on its own: a screen of the desktop beside
+//! the first.
 
 use super::queue::{Buffer, SplitQueue};
 use super::{Error, ResetDone, Transport, device_type};
@@ -65,6 +69,7 @@ const CONFIG_EVENTS_READ_OFFSET: usize = 0;
 const CONFIG_EVENTS_CLEAR_OFFSET: usize = 4;
 const EVENT_DISPLAY: u32 = 1;
 const SCANOUT_ID: u32 = 0;
+const EXTENDED_RESOURCE_BASE: u32 = 16;
 const CONFIG_NUM_SCANOUTS_OFFSET: usize = 8;
 const CONFIG_NUM_CAPSETS_OFFSET: usize = 12;
 const THREE_D_REQUEST: usize = 0;
@@ -179,6 +184,7 @@ pub struct VirtioGpu<T: Transport, M: DmaMemory> {
     posted_streams: [Option<PostedStream>; STREAM_SLOTS],
     refused_streams: u64,
     mirrored: u16,
+    extended: [Option<Scanout<M>>; MAX_SCANOUTS],
 }
 
 /// The most scanouts a virtio GPU has (virtio 1.2, 5.7.4: `VIRTIO_GPU_MAX_SCANOUTS`).
@@ -281,6 +287,7 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
             posted_streams: [None; STREAM_SLOTS],
             refused_streams: 0,
             mirrored: 0,
+            extended: [const { None }; MAX_SCANOUTS],
         };
         match gpu.query_display(keep_waiting) {
             Ok(mode) => {
@@ -491,6 +498,11 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
         Ok(modes)
     }
 
+    /// How many scanouts the device has.
+    pub fn scanout_count(&self) -> usize {
+        (self.transport.read_config32(CONFIG_NUM_SCANOUTS_OFFSET) as usize).min(MAX_SCANOUTS)
+    }
+
     /// The scanouts besides scanout 0 that show its framebuffer, a bit each.
     pub fn mirrored_scanouts(&self) -> u16 {
         self.mirrored
@@ -508,6 +520,9 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
         let modes = self.scanout_modes(keep_waiting)?;
         for (index, scanout_mode) in modes.iter().enumerate().skip(1) {
             let bit = 1u16 << index;
+            if self.extended[index].is_some() {
+                continue;
+            }
             match (scanout_mode.is_some(), self.mirrored & bit != 0) {
                 (true, false) => {
                     self.set_scanout(index as u32, resource, mode, keep_waiting)?;
@@ -521,6 +536,120 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
             }
         }
         Ok(self.mirrored)
+    }
+
+    /// Shows `framebuffer` ([`Mode::bytes`] of `mode` or more) on scanout `index` (1 or more)
+    /// as a screen of its own, a resource of its own in [`FORMAT_B8G8R8X8_UNORM`], in place of
+    /// mirroring scanout 0 (#236). Refused with the framebuffer handed back when the scanout is
+    /// 0, out of range or already extended, or the mode or memory does not fit; once the device
+    /// was given the memory it stays with the driver, as in [`Self::attach_framebuffer`].
+    pub fn extend(
+        &mut self,
+        index: usize,
+        framebuffer: M,
+        mode: Mode,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), (Error, Option<M>)> {
+        if self.unanswered {
+            return Err((Error::TimedOut, Some(framebuffer)));
+        }
+        if index == 0 || index >= MAX_SCANOUTS || self.extended[index].is_some() {
+            return Err((Error::ScanoutInUse, Some(framebuffer)));
+        }
+        if u32::try_from(mode.bytes()).is_err() || mode.rect().is_empty() {
+            return Err((Error::UnsupportedMode, Some(framebuffer)));
+        }
+        if framebuffer.len() < mode.bytes() {
+            return Err((Error::MemoryTooSmall, Some(framebuffer)));
+        }
+        let resource = EXTENDED_RESOURCE_BASE + index as u32;
+        let request = self.header(0, command::RESOURCE_CREATE_2D);
+        self.put32(request + 24, resource);
+        self.put32(request + 28, FORMAT_B8G8R8X8_UNORM);
+        self.put32(request + 32, mode.width);
+        self.put32(request + 36, mode.height);
+        if let Err(error) = self.run(1, CREATE_2D_BYTES, keep_waiting) {
+            return Err((error, Some(framebuffer)));
+        }
+        let request = self.header(0, command::RESOURCE_ATTACH_BACKING);
+        self.put32(request + 24, resource);
+        let Some(attach_bytes) = self.put_backing(request, &framebuffer) else {
+            return Err((Error::MemoryTooSmall, Some(framebuffer)));
+        };
+        self.extended[index] = Some(Scanout {
+            framebuffer,
+            mode,
+            shown: false,
+            resource,
+        });
+        self.run(1, attach_bytes, keep_waiting)
+            .map_err(|error| (error, None))?;
+        self.set_scanout(index as u32, resource, mode, keep_waiting)
+            .map_err(|error| (error, None))?;
+        self.mirrored &= !(1 << index);
+        if let Some(scanout) = self.extended[index].as_mut() {
+            scanout.shown = true;
+        }
+        Ok(())
+    }
+
+    /// The pixels of extended scanout `index`, as [`Self::pixels`] gives scanout 0's.
+    pub fn extended_pixels(&mut self, index: usize) -> Option<&mut [u32]> {
+        let scanout = self
+            .extended
+            .get_mut(index)?
+            .as_mut()
+            .filter(|scanout| scanout.shown)?;
+        let pixels = scanout.mode.bytes() / BYTES_PER_PIXEL as usize;
+        // SAFETY: as in `pixels`: page-aligned, `mode.bytes()` long, read by the device in flushes.
+        Some(unsafe {
+            core::slice::from_raw_parts_mut(scanout.framebuffer.as_mut_ptr().cast::<u32>(), pixels)
+        })
+    }
+
+    /// Shows the pixels inside `rects` of extended scanout `index`, as [`Self::flush`] does
+    /// scanout 0's.
+    pub fn flush_extended(
+        &mut self,
+        index: usize,
+        rects: &[Rect],
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, Error> {
+        let (resource, mode) = self
+            .extended
+            .get(index)
+            .and_then(Option::as_ref)
+            .filter(|scanout| scanout.shown)
+            .map(|scanout| (scanout.resource, scanout.mode))
+            .ok_or(Error::NoScanout)?;
+        self.send_rects(resource, mode, rects, keep_waiting)
+    }
+
+    /// Stops extending onto scanout `index` and gives its framebuffer back once the device let
+    /// go of it: for a monitor that was unplugged.
+    pub fn retract(
+        &mut self,
+        index: usize,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<M>, Error> {
+        let Some(resource) = self
+            .extended
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|scanout| scanout.resource)
+        else {
+            return Ok(None);
+        };
+        self.set_scanout(index as u32, 0, Mode::new(0, 0), keep_waiting)?;
+        let request = self.header(0, command::RESOURCE_DETACH_BACKING);
+        self.put32(request + 24, resource);
+        self.run(1, RESOURCE_ONLY_BYTES, keep_waiting)?;
+        let request = self.header(0, command::RESOURCE_UNREF);
+        self.put32(request + 24, resource);
+        self.run(1, RESOURCE_ONLY_BYTES, keep_waiting)?;
+        Ok(self.extended[index]
+            .take()
+            .map(|scanout| scanout.framebuffer))
     }
 
     fn set_scanout(
@@ -863,6 +992,16 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
     ) -> Result<usize, Error> {
         let mode = self.mode().ok_or(Error::NoScanout)?;
         let resource = self.shown().map_or(RESOURCE_ID, |scanout| scanout.resource);
+        self.send_rects(resource, mode, rects, keep_waiting)
+    }
+
+    fn send_rects(
+        &mut self,
+        resource: u32,
+        mode: Mode,
+        rects: &[Rect],
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, Error> {
         let batch = MAX_BATCH.min(usize::from(self.queue.size() / 2));
         let mut shown = 0;
         let mut clipped = rects

@@ -311,6 +311,11 @@ impl<T> SleepLock<T> {
         }
     }
 
+    /// The value, the lock being gone.
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
+    }
+
     /// Waits, asleep, until the lock is free, then holds it until the guard is dropped.
     pub fn lock(&self) -> SleepLockGuard<'_, T> {
         if self
