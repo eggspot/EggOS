@@ -1,7 +1,9 @@
 //! The RK3399's clock and reset unit, as far as its displays need it (#197): the video PLL
 //! (VPLL), set to a screen's pixel clock from the 24 MHz crystal, and each VOP's display clock
 //! taken from it undivided; the HDMI controller's clocks ungated. The RK3568's the same way
-//! through its HDMI PLL (HPLL), in the PMU's CRU. Every CRU register takes a
+//! through its HDMI PLL (HPLL), in the PMU's CRU. The RK3588 clocks a VOP2 port from its first
+//! video PLL (V0PLL) when an HDMI 2.1 link's PHY runs at the link rate, not the pixel rate
+//! (#233); Linux's `clk-rk3588.c` names its places. Every CRU register takes a
 //! write mask in its upper half. Places and fields are from the RK3399 TRM's CRU chapter, read
 //! alongside Linux's `drivers/clk/rockchip/clk-rk3399.c` and `clk-pll.c`.
 
@@ -246,7 +248,11 @@ impl<R: RegisterIo> Rk3568Clocks<R> {
         self.cru.write32(
             CLOCK_SELECT + 4 * RK3568_VOP_DCLK_SELECT[port],
             masked(0, DCLK_DIVIDER_MASK, 0)
-                | masked(RK3568_DCLK_SOURCE_HPLL, DCLK_SOURCE_MASK, RK3568_DCLK_SOURCE_SHIFT),
+                | masked(
+                    RK3568_DCLK_SOURCE_HPLL,
+                    DCLK_SOURCE_MASK,
+                    RK3568_DCLK_SOURCE_SHIFT,
+                ),
         );
         let (gate, bits) = RK3568_VOP_DCLK_GATE;
         self.cru
@@ -257,8 +263,7 @@ impl<R: RegisterIo> Rk3568Clocks<R> {
     /// reference.
     pub fn ungate_dsi_0(&self) {
         for (gate, bit) in RK3568_DSI_0_GATES {
-            self.cru
-                .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
+            self.cru.write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
         }
         let (gate, bit) = RK3568_DSI_0_PHY_REFERENCE_GATE;
         self.pmu_cru
@@ -268,12 +273,10 @@ impl<R: RegisterIo> Rk3568Clocks<R> {
     /// Ungates the HDMI transmitter's register clock and its 24 MHz reference.
     pub fn ungate_hdmi(&self) {
         for (gate, bit) in RK3568_HDMI_GATES {
-            self.cru
-                .write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
+            self.cru.write32(CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
         }
     }
 }
-
 
 /// The device tree `compatible` string of the RK3588's CRU, whose register window holds the
 /// PMU1 CRU too.
@@ -291,6 +294,63 @@ const RK3588_PHY_RESETS: [[(usize, u32); 2]; 2] = [[(72, 14), (72, 12)], [(73, 1
 const RK3588_DCLK_VOP0_SELECT: usize = 112;
 const RK3588_DCLK_SOURCE_SHIFT: u32 = 7;
 const RK3588_DCLK_FROM_HDMI_PHY_0: u32 = 1;
+const RK3588_DCLK_FROM_SOURCE: u32 = 0;
+const RK3588_DCLK_VOP0_SOURCE_SELECT: usize = 111;
+const RK3588_DCLK_SOURCE_FROM_V0PLL: u32 = 2;
+const RK3588_DCLK_SOURCE_DIVIDER_MASK: u32 = 0x7f;
+const RK3588_DCLK_VOP0_SOURCE_GATE: (usize, u32) = (52, 10);
+const RK3588_V0PLL: usize = 0x160;
+const RK3588_PLL_MODE: usize = 0x280;
+const RK3588_V0PLL_MODE_SHIFT: u32 = 4;
+const RK3588_PLL_POWER_DOWN_BIT: u32 = 13;
+const RK3588_PLL_STATUS: usize = 0x18;
+const RK3588_PLL_LOCKED: u32 = 1 << 15;
+const RK3588_PLL_PRE_DIVIDER: u32 = 2;
+const RK3588_VCO_LOWEST_HZ: u64 = 2_250_000_000;
+const RK3588_VCO_HIGHEST_HZ: u64 = 4_500_000_000;
+const RK3588_MOST_POST_SHIFT: u32 = 6;
+const RK3588_FRACTION_ONE: u64 = 1 << 16;
+
+/// An RK3588 PLL's setting: the 24 MHz crystal divided by `pre_divider`, multiplied by
+/// `multiplier` and `fraction`/65536, the oscillator then halved `post_shift` times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rk3588PllSetting {
+    pub pre_divider: u32,
+    pub multiplier: u32,
+    pub fraction: u32,
+    pub post_shift: u32,
+}
+
+impl Rk3588PllSetting {
+    /// The rate it makes, in Hz.
+    pub fn hz(&self) -> u64 {
+        let reference = REFERENCE_HZ / u64::from(self.pre_divider);
+        let whole = reference * u64::from(self.multiplier);
+        let part = reference * u64::from(self.fraction) / RK3588_FRACTION_ONE;
+        (whole + part) >> self.post_shift
+    }
+}
+
+/// The setting that makes `hz` with the oscillator between 2.25 and 4.5 GHz, `None` out of
+/// reach.
+pub fn rk3588_pll_setting(hz: u64) -> Option<Rk3588PllSetting> {
+    if hz == 0 {
+        return None;
+    }
+    let post_shift =
+        (0..=RK3588_MOST_POST_SHIFT).find(|&shift| hz << shift >= RK3588_VCO_LOWEST_HZ)?;
+    let oscillator = hz << post_shift;
+    if oscillator > RK3588_VCO_HIGHEST_HZ {
+        return None;
+    }
+    let reference = REFERENCE_HZ / u64::from(RK3588_PLL_PRE_DIVIDER);
+    Some(Rk3588PllSetting {
+        pre_divider: RK3588_PLL_PRE_DIVIDER,
+        multiplier: (oscillator / reference) as u32,
+        fraction: (oscillator % reference * RK3588_FRACTION_ONE / reference) as u32,
+        post_shift,
+    })
+}
 
 /// Which reset line of an HDMI PHY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +408,57 @@ impl<R: RegisterIo> Rk3588Clocks<R> {
             masked(source, 0x3, RK3588_DCLK_SOURCE_SHIFT),
         );
     }
+
+    /// Sets V0PLL to `setting`, slowed to the crystal while it changes: whether it locked
+    /// before `keep_waiting` gave up.
+    pub fn set_video_pll_0(
+        &self,
+        setting: &Rk3588PllSetting,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let mode = |value: u32| masked(value, 0x3, RK3588_V0PLL_MODE_SHIFT);
+        self.regs.write32(RK3588_PLL_MODE, mode(MODE_SLOW));
+        let control = |index: usize| RK3588_V0PLL + 4 * index;
+        self.regs
+            .write32(control(1), masked(1, 0x1, RK3588_PLL_POWER_DOWN_BIT));
+        self.regs
+            .write32(control(0), masked(setting.multiplier, 0x3ff, 0));
+        self.regs.write32(
+            control(1),
+            masked(setting.pre_divider, 0x3f, 0) | masked(setting.post_shift, 0x7, 6),
+        );
+        self.regs
+            .write32(control(2), masked(setting.fraction, 0xffff, 0));
+        self.regs
+            .write32(control(1), masked(0, 0x1, RK3588_PLL_POWER_DOWN_BIT));
+        let locked = loop {
+            if self.regs.read32(RK3588_V0PLL + RK3588_PLL_STATUS) & RK3588_PLL_LOCKED != 0 {
+                break true;
+            }
+            if !keep_waiting() {
+                break false;
+            }
+            core::hint::spin_loop();
+        };
+        self.regs.write32(RK3588_PLL_MODE, mode(MODE_NORMAL));
+        locked
+    }
+
+    /// Clocks VOP2 port 0 from V0PLL, undivided.
+    pub fn take_display_clock_from_video_pll_0(&self) {
+        self.regs.write32(
+            RK3588_CLOCK_SELECT + 4 * RK3588_DCLK_VOP0_SOURCE_SELECT,
+            masked(RK3588_DCLK_SOURCE_FROM_V0PLL, 0x3, RK3588_DCLK_SOURCE_SHIFT)
+                | masked(0, RK3588_DCLK_SOURCE_DIVIDER_MASK, 0),
+        );
+        let (gate, bit) = RK3588_DCLK_VOP0_SOURCE_GATE;
+        self.regs
+            .write32(RK3588_CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
+        self.regs.write32(
+            RK3588_CLOCK_SELECT + 4 * RK3588_DCLK_VOP0_SELECT,
+            masked(RK3588_DCLK_FROM_SOURCE, 0x3, RK3588_DCLK_SOURCE_SHIFT),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +477,27 @@ mod tests {
         assert!(odd.hz().abs_diff(65_000_000) < 2);
         assert_eq!(pll_setting(0), None);
         assert_eq!(pll_setting(4_000_000_000), None);
+    }
+
+    #[test]
+    fn the_rk3588_video_pll_reaches_a_4k120_display_clock_exactly() {
+        let quarter = rk3588_pll_setting(297_000_000).unwrap();
+        assert_eq!(
+            (quarter.multiplier, quarter.fraction, quarter.post_shift),
+            (198, 0, 3)
+        );
+        assert_eq!(quarter.hz(), 297_000_000);
+        let odd = rk3588_pll_setting(533_250_000).unwrap();
+        assert!(odd.fraction != 0 && odd.hz().abs_diff(533_250_000) < 200);
+        assert_eq!(rk3588_pll_setting(0), None);
+        let regs = FakeRegs::default();
+        regs.script_reads(RK3588_V0PLL + RK3588_PLL_STATUS, &[0, RK3588_PLL_LOCKED]);
+        let clocks = Rk3588Clocks { regs };
+        assert!(clocks.set_video_pll_0(&quarter, &mut || true));
+        let writes = clocks.regs.writes();
+        assert_eq!(writes.first(), Some(&(RK3588_PLL_MODE, 0x3 << 20)));
+        assert_eq!(writes.last(), Some(&(RK3588_PLL_MODE, 0x3 << 20 | 1 << 4)));
+        assert!(writes.contains(&(RK3588_V0PLL, 0x3ff << 16 | 198)));
     }
 
     #[test]

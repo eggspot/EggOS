@@ -62,6 +62,16 @@ were learned the same way from Linux's `include/drm/display/drm_scdc.h`, `drm_sc
 `drivers/gpu/drm/rockchip/dw_hdmi-rockchip.c`, `dw_hdmi_qp-rockchip.c` and
 `rockchip_vop2_reg.c`, and `drivers/clk/rockchip/clk-rk3588.c` and `rst-rk3588.c` (GPL-2.0), and
 the HDMI 2.0 specification's SCDC register map.
+HDMI 2.1 FRL on the RK3588 (#233: the FRL parts of `rockchip_hdptx.rs`, `dw_hdmi_qp.rs`,
+`hdmi_sink.rs`, and the V0PLL, quarter-clock and HDMI 2.1 mode parts of `rockchip_cru.rs`,
+`rockchip_vop2.rs` and `rockchip_display.rs`) was learned the same way from Rockchip's own kernel
+(`github.com/rockchip-linux/kernel`, branch `develop-6.1`):
+`drivers/phy/rockchip/phy-rockchip-samsung-hdptx-hdmi.c`, `drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c` and
+`dw-hdmi-qp.h`, `drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c` and `rockchip_drm_vop2.c`; and
+from Linux's `drivers/clk/rockchip/clk-rk3588.c`, `clk-pll.c`, `rockchip_vop2_reg.c` and
+`drivers/gpu/drm/drm_edid.c` (all GPL-2.0), with the HDMI 2.1 specification's SCDC and HDMI
+Forum block layouts and CTA-861's video format timings. The PHY's FRL register sequences and LC
+PLL settings are the hardware's register values.
 
 ## Rockchip VOP
 

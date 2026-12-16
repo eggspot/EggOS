@@ -499,7 +499,7 @@ extern "C" fn light(context: usize, address: u64) -> bool {
                 vop,
                 timing,
                 (address, stride),
-                &mut waiting(MODE_SET_MS),
+                &mut waiting(rockchip_display::RK3588_HDMI_LIGHT_MS),
                 &mut pause,
             );
             lit.is_ok()

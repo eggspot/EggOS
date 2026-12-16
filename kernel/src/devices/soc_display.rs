@@ -1640,7 +1640,7 @@ fn light_rk3588_hdmi(
             own_buffer(probe, bytes, true)?,
             own_buffer(probe, bytes, true)?,
         ];
-        let mut deadline = probe.deadline(MODE_SET_MS);
+        let mut deadline = probe.deadline(rockchip_display::RK3588_HDMI_LIGHT_MS);
         hdmi.light(
             vop,
             &timing,

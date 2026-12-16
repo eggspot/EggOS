@@ -8,21 +8,24 @@
 //! firmware left dark is powered from its device tree description and lit over the eDP
 //! transmitter (its timing from its EDID) or the first DSI host (its `panel-timing`, #222). The
 //! RK3588 lights its first HDMI output from its QP transmitter and HDPTX PHY, whose PLL clocks
-//! the VOP2's port 0 (#223).
+//! the VOP2's port 0 (#223). An HDMI 2.1 screen beyond the PHY's TMDS rates, or whose preferred
+//! CTA format is one (3840 by 2160 at 100 or 120 Hz), gets an FRL link (#233): the transmitter's
+//! HDMI 2.1 mode on in the video output GRF, the VOP2's port clocked from V0PLL, the PHY at the
+//! link rate, then link training with the screen.
 
 use super::analogix_dp::{self, AnalogixDp};
-use super::dw_hdmi::{self, DwHdmi};
-use super::dw_hdmi_qp::DwHdmiQp;
-use super::hdmi_sink;
-use super::rockchip_hdptx::{self, HdptxPhy, HdptxReset};
 use super::dsi_panels::KnownPanel;
-use super::inno_dsi_dphy::{self, InnoDsiDphy};
+use super::dw_hdmi::{self, DwHdmi};
+use super::dw_hdmi_qp::{DwHdmiQp, FrlRequest};
 use super::dw_mipi_dsi::{DwMipiDsi, LaneClock, lane_clock};
+use super::hdmi_sink;
+use super::inno_dsi_dphy::{self, InnoDsiDphy};
 use super::mipi_dsi::Step;
-use super::rockchip_panel::{PanelHardware, PanelPower};
 use super::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks, Rk3588PhyReset};
+use super::rockchip_hdptx::{self, HdptxPhy, HdptxReset};
+use super::rockchip_panel::{PanelHardware, PanelPower};
 use super::rockchip_vop::{Output, Vop};
-use super::rockchip_vop2::Vop2;
+use super::rockchip_vop2::{self, Vop2};
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` string of the RK3399's general register files.
@@ -228,7 +231,10 @@ impl<R: RegisterIo> Rk3568Panel<R> {
         if !hardware.power_panel(&self.power) {
             return Err("the panel's supplies did not come up");
         }
-        if !self.clocks.set_hdmi_pll(&pixel, &mut *hardware.keep_waiting) {
+        if !self
+            .clocks
+            .set_hdmi_pll(&pixel, &mut *hardware.keep_waiting)
+        {
             return Err("the HDMI PLL did not lock");
         }
         self.clocks.take_display_clock_from_hdmi_pll(0);
@@ -374,7 +380,10 @@ impl<R: RegisterIo> RockchipPanel<R> {
     ) -> Result<(), &'static str> {
         let setting = rockchip_cru::pll_setting(u64::from(timing.clock_khz) * 1000)
             .ok_or("the pixel clock is out of the video PLL's reach")?;
-        if !self.cru.set_video_pll(&setting, &mut *hardware.keep_waiting) {
+        if !self
+            .cru
+            .set_video_pll(&setting, &mut *hardware.keep_waiting)
+        {
             return Err("the video PLL did not lock");
         }
         self.cru
@@ -413,8 +422,7 @@ impl<R: RegisterIo> RockchipPanel<R> {
                 };
                 self.grf
                     .write32(GRF_SOC_CON20, DSI_FROM_LITTLE_VOP << 16 | select);
-                self.grf
-                    .write32(GRF_SOC_CON22, DSI_LINE_CONTROLS << 16);
+                self.grf.write32(GRF_SOC_CON22, DSI_LINE_CONTROLS << 16);
                 vop.set_mode(timing, Output::Mipi, address, stride);
                 let host = DwMipiDsi::new(&self.encoder);
                 if !host.prepare(timing, lanes, clock, &mut *hardware.keep_waiting) {
@@ -480,6 +488,15 @@ const RK3588_HDMI_PORTS: [Rk3588HdmiPort; 2] = [
     },
 ];
 const RK3588_LARGEST_HEIGHT: u32 = 2304;
+/// How long lighting one of the RK3588's HDMI outputs may take, in milliseconds: link training
+/// with an HDMI 2.1 screen included.
+pub const RK3588_HDMI_LIGHT_MS: u64 = 5_000;
+
+const RK3588_HDMI_2_1_MODE: [(usize, u32); 2] = [(0x0010, 1 << 0), (0x001c, 1 << 0)];
+const RK3588_PICTURE_BITS: u32 = 24;
+const RK3588_PICTURE_BITS_PER_COMPONENT: u8 = 8;
+const RK3588_MOST_FFE_LEVEL: u8 = 3;
+const RK3588_FRL_SETTLE_MICROSECONDS: u32 = 50_000;
 
 fn set_bits_of(regs: &impl RegisterIo, (register, bits): (usize, u32)) {
     regs.write32(register, bits << 16 | bits);
@@ -499,9 +516,11 @@ pub struct Rk3588Hdmi<R: RegisterIo> {
 }
 
 impl<R: RegisterIo> Rk3588Hdmi<R> {
-    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it:
-    /// up to the PHY's 594 MHz, above 340 MHz only for a sink that offers SCDC. The
-    /// transmitter's clocks, DDC lines and hot-plug path are set up first.
+    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it: the
+    /// CTA format its preference block names, else its first detailed timing; over TMDS up to
+    /// the PHY's 594 MHz (above 340 MHz only for a sink that offers SCDC), or over an FRL link
+    /// the screen trains to. The transmitter's clocks, DDC lines and hot-plug path are set up
+    /// first.
     pub fn preferred_timing(
         &self,
         keep_waiting: &mut dyn FnMut() -> bool,
@@ -515,23 +534,49 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         self.hdmi.initialize();
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
-        let timing = crate::edid::Edid::parse(&block)?.preferred?;
-        let sink = match hdmi_sink::extension_count(&block) {
-            0 => hdmi_sink::HdmiSink::default(),
-            _ => {
-                let mut extension = [0u8; crate::edid::BLOCK_BYTES];
-                match self.hdmi.read_edid(1, &mut extension, keep_waiting) {
-                    Ok(()) => hdmi_sink::hdmi_sink(&extension),
-                    Err(_) => hdmi_sink::HdmiSink::default(),
-                }
-            }
-        };
-        let fits = timing.width <= LARGEST_WIDTH
+        let detailed = crate::edid::Edid::parse(&block)?.preferred;
+        let sink = self.sink(&block, keep_waiting);
+        let preferred = hdmi_sink::vic_timing(sink.preferred_vic);
+        [preferred, detailed]
+            .into_iter()
+            .flatten()
+            .find(|timing| Self::reaches(&sink, timing))
+    }
+
+    fn sink(&self, base: &[u8], keep_waiting: &mut dyn FnMut() -> bool) -> hdmi_sink::HdmiSink {
+        if hdmi_sink::extension_count(base) == 0 {
+            return hdmi_sink::HdmiSink::default();
+        }
+        let mut extension = [0u8; crate::edid::BLOCK_BYTES];
+        match self.hdmi.read_edid(1, &mut extension, keep_waiting) {
+            Ok(()) => hdmi_sink::hdmi_sink(&extension),
+            Err(_) => hdmi_sink::HdmiSink::default(),
+        }
+    }
+
+    fn over_tmds(sink: &hdmi_sink::HdmiSink, timing: &crate::edid::Timing) -> bool {
+        timing.clock_khz <= rockchip_hdptx::FASTEST_KHZ
+            && hdmi_sink::sink_takes(sink, timing.clock_khz)
+            && rockchip_hdptx::ropll_for(timing.clock_khz).is_some()
+    }
+
+    fn frl_link(
+        sink: &hdmi_sink::HdmiSink,
+        timing: &crate::edid::Timing,
+    ) -> Option<(rockchip_hdptx::FrlLink, rockchip_hdptx::FrlLink)> {
+        let fastest = hdmi_sink::frl_link_for(sink, timing.clock_khz, RK3588_PICTURE_BITS)?;
+        let slowest = hdmi_sink::slowest_frl_link_for(timing.clock_khz, RK3588_PICTURE_BITS)?;
+        let display_hz =
+            u64::from(rockchip_vop2::rk3588_display_clock_khz(timing.clock_khz)) * 1000;
+        let clocked = rockchip_cru::rk3588_pll_setting(display_hz).is_some();
+        (clocked && HdptxPhy::<R>::carries(fastest) && HdptxPhy::<R>::carries(slowest))
+            .then_some((fastest, slowest))
+    }
+
+    fn reaches(sink: &hdmi_sink::HdmiSink, timing: &crate::edid::Timing) -> bool {
+        timing.width <= LARGEST_WIDTH
             && timing.height <= RK3588_LARGEST_HEIGHT
-            && timing.clock_khz <= rockchip_hdptx::FASTEST_KHZ
-            && hdmi_sink::sink_takes(&sink, timing.clock_khz)
-            && rockchip_hdptx::ropll_for(timing.clock_khz).is_some();
-        fits.then_some(timing)
+            && (Self::over_tmds(sink, timing) || Self::frl_link(sink, timing).is_some())
     }
 
     /// Shows the frame at `address` (rows `stride` bytes apart) on HDMI at `timing` through
@@ -544,15 +589,18 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> Result<(), &'static str> {
-        let mut reset = |line: HdptxReset, held: bool| {
-            let line = match line {
-                HdptxReset::Apb => Rk3588PhyReset::Apb,
-                HdptxReset::Init => Rk3588PhyReset::Init,
-                HdptxReset::Common => Rk3588PhyReset::Common,
-                HdptxReset::Lanes => Rk3588PhyReset::Lanes,
-            };
-            self.clocks.reset_hdmi_phy(self.output, line, held);
+        let mut block = [0u8; crate::edid::BLOCK_BYTES];
+        let sink = match self.hdmi.read_edid(0, &mut block, keep_waiting) {
+            Ok(()) => self.sink(&block, keep_waiting),
+            Err(_) => hdmi_sink::HdmiSink::default(),
         };
+        if !Self::over_tmds(&sink, timing) {
+            return self.light_frl(vop, &sink, timing, (address, stride), keep_waiting, pause);
+        }
+        let (mode_register, mode_bit) = RK3588_HDMI_2_1_MODE[self.output.min(1)];
+        self.vo1_grf.write32(mode_register, mode_bit << 16);
+        self.hdmi.stop_frl();
+        let mut reset = |line: HdptxReset, held: bool| self.reset_phy_line(line, held);
         if !self
             .phy
             .power_up(timing.clock_khz, &mut reset, keep_waiting, pause)
@@ -562,27 +610,102 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         let port = &RK3588_HDMI_PORTS[self.output.min(1)];
         self.clocks.take_display_clock_from_hdmi_phy(self.output);
         set_bits_of(&self.vop_grf, port.from_vop);
-        let polarity = u32::from(!timing.horizontal_sync_positive)
-            | u32::from(!timing.vertical_sync_positive) << 1;
-        let shift = port.polarity_shift;
-        self.vo1_grf.write32(
-            RK3588_HDMI_POLARITY,
-            0x3 << (shift + 16) | polarity << shift,
-        );
+        self.set_polarity(timing);
         vop.set_hdmi_mode(timing, (address, stride), self.output);
         if !hdmi_sink::needs_scrambling(timing.clock_khz) {
             self.hdmi.enable_dvi();
             return Ok(());
         }
         let hdmi = &self.hdmi;
-        let mut write = |register: u8, value: u8| {
-            hdmi.write_scdc(register, value, &mut *keep_waiting).is_ok()
-        };
+        let mut write =
+            |register: u8, value: u8| hdmi.write_scdc(register, value, &mut *keep_waiting).is_ok();
         if !hdmi_sink::start_sink_scrambling(&mut write) {
             return Err("the HDMI screen did not take scrambling over SCDC");
         }
         self.hdmi.set_scrambling(true);
         self.hdmi.enable_hdmi();
         Ok(())
+    }
+
+    fn reset_phy_line(&self, line: HdptxReset, held: bool) {
+        let line = match line {
+            HdptxReset::Apb => Rk3588PhyReset::Apb,
+            HdptxReset::Init => Rk3588PhyReset::Init,
+            HdptxReset::Common => Rk3588PhyReset::Common,
+            HdptxReset::Lanes => Rk3588PhyReset::Lanes,
+        };
+        self.clocks.reset_hdmi_phy(self.output, line, held);
+    }
+
+    fn set_polarity(&self, timing: &crate::edid::Timing) {
+        let polarity = u32::from(!timing.horizontal_sync_positive)
+            | u32::from(!timing.vertical_sync_positive) << 1;
+        let shift = RK3588_HDMI_PORTS[self.output.min(1)].polarity_shift;
+        self.vo1_grf.write32(
+            RK3588_HDMI_POLARITY,
+            0x3 << (shift + 16) | polarity << shift,
+        );
+    }
+
+    fn light_frl<V: RegisterIo>(
+        &self,
+        vop: &mut Vop2<V>,
+        sink: &hdmi_sink::HdmiSink,
+        timing: &crate::edid::Timing,
+        (address, stride): (u64, u32),
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<(), &'static str> {
+        let (link, slowest) =
+            Self::frl_link(sink, timing).ok_or("the HDMI screen takes no FRL link for the mode")?;
+        let display_hz =
+            u64::from(rockchip_vop2::rk3588_display_clock_khz(timing.clock_khz)) * 1000;
+        let setting =
+            rockchip_cru::rk3588_pll_setting(display_hz).ok_or("V0PLL does not reach the mode")?;
+        if !self.clocks.set_video_pll_0(&setting, keep_waiting) {
+            return Err("V0PLL did not lock");
+        }
+        self.clocks.take_display_clock_from_video_pll_0();
+        let port = &RK3588_HDMI_PORTS[self.output.min(1)];
+        set_bits_of(&self.vop_grf, port.from_vop);
+        self.set_polarity(timing);
+        set_bits_of(&self.vo1_grf, RK3588_HDMI_2_1_MODE[self.output.min(1)]);
+        vop.set_hdmi_mode(timing, (address, stride), self.output);
+        self.hdmi.set_scrambling(false);
+        self.hdmi.enable_hdmi();
+        self.hdmi.start_frl(link);
+        let bits = RK3588_PICTURE_BITS_PER_COMPONENT;
+        let mut reset = |line: HdptxReset, held: bool| self.reset_phy_line(line, held);
+        if !self
+            .phy
+            .power_up_frl(link, bits, &mut reset, keep_waiting, pause)
+        {
+            return Err("the HDMI PHY did not lock on the FRL link");
+        }
+        pause(RK3588_FRL_SETTLE_MICROSECONDS);
+        let phy = &self.phy;
+        let mut requests = |request: FrlRequest,
+                            keep_waiting: &mut dyn FnMut() -> bool,
+                            pause: &mut dyn FnMut(u32)| match request {
+            FrlRequest::Equalisation { level, mode } => {
+                phy.set_ffe(level, mode);
+                true
+            }
+            FrlRequest::Link(link) => {
+                let mut reset = |line: HdptxReset, held: bool| self.reset_phy_line(line, held);
+                phy.power_up_frl(link, bits, &mut reset, keep_waiting, pause)
+            }
+        };
+        self.hdmi
+            .train_frl(
+                link,
+                slowest,
+                RK3588_MOST_FFE_LEVEL,
+                &mut requests,
+                keep_waiting,
+                pause,
+            )
+            .map(|_| ())
+            .map_err(|_| "the HDMI screen did not train the FRL link")
     }
 }

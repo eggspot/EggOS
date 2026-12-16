@@ -5,7 +5,14 @@
 //! of its own: the VOP2 drives it directly and the PHY's PLL sets the TMDS rate. Above 340 MHz
 //! the sink's SCDC registers (at DDC address 0x54) turn on its descrambler and the 1/40 clock
 //! ratio, and the transmitter's scrambler runs on an HDMI-mode link (#228).
+//!
+//! An HDMI 2.1 screen above the PHY's TMDS rates takes a Fixed Rate Link (#233): the transmitter
+//! is switched to FRL on three or four lanes, then trains the link with the sink over SCDC. The
+//! sink asks, lane by lane, for a training pattern, a stronger feed-forward equalisation or a
+//! slower link; the transmitter sends the patterns, the PHY changes its equalisation or rate,
+//! until every lane reports done and the sink says to start sending video.
 
+pub use super::hdmi_sink::FrlLink;
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` string of the RK3588's transmitters.
@@ -26,6 +33,43 @@ const OPERATION_MASK: u32 = 0x1e;
 const READ: u32 = 1 << 2;
 const WRITE: u32 = 1 << 1;
 const DDC_WRITE_DATA: usize = 0xfc;
+const GLOBAL_RESET_REQUEST: usize = 0x40;
+const VIDEO_DATAPATH_RESET: u32 = 1 << 6;
+const GLOBAL_DISABLE: usize = 0x44;
+const VIDEO_DATAPATH_DISABLED: u32 = 1 << 6;
+const TRAINING_PATTERNS: usize = 0x164;
+const PATTERNS_IN_LANE_ORDER: u32 = 0xf;
+const PACKETS_ENABLED: usize = 0xaa8;
+const GENERAL_CONTROL_PACKETS: u32 = 1 << 3;
+const PACKET_CONTROL: usize = 0xaac;
+const PACKETS_AFTER_TRAINING: u32 = 2;
+const FRL: u32 = 1 << 0;
+const FRL_FOUR_LANES: u32 = 1 << 8;
+const SCDC_SINK_VERSION: u8 = 0x01;
+const SCDC_SOURCE_VERSION: u8 = 0x02;
+const SCDC_UPDATE: u8 = 0x10;
+const SOURCE_TEST_UPDATE: u8 = 1 << 3;
+const FLT_START: u8 = 1 << 4;
+const FLT_UPDATE: u8 = 1 << 5;
+const SCDC_CONFIG_0: u8 = 0x30;
+const SCDC_CONFIG_1: u8 = 0x31;
+const FFE_LEVELS_SHIFT: u8 = 4;
+const SCDC_SOURCE_TEST: u8 = 0x35;
+const NO_TIMEOUT: u8 = 1 << 5;
+const FFE_MODE_SHIFT: u8 = 1;
+const SCDC_STATUS_0: u8 = 0x40;
+const FLT_READY: u8 = 1 << 6;
+const SCDC_LANES_0_1: u8 = 0x41;
+const SCDC_LANES_2_3: u8 = 0x42;
+const LANE_DONE: u8 = 0x0;
+const LANE_FASTER_FFE: u8 = 0xe;
+const LANE_SLOWER_RATE: u8 = 0xf;
+const ALL_FFE: u8 = 0x3;
+const MOST_FFE_LEVEL: u8 = 3;
+const READY_POLLS: u32 = 20;
+const READY_POLL_MICROSECONDS: u32 = 20_000;
+const TRAINING_POLLS: u32 = 4_000;
+const TRAINING_POLL_MICROSECONDS: u32 = 500;
 const SCRAMBLER: usize = 0x960;
 const SCRAMBLER_ON: u32 = 1 << 0;
 const FAST_MODE: u32 = 1 << 0;
@@ -48,6 +92,50 @@ const SCDC_ADDRESS: u32 = 0x54;
 pub enum DdcError {
     TimedOut,
     NoSink,
+}
+
+/// What link training asks of the PHY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrlRequest {
+    /// Feed-forward equalisation at `level` (0 to 3), pre-shoot and de-emphasis as `mode`'s
+    /// bits 0 and 1 say.
+    Equalisation { level: u8, mode: u8 },
+    /// The PHY brought up again on a slower link.
+    Link(FrlLink),
+}
+
+/// Why FRL link training failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrlError {
+    /// An SCDC transfer failed.
+    Ddc(DdcError),
+    /// The sink has no SCDC version, or never said it was ready to train.
+    NotReady,
+    /// The sink asked for more equalisation than the PHY has.
+    EqualisationExhausted,
+    /// The sink asked for a slower link than carries the picture.
+    TooSlow,
+    /// The PHY did not come up on the slower link.
+    Phy,
+    /// The sink neither finished training nor said to start in time.
+    TimedOut,
+}
+
+impl From<DdcError> for FrlError {
+    fn from(error: DdcError) -> Self {
+        Self::Ddc(error)
+    }
+}
+
+/// Carries out a training request on the PHY, given the training's own `keep_waiting` and
+/// `pause`: whether the PHY took it.
+pub type PhyRequests<'a> =
+    dyn FnMut(FrlRequest, &mut dyn FnMut() -> bool, &mut dyn FnMut(u32)) -> bool + 'a;
+
+enum TrainingStep {
+    OutOfEqualisation,
+    Slower,
+    Done,
 }
 
 /// One transmitter, through its registers in `regs`.
@@ -75,8 +163,7 @@ impl<R: RegisterIo> DwHdmiQp<R> {
         self.regs.write32(DDC_CONTROL, DDC_RESET);
         self.regs.write32(DDC_SCL, DDC_SCL_STANDARD);
         self.modify(DDC_INTERFACE, FAST_MODE, 0);
-        self.regs
-            .write32(MAIN_1_CLEAR, DONE | NOT_ACKNOWLEDGED);
+        self.regs.write32(MAIN_1_CLEAR, DONE | NOT_ACKNOWLEDGED);
     }
 
     fn ddc_operation(
@@ -189,6 +276,232 @@ impl<R: RegisterIo> DwHdmiQp<R> {
         self.modify(HDCP2_LOGIC, HDCP2_BYPASS, HDCP2_BYPASS);
         self.modify(LINK, DVI, DVI);
     }
+
+    /// Switches the link to FRL on `link`'s three or four lanes, video held back until training
+    /// ends.
+    pub fn start_frl(&self, link: FrlLink) {
+        let lanes = match link.lanes {
+            4 => FRL_FOUR_LANES,
+            _ => 0,
+        };
+        self.modify(LINK, FRL | FRL_FOUR_LANES, FRL | lanes);
+    }
+
+    /// Switches the link back to TMDS, video flowing.
+    pub fn stop_frl(&self) {
+        self.modify(GLOBAL_DISABLE, VIDEO_DATAPATH_DISABLED, 0);
+        self.modify(LINK, FRL | FRL_FOUR_LANES, 0);
+    }
+
+    /// Trains the FRL link `link` that [`Self::start_frl`] switched on with the sink over SCDC,
+    /// at most up to equalisation level `most_ffe` and down to the link `slowest`: the link it
+    /// settled on, video flowing. `phy` carries out the sink's requests and says whether the
+    /// PHY took them; `pause` waits the microseconds it is given.
+    pub fn train_frl(
+        &self,
+        link: FrlLink,
+        slowest: FrlLink,
+        most_ffe: u8,
+        phy: &mut PhyRequests<'_>,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<FrlLink, FrlError> {
+        let result = self.run_training(
+            link,
+            slowest,
+            most_ffe.min(MOST_FFE_LEVEL),
+            phy,
+            keep_waiting,
+            pause,
+        );
+        if result.is_err() {
+            let _ = self.write_scdc(SCDC_CONFIG_1, 0, &mut *keep_waiting);
+            let _ = self.write_scdc(SCDC_UPDATE, FLT_UPDATE, &mut *keep_waiting);
+        }
+        result
+    }
+
+    fn run_training(
+        &self,
+        mut link: FrlLink,
+        slowest: FrlLink,
+        most_ffe: u8,
+        phy: &mut PhyRequests<'_>,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<FrlLink, FrlError> {
+        self.modify(
+            GLOBAL_DISABLE,
+            VIDEO_DATAPATH_DISABLED,
+            VIDEO_DATAPATH_DISABLED,
+        );
+        self.regs
+            .write32(GLOBAL_RESET_REQUEST, VIDEO_DATAPATH_RESET);
+        if self.read_scdc(SCDC_SINK_VERSION, &mut *keep_waiting)? == 0 {
+            return Err(FrlError::NotReady);
+        }
+        self.write_scdc(SCDC_SOURCE_VERSION, 1, &mut *keep_waiting)?;
+        let mut no_timeout =
+            self.read_scdc(SCDC_SOURCE_TEST, &mut *keep_waiting)? & NO_TIMEOUT != 0;
+        let mut ready = false;
+        for _ in 0..READY_POLLS {
+            if self.read_scdc(SCDC_STATUS_0, &mut *keep_waiting)? & FLT_READY != 0 {
+                ready = true;
+                break;
+            }
+            pause(READY_POLL_MICROSECONDS);
+        }
+        if !ready {
+            return Err(FrlError::NotReady);
+        }
+        let configuration = most_ffe << FFE_LEVELS_SHIFT | link.code();
+        self.write_scdc(SCDC_CONFIG_1, configuration, &mut *keep_waiting)?;
+        self.write_scdc(SCDC_CONFIG_0, 0, &mut *keep_waiting)?;
+        loop {
+            let mut ffe = 0;
+            let step = self.train_lanes(
+                &mut ffe,
+                most_ffe,
+                &mut no_timeout,
+                phy,
+                keep_waiting,
+                pause,
+            )?;
+            match step {
+                TrainingStep::Done => {}
+                TrainingStep::OutOfEqualisation => return Err(FrlError::EqualisationExhausted),
+                TrainingStep::Slower => {
+                    link = link
+                        .slower()
+                        .filter(|slower| slower.rate() >= slowest.rate())
+                        .ok_or(FrlError::TooSlow)?;
+                    if !phy(FrlRequest::Link(link), &mut *keep_waiting, &mut *pause) {
+                        return Err(FrlError::Phy);
+                    }
+                    self.start_frl(link);
+                    let configuration = most_ffe << FFE_LEVELS_SHIFT | link.code();
+                    self.write_scdc(SCDC_CONFIG_1, configuration, &mut *keep_waiting)?;
+                    self.write_scdc(SCDC_UPDATE, FLT_UPDATE, &mut *keep_waiting)?;
+                    continue;
+                }
+            }
+            match self.wait_for_start(keep_waiting, pause)? {
+                true => return Ok(link),
+                false => continue,
+            }
+        }
+    }
+
+    fn train_lanes(
+        &self,
+        ffe: &mut u8,
+        most_ffe: u8,
+        no_timeout: &mut bool,
+        phy: &mut PhyRequests<'_>,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<TrainingStep, FrlError> {
+        let mut polls = 0;
+        while polls < TRAINING_POLLS || *no_timeout {
+            polls += 1;
+            pause(TRAINING_POLL_MICROSECONDS);
+            let update = self.read_scdc(SCDC_UPDATE, &mut *keep_waiting)?;
+            if update & SOURCE_TEST_UPDATE != 0 {
+                let test = self.read_scdc(SCDC_SOURCE_TEST, &mut *keep_waiting)?;
+                *no_timeout = test & NO_TIMEOUT != 0;
+                let mode = match (test >> FFE_MODE_SHIFT) & ALL_FFE {
+                    0 => ALL_FFE,
+                    mode => mode,
+                };
+                phy(
+                    FrlRequest::Equalisation { level: *ffe, mode },
+                    &mut *keep_waiting,
+                    &mut *pause,
+                );
+            }
+            if update & (FLT_START | FLT_UPDATE) == 0 {
+                if update & SOURCE_TEST_UPDATE != 0 {
+                    self.write_scdc(SCDC_UPDATE, update, &mut *keep_waiting)?;
+                }
+                continue;
+            }
+            if update & FLT_UPDATE == 0 {
+                continue;
+            }
+            let low = self.read_scdc(SCDC_LANES_0_1, &mut *keep_waiting)?;
+            let high = self.read_scdc(SCDC_LANES_2_3, &mut *keep_waiting)?;
+            let lanes = [low & 0xf, low >> 4, high & 0xf, high >> 4];
+            let step = if lanes.iter().all(|&lane| lane == LANE_DONE) {
+                self.regs.write32(TRAINING_PATTERNS, 0);
+                Some(TrainingStep::Done)
+            } else if lanes.contains(&LANE_SLOWER_RATE) {
+                Some(TrainingStep::Slower)
+            } else if lanes.contains(&LANE_FASTER_FFE) {
+                match *ffe < most_ffe {
+                    true => {
+                        *ffe += 1;
+                        let request = FrlRequest::Equalisation {
+                            level: *ffe,
+                            mode: ALL_FFE,
+                        };
+                        phy(request, &mut *keep_waiting, &mut *pause);
+                        None
+                    }
+                    false => Some(TrainingStep::OutOfEqualisation),
+                }
+            } else {
+                let patterns = lanes
+                    .iter()
+                    .enumerate()
+                    .fold(PATTERNS_IN_LANE_ORDER, |patterns, (lane, &pattern)| {
+                        patterns | u32::from(pattern) << (4 * (lane + 1))
+                    });
+                self.regs.write32(TRAINING_PATTERNS, patterns);
+                None
+            };
+            self.write_scdc(SCDC_UPDATE, update, &mut *keep_waiting)?;
+            if let Some(step) = step {
+                return Ok(step);
+            }
+        }
+        Err(FrlError::TimedOut)
+    }
+
+    fn wait_for_start(
+        &self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<bool, FrlError> {
+        for _ in 0..TRAINING_POLLS {
+            pause(TRAINING_POLL_MICROSECONDS);
+            let update = self.read_scdc(SCDC_UPDATE, &mut *keep_waiting)?;
+            if update & FLT_START != 0 {
+                self.modify(GLOBAL_DISABLE, VIDEO_DATAPATH_DISABLED, 0);
+                self.write_scdc(SCDC_UPDATE, FLT_START, &mut *keep_waiting)?;
+                self.regs.write32(PACKET_CONTROL, PACKETS_AFTER_TRAINING);
+                self.modify(
+                    PACKETS_ENABLED,
+                    GENERAL_CONTROL_PACKETS,
+                    GENERAL_CONTROL_PACKETS,
+                );
+                return Ok(true);
+            }
+            if update & FLT_UPDATE != 0 {
+                self.write_scdc(SCDC_UPDATE, FLT_UPDATE, &mut *keep_waiting)?;
+                return Ok(false);
+            }
+        }
+        Err(FrlError::TimedOut)
+    }
+
+    /// Whether the sink of a trained FRL link asks for it to be trained again (its
+    /// `FLT_update` flag), which it may at any time; the source looks at least every 250 ms.
+    pub fn frl_update_requested(
+        &self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, DdcError> {
+        Ok(self.read_scdc(SCDC_UPDATE, keep_waiting)? & FLT_UPDATE != 0)
+    }
 }
 
 #[cfg(test)]
@@ -226,6 +539,43 @@ mod tests {
         assert!(writes.contains(&(DDC_INTERFACE, WRITE)));
         hdmi.set_scrambling(true);
         assert_eq!(hdmi.regs.writes().last(), Some(&(SCRAMBLER, SCRAMBLER_ON)));
+    }
+
+    #[test]
+    fn frl_training_sends_the_asked_patterns_then_starts_video() {
+        let regs = FakeRegs::default();
+        regs.script_reads(MAIN_1_STATUS, &[DONE; 64]);
+        let answers = [
+            1, 0, FLT_READY, FLT_UPDATE, 0x21, 0x43, FLT_UPDATE, 0, 0, FLT_START,
+        ];
+        let answers: Vec<u32> = answers.iter().map(|&byte| u32::from(byte)).collect();
+        regs.script_reads(DDC_READ_DATA, &answers);
+        let hdmi = DwHdmiQp::new(regs);
+        let link = FrlLink {
+            lanes: 4,
+            gigabits: 10,
+        };
+        hdmi.start_frl(link);
+        let mut requests = Vec::new();
+        let trained = hdmi.train_frl(
+            link,
+            link,
+            3,
+            &mut |request, _, _| {
+                requests.push(request);
+                true
+            },
+            &mut || false,
+            &mut |_| {},
+        );
+        assert_eq!(trained, Ok(link));
+        assert!(requests.is_empty());
+        let writes = hdmi.regs.writes();
+        assert!(writes.contains(&(TRAINING_PATTERNS, 0x4_321f)));
+        assert!(writes.contains(&(TRAINING_PATTERNS, 0)));
+        assert!(writes.contains(&(DDC_WRITE_DATA, 0x35)));
+        assert!(writes.contains(&(PACKET_CONTROL, PACKETS_AFTER_TRAINING)));
+        assert!(writes.contains(&(LINK, FRL | FRL_FOUR_LANES)));
     }
 
     #[test]

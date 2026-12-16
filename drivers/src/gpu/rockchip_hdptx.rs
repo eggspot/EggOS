@@ -7,7 +7,13 @@
 //! lanes and waits for the PHY to report ready and locked. The register sequences and the known
 //! rates' settings are the hardware's values; the PLL's output then clocks the VOP2's video
 //! port through the CRU.
+//!
+//! In HDMI 2.1's FRL mode (#233) the PHY runs its LC PLL at the link's rate (3, 6, 10 or 12
+//! Gbit/s a lane on three or four lanes; 8 Gbit/s on four lanes cascades the ring PLL from the
+//! LC PLL), its lanes set up for FRL, and the source's feed-forward equalisation (pre-shoot and
+//! de-emphasis) raised as link training asks.
 
+pub use super::hdmi_sink::FrlLink;
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` string of the PHY.
@@ -49,6 +55,272 @@ const LANE_TOP_LANES: u16 = 0x0206;
 const LANE_TOP_ENABLES: u16 = 0x0207;
 
 const REFERENCE_KHZ: u32 = 24_000;
+const REFERENCE_FROM_LC_PLL: u32 = 1 << 11;
+const LC_PLL_CONTROL: u16 = 0x0008;
+const LC_PLL_ENABLED: u8 = 1 << 6;
+const LC_VCO_MODE: u8 = 1 << 4;
+const LC_PLL_CLOCKS: u16 = 0x001e;
+const LC_PHASE_INTERPOLATOR: u8 = 1 << 5;
+const LC_100_MHZ_CLOCK: u8 = 1 << 0;
+const LC_DIVIDER: u16 = 0x0020;
+const LC_DIVIDER_AFC: u16 = 0x0021;
+const LC_PRE_DIVIDERS: u16 = 0x0022;
+const LC_POST_DIVIDERS: u16 = 0x0023;
+const LC_SIGMA_DELTA_DENOMINATOR: u16 = 0x002a;
+const LC_SIGMA_DELTA_SIGN: u16 = 0x002b;
+const LC_SIGMA_DELTA_NUMERATOR: u16 = 0x002c;
+const LC_SIGMA_DELTA_CORRECTION: u16 = 0x002d;
+const CLOCK_SELECT_MASK: u8 = 0x0e;
+const THREE_LANES: u8 = 0x07;
+const FOUR_LANES: u8 = 0x0f;
+const DE_EMPHASIS_MASK: u8 = 0x0f;
+const PRE_SHOOT_MASK: u8 = 0x3c;
+const LANE_DRIVERS: [u16; 4] = [0x0304, 0x0404, 0x0504, 0x0604];
+const FFE_LEVELS: [(u8, u8); 4] = [(0x3, 0x4), (0x3, 0x6), (0x3, 0x8), (0x3, 0x9)];
+const PRE_SHOOT_ON: u8 = 1 << 0;
+const DE_EMPHASIS_ON: u8 = 1 << 1;
+
+struct LcPll {
+    rate: u32,
+    vco_mode: bool,
+    phase_interpolator: bool,
+    clock_100_mhz: bool,
+    divider: u8,
+    divider_afc: u8,
+    pre_divider: u8,
+    reference_divider: u8,
+    post_divider: u8,
+    denominator: u8,
+    sign: u8,
+    numerator: u8,
+    correction: u8,
+}
+
+const FRL_LC_PLLS: [LcPll; 5] = [
+    LcPll {
+        rate: 48,
+        vco_mode: true,
+        phase_interpolator: false,
+        clock_100_mhz: false,
+        divider: 125,
+        divider_afc: 125,
+        pre_divider: 1,
+        reference_divider: 1,
+        post_divider: 0,
+        denominator: 1,
+        sign: 0,
+        numerator: 0,
+        correction: 2,
+    },
+    LcPll {
+        rate: 40,
+        vco_mode: true,
+        phase_interpolator: true,
+        clock_100_mhz: false,
+        divider: 104,
+        divider_afc: 104,
+        pre_divider: 1,
+        reference_divider: 1,
+        post_divider: 0,
+        denominator: 9,
+        sign: 0,
+        numerator: 1,
+        correction: 1,
+    },
+    LcPll {
+        rate: 24,
+        vco_mode: true,
+        phase_interpolator: false,
+        clock_100_mhz: false,
+        divider: 125,
+        divider_afc: 125,
+        pre_divider: 1,
+        reference_divider: 1,
+        post_divider: 1,
+        denominator: 1,
+        sign: 0,
+        numerator: 0,
+        correction: 2,
+    },
+    LcPll {
+        rate: 18,
+        vco_mode: true,
+        phase_interpolator: false,
+        clock_100_mhz: false,
+        divider: 125,
+        divider_afc: 125,
+        pre_divider: 1,
+        reference_divider: 1,
+        post_divider: 1,
+        denominator: 1,
+        sign: 0,
+        numerator: 0,
+        correction: 2,
+    },
+    LcPll {
+        rate: 9,
+        vco_mode: true,
+        phase_interpolator: false,
+        clock_100_mhz: false,
+        divider: 125,
+        divider_afc: 125,
+        pre_divider: 1,
+        reference_divider: 1,
+        post_divider: 3,
+        denominator: 1,
+        sign: 0,
+        numerator: 0,
+        correction: 2,
+    },
+];
+
+const CASCADE_RATE: u32 = 32;
+
+const FRL_LCPLL_COMMON: [(u16, u8); 42] = [
+    (0x0011, 0x00),
+    (0x0017, 0x00),
+    (0x0025, 0x10),
+    (0x0026, 0x53),
+    (0x0027, 0x01),
+    (0x0028, 0x0d),
+    (0x002e, 0x02),
+    (0x002f, 0x0d),
+    (0x0030, 0x00),
+    (0x0031, 0x20),
+    (0x0032, 0x30),
+    (0x0033, 0x0b),
+    (0x0034, 0x23),
+    (0x003d, 0x00),
+    (0x0042, 0xb8),
+    (0x0046, 0xff),
+    (0x0048, 0x44),
+    (0x004e, 0x14),
+    (0x0051, 0x00),
+    (0x0055, 0x00),
+    (0x0059, 0x11),
+    (0x005a, 0x03),
+    (0x005c, 0x05),
+    (0x005d, 0x0c),
+    (0x005e, 0x07),
+    (0x0060, 0x01),
+    (0x0064, 0x07),
+    (0x0065, 0x00),
+    (0x0069, 0x00),
+    (0x006b, 0x04),
+    (0x006c, 0x00),
+    (0x0070, 0x01),
+    (0x0073, 0x30),
+    (0x0074, 0x00),
+    (0x0081, 0x09),
+    (0x0086, 0x01),
+    (0x0087, 0x0c),
+    (0x0089, 0x02),
+    (0x0095, 0x00),
+    (0x0097, 0x00),
+    (0x0099, 0x00),
+    (0x009b, 0x10),
+];
+
+const FRL_CASCADE_COMMON: [(u16, u8); 56] = [
+    (0x0008, 0xd0),
+    (0x0011, 0x00),
+    (0x0017, 0x00),
+    (0x001e, 0x35),
+    (0x0020, 0x6b),
+    (0x0021, 0x6b),
+    (0x0022, 0x11),
+    (0x0024, 0x00),
+    (0x0025, 0x10),
+    (0x0026, 0x53),
+    (0x0027, 0x15),
+    (0x0028, 0x0d),
+    (0x002a, 0x09),
+    (0x002b, 0x01),
+    (0x002c, 0x02),
+    (0x002d, 0x02),
+    (0x002e, 0x0d),
+    (0x002f, 0x61),
+    (0x0030, 0x00),
+    (0x0031, 0x20),
+    (0x0032, 0x30),
+    (0x0033, 0x0b),
+    (0x0034, 0x23),
+    (0x0037, 0x00),
+    (0x003d, 0xc0),
+    (0x0042, 0xb8),
+    (0x0046, 0xff),
+    (0x0048, 0x44),
+    (0x004e, 0x14),
+    (0x0054, 0x19),
+    (0x0058, 0x19),
+    (0x0059, 0x11),
+    (0x005b, 0x30),
+    (0x005c, 0x25),
+    (0x005d, 0x14),
+    (0x005e, 0x0e),
+    (0x0063, 0x01),
+    (0x0064, 0x0e),
+    (0x0068, 0x00),
+    (0x0069, 0x02),
+    (0x006b, 0x00),
+    (0x006f, 0x00),
+    (0x0073, 0x02),
+    (0x0074, 0x00),
+    (0x007a, 0x00),
+    (0x0081, 0x09),
+    (0x0086, 0x11),
+    (0x0087, 0x0c),
+    (0x0089, 0x00),
+    (0x0095, 0x03),
+    (0x0097, 0x00),
+    (0x0099, 0x00),
+    (0x009b, 0x10),
+    (0x009e, 0x03),
+    (0x009f, 0xff),
+    (0x00a0, 0x60),
+];
+
+const FRL_LANE_TOP: [(u16, u8); 7] = [
+    (0x0200, 0x04),
+    (0x0201, 0x00),
+    (0x0202, 0x00),
+    (0x0203, 0xf0),
+    (0x0204, 0xff),
+    (0x0205, 0xff),
+    (0x0206, 0x05),
+];
+
+const FRL_LANES: [(u16, u8); 28] = [
+    (0x0312, 0x3c),
+    (0x0412, 0x3c),
+    (0x0512, 0x3c),
+    (0x0612, 0x3c),
+    (0x0303, 0x2f),
+    (0x0403, 0x2f),
+    (0x0503, 0x2f),
+    (0x0603, 0x2f),
+    (0x0305, 0x03),
+    (0x0405, 0x03),
+    (0x0505, 0x03),
+    (0x0605, 0x03),
+    (0x0306, 0xfc),
+    (0x0406, 0xfc),
+    (0x0506, 0xfc),
+    (0x0606, 0xfc),
+    (0x0305, 0x4f),
+    (0x0405, 0x4f),
+    (0x0505, 0x4f),
+    (0x0605, 0x4f),
+    (0x0304, 0x14),
+    (0x0404, 0x14),
+    (0x0504, 0x14),
+    (0x0604, 0x14),
+    (0x031e, 0x02),
+    (0x041e, 0x02),
+    (0x051e, 0x02),
+    (0x061e, 0x02),
+];
+
 const CORRECTION_COUNTER: u32 = 8;
 const DIGIT_LIMIT: u64 = 0x7f;
 const DENOMINATOR_LIMIT: u64 = 0xff;
@@ -464,8 +736,7 @@ impl<R: RegisterIo> HdptxPhy<R> {
     fn update(&self, register: u16, mask: u8, value: u8) {
         let at = usize::from(register) * 4;
         let kept = self.regs.read32(at) & !u32::from(mask);
-        self.regs
-            .write32(at, kept | u32::from(value & mask));
+        self.regs.write32(at, kept | u32::from(value & mask));
     }
 
     fn write_all(&self, sequence: &[(u16, u8)]) {
@@ -506,8 +777,7 @@ impl<R: RegisterIo> HdptxPhy<R> {
         for line in [HdptxReset::Lanes, HdptxReset::Common, HdptxReset::Init] {
             reset(line, true);
         }
-        self.grf
-            .write32(GRF_CONTROL, (PLL_ENABLED | analog) << 16);
+        self.grf.write32(GRF_CONTROL, (PLL_ENABLED | analog) << 16);
         self.write_all(&COMMON_COMMON);
         self.write_all(&TMDS_COMMON);
         self.write(PLL_DIVIDER, setting.divider);
@@ -537,8 +807,7 @@ impl<R: RegisterIo> HdptxPhy<R> {
         self.write(CORRECTION_DENOMINATOR, setting.correction_denominator);
         self.update(CLOCK_GENERATOR, 0xf0, setting.post_divider << 4);
         self.update(CLOCK_GENERATOR, CLOCK_GENERATOR_ON, CLOCK_GENERATOR_ON);
-        self.grf
-            .write32(GRF_CONTROL, analog << 16 | analog);
+        self.grf.write32(GRF_CONTROL, analog << 16 | analog);
         pause(10);
         reset(HdptxReset::Init, false);
         pause(10);
@@ -560,9 +829,138 @@ impl<R: RegisterIo> HdptxPhy<R> {
         self.write_all(&COMMON_LANES);
         self.write_all(&TMDS_LANES);
         reset(HdptxReset::Lanes, false);
-        self.grf
-            .write32(GRF_CONTROL, analog << 16 | analog);
+        self.grf.write32(GRF_CONTROL, analog << 16 | analog);
         self.wait_status(PHY_READY | PLL_LOCKED, keep_waiting)
+    }
+}
+
+impl<R: RegisterIo> HdptxPhy<R> {
+    /// Whether the PHY carries `link`: a lane count and rate it has an LC PLL setting for.
+    pub fn carries(link: FrlLink) -> bool {
+        matches!(link.lanes, 3 | 4)
+            && (link.rate() == CASCADE_RATE
+                || FRL_LC_PLLS.iter().any(|pll| pll.rate == link.rate()))
+    }
+
+    fn set_lc_pll(&self, pll: &LcPll, bits_per_component: u8) {
+        let vco = if pll.vco_mode { LC_VCO_MODE } else { 0 };
+        self.update(
+            LC_PLL_CONTROL,
+            LC_PLL_ENABLED | LC_VCO_MODE,
+            LC_PLL_ENABLED | vco,
+        );
+        let interpolator = if pll.phase_interpolator {
+            LC_PHASE_INTERPOLATOR
+        } else {
+            0
+        };
+        let clock = if pll.clock_100_mhz {
+            LC_100_MHZ_CLOCK
+        } else {
+            0
+        };
+        self.update(
+            LC_PLL_CLOCKS,
+            LC_PHASE_INTERPOLATOR | LC_100_MHZ_CLOCK,
+            interpolator | clock,
+        );
+        self.write(LC_DIVIDER, pll.divider);
+        self.write(LC_DIVIDER_AFC, pll.divider_afc);
+        self.write(
+            LC_PRE_DIVIDERS,
+            (pll.pre_divider << 4) | pll.reference_divider,
+        );
+        self.write(LC_POST_DIVIDERS, (pll.post_divider << 4) | pll.post_divider);
+        self.write(LC_SIGMA_DELTA_DENOMINATOR, pll.denominator);
+        self.write(LC_SIGMA_DELTA_SIGN, pll.sign);
+        self.write(LC_SIGMA_DELTA_NUMERATOR, pll.numerator);
+        self.update(LC_SIGMA_DELTA_CORRECTION, 0x0e, pll.correction << 1);
+        self.update(CLOCK_GENERATOR, 0xf0, pll.post_divider << 4);
+        let select = (bits_per_component.saturating_sub(8) >> 1) << 1;
+        self.update(CLOCK_GENERATOR, CLOCK_SELECT_MASK, select);
+    }
+
+    /// Brings the PHY up in FRL mode on `link` for a picture of `bits_per_component`: whether
+    /// the LC PLL and then the PHY came ready and locked before `keep_waiting` gave up.
+    /// `reset` and `pause` as for [`Self::power_up`].
+    pub fn power_up_frl(
+        &self,
+        link: FrlLink,
+        bits_per_component: u8,
+        reset: &mut dyn FnMut(HdptxReset, bool),
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        let cascade = link.lanes == 4 && link.rate() == CASCADE_RATE;
+        let pll = FRL_LC_PLLS.iter().find(|pll| pll.rate == link.rate());
+        if (!cascade && pll.is_none()) || !matches!(link.lanes, 3 | 4) {
+            return false;
+        }
+        let analog = BIAS_ENABLED | BANDGAP_ENABLED;
+        reset(HdptxReset::Apb, true);
+        pause(20);
+        reset(HdptxReset::Apb, false);
+        for line in [HdptxReset::Lanes, HdptxReset::Common, HdptxReset::Init] {
+            reset(line, true);
+        }
+        self.grf.write32(GRF_CONTROL, (PLL_ENABLED | analog) << 16);
+        let reference = if cascade { REFERENCE_FROM_LC_PLL } else { 0 };
+        self.grf
+            .write32(GRF_CONTROL, (REFERENCE_FROM_LC_PLL << 16) | reference);
+        self.write_all(&COMMON_COMMON);
+        match pll {
+            Some(pll) if !cascade => {
+                self.write_all(&FRL_LCPLL_COMMON);
+                self.set_lc_pll(pll, bits_per_component);
+            }
+            _ => self.write_all(&FRL_CASCADE_COMMON),
+        }
+        self.grf.write32(GRF_CONTROL, (analog << 16) | analog);
+        pause(10);
+        reset(HdptxReset::Init, false);
+        pause(10);
+        self.grf
+            .write32(GRF_CONTROL, (PLL_ENABLED << 16) | PLL_ENABLED);
+        pause(10);
+        reset(HdptxReset::Common, false);
+        if !self.wait_status(CLOCK_READY, keep_waiting) {
+            return false;
+        }
+        self.write_all(&COMMON_SIDEBAND);
+        self.write_all(&FRL_LANE_TOP);
+        self.write_all(&COMMON_LANES);
+        self.write_all(&FRL_LANES);
+        reset(HdptxReset::Lanes, false);
+        self.grf.write32(GRF_CONTROL, (analog << 16) | analog);
+        let lanes = match link.lanes {
+            3 => THREE_LANES,
+            _ => FOUR_LANES,
+        };
+        self.write(LANE_TOP_ENABLES, lanes);
+        self.wait_status(PHY_READY | PLL_LOCKED, keep_waiting)
+    }
+
+    /// Sets the transmitter's feed-forward equalisation to `level` (0 to 3), its pre-shoot and
+    /// de-emphasis each on or off as the sink's `mode` bits say (bit 0 pre-shoot, bit 1
+    /// de-emphasis).
+    pub fn set_ffe(&self, level: u8, mode: u8) {
+        let Some(&(pre_shoot, de_emphasis)) = FFE_LEVELS.get(usize::from(level)) else {
+            return;
+        };
+        let pre_shoot = if mode & PRE_SHOOT_ON != 0 {
+            pre_shoot
+        } else {
+            0
+        };
+        let de_emphasis = if mode & DE_EMPHASIS_ON != 0 {
+            de_emphasis
+        } else {
+            0
+        };
+        for driver in LANE_DRIVERS {
+            self.update(driver, DE_EMPHASIS_MASK, de_emphasis);
+            self.update(driver + 1, PRE_SHOOT_MASK, pre_shoot << 2);
+        }
     }
 }
 
@@ -570,6 +968,36 @@ impl<R: RegisterIo> HdptxPhy<R> {
 mod tests {
     use super::*;
     use crate::io::fake::FakeRegs;
+
+    #[test]
+    fn a_frl_link_runs_the_lc_pll_or_cascades_at_8_gigabits() {
+        assert!(HdptxPhy::<FakeRegs>::carries(FrlLink {
+            lanes: 4,
+            gigabits: 12
+        }));
+        assert!(HdptxPhy::<FakeRegs>::carries(FrlLink {
+            lanes: 4,
+            gigabits: 8
+        }));
+        assert!(!HdptxPhy::<FakeRegs>::carries(FrlLink {
+            lanes: 3,
+            gigabits: 12
+        }));
+        let phy = HdptxPhy {
+            regs: FakeRegs::default(),
+            grf: FakeRegs::default(),
+        };
+        phy.grf
+            .script_reads(GRF_STATUS, &[CLOCK_READY, PHY_READY | PLL_LOCKED]);
+        let link = FrlLink {
+            lanes: 4,
+            gigabits: 10,
+        };
+        assert!(phy.power_up_frl(link, 8, &mut |_, _| {}, &mut || false, &mut |_| {}));
+        let writes = phy.regs.writes();
+        assert!(writes.contains(&(usize::from(LC_DIVIDER) * 4, 104)));
+        assert!(writes.contains(&(usize::from(LANE_TOP_ENABLES) * 4, u32::from(FOUR_LANES))));
+    }
 
     #[test]
     fn full_hd_takes_the_listed_settings_and_other_rates_are_computed() {

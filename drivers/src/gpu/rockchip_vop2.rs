@@ -5,7 +5,8 @@
 //! at the port's next frame start. A port the driver lights itself shows esmart window 0 alone
 //! on port 0 at a timing, the window above it (esmart 1) being the cursor, mixed by its own
 //! alpha. On the RK3588 port 0 feeds the first HDMI transmitter, its core clock a quarter of the
-//! pixel clock (#223). Places and fields are from the RK3568 and RK3588 TRMs' VOP2 chapters,
+//! pixel clock (#223); above 600 MHz the port's clock is itself a quarter of the pixel clock
+//! and nothing further divides it (#233). Places and fields are from the RK3568 and RK3588 TRMs' VOP2 chapters,
 //! read alongside Linux's `drivers/gpu/drm/rockchip/rockchip_drm_vop2.c`, `rockchip_drm_vop2.h` and
 //! `rockchip_vop2_reg.c`.
 
@@ -39,6 +40,19 @@ const RK3588_HDMI_DIVIDERS: u32 = 2 | 1 << 2;
 const RK3588_IMMEDIATE_POLARITY: u32 = 1 << 28;
 const RK3588_PORT_CLOCK_CONTROL: usize = 0x0c;
 const RK3588_CORE_CLOCK_QUARTER: u32 = 2;
+const RK3588_CLOCKS_UNDIVIDED: u32 = 0;
+
+/// The fastest display clock an RK3588 video port takes, in kHz: a faster picture runs it at a
+/// quarter of its pixel clock, four pixels a clock.
+pub const RK3588_FASTEST_DCLK_KHZ: u32 = 600_000;
+
+/// The display clock an RK3588 video port runs at for a picture of `pixel_khz`.
+pub fn rk3588_display_clock_khz(pixel_khz: u32) -> u32 {
+    match pixel_khz > RK3588_FASTEST_DCLK_KHZ {
+        true => pixel_khz / 4,
+        false => pixel_khz,
+    }
+}
 const PORT_INTERRUPT_CLEAR: usize = 0x00a4;
 const PORT_INTERRUPT_RAW: usize = 0x00ac;
 const PORT_INTERRUPT_STRIDE: usize = 0x10;
@@ -316,8 +330,16 @@ impl<R: RegisterIo> Vop2<R> {
         self.route_layers(1);
         if self.chip == Chip::Rk3568 {
             let (enable, mux_shift, polarity_shift) = match mipi {
-                true => (RK3568_MIPI_0, RK3568_MIPI_0_MUX_SHIFT, RK3568_MIPI_POLARITY_SHIFT),
-                false => (RK3568_HDMI, RK3568_HDMI_MUX_SHIFT, RK3568_HDMI_POLARITY_SHIFT),
+                true => (
+                    RK3568_MIPI_0,
+                    RK3568_MIPI_0_MUX_SHIFT,
+                    RK3568_MIPI_POLARITY_SHIFT,
+                ),
+                false => (
+                    RK3568_HDMI,
+                    RK3568_HDMI_MUX_SHIFT,
+                    RK3568_HDMI_POLARITY_SHIFT,
+                ),
             };
             let interfaces = self.regs.read32(DISPLAY_INTERFACES) & !(0x3 << mux_shift);
             self.regs.write32(
@@ -326,15 +348,14 @@ impl<R: RegisterIo> Vop2<R> {
             );
             let polarity = u32::from(timing.horizontal_sync_positive)
                 | u32::from(timing.vertical_sync_positive) << 1;
-            let pins =
-                self.regs.read32(DISPLAY_INTERFACE_POLARITY) & !(0xf << polarity_shift);
+            let pins = self.regs.read32(DISPLAY_INTERFACE_POLARITY) & !(0xf << polarity_shift);
             self.regs.write32(
                 DISPLAY_INTERFACE_POLARITY,
                 pins | polarity << polarity_shift,
             );
         }
         if let (Chip::Rk3588, Vop2Output::Hdmi(hdmi)) = (self.chip, output) {
-            self.route_rk3588_hdmi(hdmi);
+            self.route_rk3588_hdmi(hdmi, timing.clock_khz > RK3588_FASTEST_DCLK_KHZ);
         }
         let control = self.regs.read32(self.port_register(PORT_DISPLAY_CONTROL))
             & !(PORT_STANDBY | PORT_OUT_MODE_MASK);
@@ -431,11 +452,13 @@ impl<R: RegisterIo> Vop2<R> {
         }
     }
 
-    fn route_rk3588_hdmi(&self, hdmi: usize) {
-        self.regs.write32(
-            self.port_register(RK3588_PORT_CLOCK_CONTROL),
-            RK3588_CORE_CLOCK_QUARTER,
-        );
+    fn route_rk3588_hdmi(&self, hdmi: usize, quartered: bool) {
+        let (core, interface) = match quartered {
+            true => (RK3588_CLOCKS_UNDIVIDED, RK3588_CLOCKS_UNDIVIDED),
+            false => (RK3588_CORE_CLOCK_QUARTER, RK3588_HDMI_DIVIDERS),
+        };
+        self.regs
+            .write32(self.port_register(RK3588_PORT_CLOCK_CONTROL), core);
         let port_shift = RK3588_HDMI_PORT_SHIFTS[hdmi];
         let interfaces = self.regs.read32(DISPLAY_INTERFACES) & !(0x3 << port_shift);
         self.regs.write32(
@@ -447,7 +470,7 @@ impl<R: RegisterIo> Vop2<R> {
             & !(RK3588_HDMI_DIVIDERS_MASK << divider_shift);
         self.regs.write32(
             DISPLAY_INTERFACE_CONTROL,
-            dividers | RK3588_HDMI_DIVIDERS << divider_shift,
+            dividers | interface << divider_shift,
         );
         let polarity = self.regs.read32(DISPLAY_INTERFACE_POLARITY);
         self.regs.write32(
@@ -478,7 +501,10 @@ mod tests {
         vop.flip(0x3f00_0000);
         let writes = vop.regs.writes();
         assert!(writes.contains(&(0x1a14, 0x3f00_0000)));
-        assert_eq!(writes.last(), Some(&(CONFIG_DONE, 2 << 16 | 2 | CONFIG_DONE_GLOBAL)));
+        assert_eq!(
+            writes.last(),
+            Some(&(CONFIG_DONE, 2 << 16 | 2 | CONFIG_DONE_GLOBAL))
+        );
     }
 
     #[test]

@@ -4,12 +4,37 @@
 //! SCDC (its HDMI Forum vendor block says so) and gets scrambling and the 1/40 TMDS bit clock
 //! ratio in its `TMDS_Config` register, at DDC address 0x54; its `Scrambler_Status` register
 //! shows when it locked.
+//!
+//! An HDMI 2.1 sink also says in its HDMI Forum block (or the HF-SCDB) the fastest Fixed Rate
+//! Link it trains to and its DSC 1.2 limits, and its video format preference block may name a
+//! CTA format, such as 3840 by 2160 at 120 Hz, as its preferred one ahead of any detailed
+//! timing (#233). An FRL link carries 16 bits of picture in every 18 it sends.
 
 const SCDC_TMDS_CONFIG: u8 = 0x20;
 const SCDC_SCRAMBLING: u8 = 1 << 0;
 const SCDC_HIGH_RATIO: u8 = 1 << 1;
 const CEA_EXTENSION: u8 = 0x02;
 const VENDOR_BLOCK: u8 = 3;
+const EXTENDED_BLOCK: u8 = 7;
+const VIDEO_FORMAT_PREFERENCE: u8 = 13;
+const HDMI_FORUM_SINK_CAPABILITY: u8 = 0x79;
+const FRL_RATE_SHIFT: u8 = 4;
+const DSC_1P2: u8 = 1 << 7;
+const FRL_CODING: (u64, u64) = (18, 16);
+const KILOBITS_PER_GIGABIT: u64 = 1_000_000;
+const UHD_WIDTH: u32 = 3840;
+const UHD_HEIGHT: u32 = 2160;
+const UHD_HORIZONTAL_SYNC: u32 = 88;
+const UHD_HORIZONTAL_BACK_PORCH: u32 = 296;
+const UHD_VERTICAL_BLANK: u32 = 90;
+const UHD_VERTICAL_FRONT_PORCH: u32 = 8;
+const UHD_VERTICAL_SYNC: u32 = 10;
+const UHD_VICS: [(u8, u32, u32); 4] = [
+    (96, 594_000, 5280),
+    (97, 594_000, 4400),
+    (117, 1_188_000, 5280),
+    (118, 1_188_000, 4400),
+];
 const HDMI_OUI: [u8; 3] = [0x03, 0x0c, 0x00];
 const HDMI_FORUM_OUI: [u8; 3] = [0xd8, 0x5d, 0xc4];
 const DEEP_COLOUR_30: u8 = 1 << 4;
@@ -71,6 +96,107 @@ pub fn scdc_tmds_config(scrambling: bool) -> (u8, u8) {
     (SCDC_TMDS_CONFIG, value)
 }
 
+/// An HDMI 2.1 FRL link: its lanes (3 or 4) and each lane's rate in Gbit/s (3, 6, 8, 10, 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrlLink {
+    pub lanes: u8,
+    pub gigabits: u8,
+}
+
+/// The links of HDMI 2.1's FRL rate codes 1 to 6, slowest first.
+pub const FRL_LINKS: [FrlLink; 6] = [
+    FrlLink {
+        lanes: 3,
+        gigabits: 3,
+    },
+    FrlLink {
+        lanes: 3,
+        gigabits: 6,
+    },
+    FrlLink {
+        lanes: 4,
+        gigabits: 6,
+    },
+    FrlLink {
+        lanes: 4,
+        gigabits: 8,
+    },
+    FrlLink {
+        lanes: 4,
+        gigabits: 10,
+    },
+    FrlLink {
+        lanes: 4,
+        gigabits: 12,
+    },
+];
+
+impl FrlLink {
+    /// The link's rate in units of 100 MHz of the LC PLL: lanes times Gbit/s.
+    pub fn rate(&self) -> u32 {
+        u32::from(self.lanes) * u32::from(self.gigabits)
+    }
+
+    /// Its HDMI 2.1 rate code, as SCDC's `Config_1` and the HDMI Forum block give it: 1 to 6.
+    pub fn code(&self) -> u8 {
+        FRL_LINKS
+            .iter()
+            .position(|link| link == self)
+            .map_or(0, |index| index as u8 + 1)
+    }
+
+    /// The link of rate code `code`, `None` for 0 (no FRL) and unknown codes.
+    pub fn of_code(code: u8) -> Option<Self> {
+        FRL_LINKS.get(usize::from(code).checked_sub(1)?).copied()
+    }
+
+    /// The next slower link, `None` below 3 Gbit/s on three lanes.
+    pub fn slower(&self) -> Option<Self> {
+        Self::of_code(self.code().checked_sub(1)?)
+    }
+
+    /// Whether it carries a picture of `pixel_khz` at `bits_per_pixel` after FRL's coding.
+    pub fn carries(&self, pixel_khz: u32, bits_per_pixel: u32) -> bool {
+        let picture = u64::from(pixel_khz) * u64::from(bits_per_pixel);
+        let sent = picture * FRL_CODING.0 / FRL_CODING.1;
+        sent <= u64::from(self.rate()) * KILOBITS_PER_GIGABIT
+    }
+}
+
+/// The link FRL training starts at for a picture of `pixel_khz` at `bits_per_pixel`: the
+/// sink's fastest, when it carries the picture.
+pub fn frl_link_for(sink: &HdmiSink, pixel_khz: u32, bits_per_pixel: u32) -> Option<FrlLink> {
+    FrlLink::of_code(sink.max_frl).filter(|link| link.carries(pixel_khz, bits_per_pixel))
+}
+
+/// The slowest link that still carries a picture of `pixel_khz` at `bits_per_pixel`: as low as
+/// training may fall back.
+pub fn slowest_frl_link_for(pixel_khz: u32, bits_per_pixel: u32) -> Option<FrlLink> {
+    FRL_LINKS
+        .into_iter()
+        .find(|link| link.carries(pixel_khz, bits_per_pixel))
+}
+
+/// The CTA-861 timing of video format `vic`, for the 3840 by 2160 formats at 50, 60, 100 and
+/// 120 Hz.
+pub fn vic_timing(vic: u8) -> Option<crate::edid::Timing> {
+    let &(_, clock_khz, total) = UHD_VICS.iter().find(|(code, ..)| *code == vic)?;
+    let horizontal_blank = total - UHD_WIDTH;
+    Some(crate::edid::Timing {
+        clock_khz,
+        width: UHD_WIDTH,
+        height: UHD_HEIGHT,
+        horizontal_blank,
+        vertical_blank: UHD_VERTICAL_BLANK,
+        horizontal_sync_offset: horizontal_blank - UHD_HORIZONTAL_SYNC - UHD_HORIZONTAL_BACK_PORCH,
+        horizontal_sync_width: UHD_HORIZONTAL_SYNC,
+        vertical_sync_offset: UHD_VERTICAL_FRONT_PORCH,
+        vertical_sync_width: UHD_VERTICAL_SYNC,
+        horizontal_sync_positive: true,
+        vertical_sync_positive: true,
+    })
+}
+
 /// What an HDMI sink's CEA extension says it takes (D787).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HdmiSink {
@@ -82,6 +208,18 @@ pub struct HdmiSink {
     pub scdc: bool,
     /// Whether the sink takes HDMI (its HDMI vendor block is there), not DVI only.
     pub hdmi: bool,
+    /// The FRL rate code of the fastest link it trains to, 0 for none.
+    pub max_frl: u8,
+    /// Whether it decodes DSC 1.2 over FRL.
+    pub dsc_1p2: bool,
+    /// The FRL rate code of the fastest link it takes compressed pictures on.
+    pub dsc_max_frl: u8,
+    /// Its DSC slice code: how many slices at which pixel rate it decodes.
+    pub dsc_max_slices: u8,
+    /// How many kilobytes of compressed line it buffers, less one.
+    pub dsc_chunk_kilobytes: u8,
+    /// The CTA video format its preference block names first, 0 for none.
+    pub preferred_vic: u8,
 }
 
 impl Default for HdmiSink {
@@ -92,6 +230,12 @@ impl Default for HdmiSink {
             deep_colour_36: false,
             scdc: false,
             hdmi: false,
+            max_frl: 0,
+            dsc_1p2: false,
+            dsc_max_frl: 0,
+            dsc_max_slices: 0,
+            dsc_chunk_kilobytes: 0,
+            preferred_vic: 0,
         }
     }
 }
@@ -122,15 +266,42 @@ pub fn hdmi_sink(extension: &[u8]) -> HdmiSink {
                 }
             }
             if block[..3] == HDMI_FORUM_OUI {
-                if let Some(&max) = block.get(4).filter(|&&max| max != 0) {
-                    sink.max_tmds_khz = sink.max_tmds_khz.max(u32::from(max) * TMDS_STEP_KHZ);
+                read_hdmi_forum_block(block, &mut sink);
+            }
+        }
+        if tag == EXTENDED_BLOCK {
+            match block.first() {
+                Some(&HDMI_FORUM_SINK_CAPABILITY) => read_hdmi_forum_block(block, &mut sink),
+                Some(&VIDEO_FORMAT_PREFERENCE) if sink.preferred_vic == 0 => {
+                    sink.preferred_vic = block.get(1).map_or(0, |&code| vic_of_reference(code));
                 }
-                sink.scdc = block.get(5).is_some_and(|flags| flags & SCDC_PRESENT != 0);
+                _ => {}
             }
         }
         at += 1 + length;
     }
     sink
+}
+
+fn read_hdmi_forum_block(block: &[u8], sink: &mut HdmiSink) {
+    if let Some(&max) = block.get(4).filter(|&&max| max != 0) {
+        sink.max_tmds_khz = sink.max_tmds_khz.max(u32::from(max) * TMDS_STEP_KHZ);
+    }
+    sink.scdc = block.get(5).is_some_and(|flags| flags & SCDC_PRESENT != 0);
+    sink.max_frl = block.get(6).map_or(0, |byte| byte >> FRL_RATE_SHIFT);
+    sink.dsc_1p2 = block.get(10).is_some_and(|flags| flags & DSC_1P2 != 0);
+    if let Some(&limits) = block.get(11) {
+        sink.dsc_max_frl = limits >> FRL_RATE_SHIFT;
+        sink.dsc_max_slices = limits & 0x0f;
+    }
+    sink.dsc_chunk_kilobytes = block.get(12).map_or(0, |byte| byte & 0x3f);
+}
+
+fn vic_of_reference(code: u8) -> u8 {
+    match code {
+        1..=127 | 193..=253 => code,
+        _ => 0,
+    }
 }
 
 fn checksummed<const N: usize>(mut frame: [u8; N]) -> [u8; N] {
@@ -176,5 +347,29 @@ mod tests {
         assert!(sink_takes(&sink, 594_000));
         assert!(!sink_takes(&sink, 650_000));
         assert_eq!(scdc_tmds_config(true), (0x20, 0x03));
+    }
+
+    #[test]
+    fn a_hdmi_2_1_sink_offers_its_fastest_link_and_its_preferred_format() {
+        let mut extension = [0u8; 128];
+        extension[..4].copy_from_slice(&[CEA_EXTENSION, 3, 4 + 14 + 3, 0]);
+        extension[4..18].copy_from_slice(&[
+            0x6d, 0xd8, 0x5d, 0xc4, 1, 120, 0x80, 0x50, 0, 0, 0, 0x80, 0x47, 0x05,
+        ]);
+        extension[18..21].copy_from_slice(&[0xe2, VIDEO_FORMAT_PREFERENCE, 118]);
+        let sink = hdmi_sink(&extension);
+        assert!(sink.scdc && sink.dsc_1p2);
+        assert_eq!(
+            (sink.max_frl, sink.dsc_max_frl, sink.dsc_max_slices),
+            (5, 4, 7)
+        );
+        assert_eq!(sink.preferred_vic, 118);
+        let timing = vic_timing(118).unwrap();
+        assert_eq!(timing.refresh_mhz(), 120_000);
+        let link = frl_link_for(&sink, timing.clock_khz, 24).unwrap();
+        assert_eq!((link.lanes, link.gigabits, link.code()), (4, 10, 5));
+        assert_eq!(slowest_frl_link_for(timing.clock_khz, 24), Some(link));
+        assert_eq!(link.slower(), FrlLink::of_code(4));
+        assert!(!FrlLink::of_code(4).unwrap().carries(timing.clock_khz, 24));
     }
 }
