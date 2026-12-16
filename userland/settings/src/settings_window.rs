@@ -1840,6 +1840,17 @@ impl SettingsWindow {
         &self.display
     }
 
+    /// The Display pane's `Screens` list for an agent (displays-multiple-v0.6.md section 5):
+    /// a list drawn nowhere, its value the count, one item a screen with its size and place;
+    /// written only while the Display pane shows several screens.
+    pub fn describe_screens(&self, tree: &mut eggos_toolkit::elements::TreeWriter<'_>) {
+        if self.pane != DISPLAY {
+            return;
+        }
+        let parent = eggos_toolkit::tree::element_of(self.panes[DISPLAY]);
+        crate::input_panes::describe_screens(self.facts(), parent, tree);
+    }
+
     /// The Mouse pane and the Keyboard pane's repeat rows.
     pub fn input_panes(&self) -> &InputPanes {
         &self.inputs

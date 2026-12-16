@@ -429,6 +429,55 @@ fn screens_lines(facts: &Facts) -> (Text<160>, Text<160>) {
     (first, second)
 }
 
+const SCREEN_PLACES: [&str; 4] = [
+    "right of main",
+    "left of main",
+    "above main",
+    "below main",
+];
+
+/// Writes the `Screens` list (#236): a `list` valued with the count, under element `parent`,
+/// and one `list-item` a screen, named for it and valued with its size and its place (`main`,
+/// `mirroring`, or where it sits from the main screen); nothing with one screen.
+pub fn describe_screens(
+    facts: &Facts,
+    parent: u32,
+    tree: &mut eggos_toolkit::elements::TreeWriter<'_>,
+) {
+    use eggos_toolkit::application::EXTRA_ELEMENTS;
+    use eggos_toolkit::elements::{Bounds, Element, Role};
+    let screens = facts.screens();
+    if screens.len() < 2 {
+        return;
+    }
+    let nowhere = Bounds::new(0, 0, 0, 0);
+    let mut count = Text::<32>::new();
+    let _ = write!(count, "{} screens", screens.len());
+    let list = Element::new(EXTRA_ELEMENTS, parent, Role::List, nowhere)
+        .named(b"Screens")
+        .valued(count.as_str().as_bytes());
+    if !tree.push(&list) {
+        return;
+    }
+    let [arrangement, _, side] = facts.screen_settings;
+    for (index, screen) in screens.iter().enumerate() {
+        let place = match (screen.main, arrangement) {
+            (true, _) => "main",
+            (false, 1) => "mirroring",
+            (false, _) => SCREEN_PLACES[side.min(3)],
+        };
+        let mut value = Text::<64>::new();
+        let _ = write!(value, "{} \u{d7} {}, {place}", screen.width, screen.height);
+        let id = EXTRA_ELEMENTS + 1 + index as u32;
+        let item = Element::new(id, EXTRA_ELEMENTS, Role::ListItem, nowhere)
+            .named(screen.name.as_str().as_bytes())
+            .valued(value.as_str().as_bytes());
+        if !tree.push(&item) {
+            return;
+        }
+    }
+}
+
 /// The Display pane's height on a desktop page with `facts`' screens (#231).
 pub fn display_pane_height(facts: &Facts) -> i32 {
     match facts.screens().len() > 1 {
@@ -1247,6 +1296,45 @@ impl InputPanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_screens_are_listed_for_an_agent_with_their_sizes_and_places() {
+        use alloc::string::String;
+        use eggos_toolkit::elements::{MAX_TREE_BYTES, Role, TreeWriter, elements};
+        let facts = Facts {
+            screen_count: 2,
+            ..Facts::example()
+        };
+        let mut bytes = alloc::vec![0u8; MAX_TREE_BYTES];
+        let mut writer = TreeWriter::new(&mut bytes);
+        describe_screens(&facts, 300, &mut writer);
+        let found: alloc::vec::Vec<_> = elements(writer.bytes())
+            .map(|element| {
+                let element = element.unwrap();
+                (
+                    element.role,
+                    String::from_utf8(element.name.to_vec()).unwrap(),
+                    String::from_utf8(element.value.to_vec()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(found[0], (Role::List, "Screens".into(), "2 screens".into()));
+        assert_eq!(
+            found[2],
+            (
+                Role::ListItem,
+                "HDMI 1".into(),
+                "1920 \u{d7} 1080, right of main".into()
+            )
+        );
+        let one = Facts {
+            screen_count: 1,
+            ..Facts::example()
+        };
+        let mut writer = TreeWriter::new(&mut bytes);
+        describe_screens(&one, 300, &mut writer);
+        assert_eq!(writer.count(), 0);
+    }
 
     #[test]
     fn the_scale_line_says_what_the_next_restart_brings() {

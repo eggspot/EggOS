@@ -1935,6 +1935,10 @@ impl Application<CAPACITY> for Settings {
         self.window.tree()
     }
 
+    fn describe_more(&mut self, tree: &mut TreeWriter<'_>) {
+        self.window.describe_screens(tree);
+    }
+
     fn resized(&mut self, width: i32, height: i32) {
         let form = SettingsForm::of(self.window.facts().form_in_use, width, height);
         self.window.set_form_factor(form, width);
