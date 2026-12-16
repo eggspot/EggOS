@@ -713,6 +713,34 @@ extern "C" fn probe_i2c_bus(context: usize, bus: *mut abi::I2cBus) -> bool {
     true
 }
 
+extern "C" fn probe_type_c_plug(
+    _context: usize,
+    phy_start: u64,
+    plug: *mut abi::TypeCPlugState,
+) -> bool {
+    let Some(reported) = reported_type_c_plug(phy_start) else {
+        return false;
+    };
+    if plug.is_null() {
+        return false;
+    }
+    let state = abi::TypeCPlugState {
+        reversed: reported.reversed,
+        lanes: reported.lanes as u8,
+    };
+    // SAFETY: the module passes a writable `TypeCPlugState` it owns for this call.
+    unsafe { plug.write(state) };
+    true
+}
+
+#[cfg_attr(not(any(test, feature = "qualcomm-adsp")), expect(unused_variables))]
+fn reported_type_c_plug(phy_start: u64) -> Option<eggos_drivers::gpu::qualcomm_qmp_dp::TypeCPlug> {
+    #[cfg(any(test, feature = "qualcomm-adsp"))]
+    return super::qualcomm_adsp::type_c_plug(phy_start);
+    #[cfg(not(any(test, feature = "qualcomm-adsp")))]
+    return None;
+}
+
 extern "C" fn probe_bind_pin_interrupt(context: usize, event: usize) -> bool {
     let context = context_of(context);
     let line = i2c_target_of(context).and_then(|target| target.interrupt);
@@ -1716,6 +1744,7 @@ fn offer_with(
         i2c_target: probe_i2c_target,
         i2c_bus: probe_i2c_bus,
         bind_pin_interrupt: probe_bind_pin_interrupt,
+        type_c_plug: probe_type_c_plug,
     };
     let mut binding = Binding::Unbound;
     *PROBING.lock() = address;

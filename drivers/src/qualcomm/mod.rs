@@ -3,7 +3,7 @@
 //! shared memory the processors talk through, GLINK on top of it, and the PMIC GLINK services
 //! that report USB-C plugs and the battery on Snapdragon laptops; the SPMI arbiter to the
 //! PMICs, their WLED backlight, and RPMh's regulators for a panel's supplies (#232); SMD and
-//! the RPM's regulators on older Snapdragons (#234).
+//! the RPM's regulators on older Snapdragons (#234); SMP2P and UCSI over PMIC GLINK (#235).
 
 pub mod glink;
 pub mod mdt;
@@ -13,7 +13,9 @@ pub mod scm;
 pub mod smd;
 pub mod smd_rpm;
 pub mod smem;
+pub mod smp2p;
 pub mod spmi;
+pub mod ucsi_glink;
 pub mod wled;
 
 /// The device tree `compatible` strings of the audio DSPs (ADSP) whose firmware runs the PMIC

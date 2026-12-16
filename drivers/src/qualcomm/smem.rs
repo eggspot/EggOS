@@ -77,6 +77,17 @@ impl<R: RegisterIo> HardwareMutex<R> {
     pub fn unlock(&self, lock: usize) {
         self.regs.write32(self.place(lock), 0);
     }
+
+    /// Frees mutex `lock` when host `host` holds it, as a crashed processor may have left it
+    /// (#235): whether it was that host's.
+    pub fn bust(&self, lock: usize, host: u16) -> bool {
+        let owner = u32::from(host) + 1;
+        if self.regs.read32(self.place(lock)) != owner {
+            return false;
+        }
+        self.regs.write32(self.place(lock), 0);
+        true
+    }
 }
 
 /// A partition: where it starts in the region, how long it is and the cache line its cached

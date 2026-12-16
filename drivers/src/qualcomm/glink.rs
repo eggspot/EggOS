@@ -89,7 +89,33 @@ pub const APCS_LAYOUTS: [(&[u8], usize); 22] = [
 /// The `compatible` string of the inter-processor communication controller (IPCC).
 pub const IPCC_COMPATIBLE: &[u8] = b"qcom,ipcc";
 const IPCC_SEND: usize = 0x0c;
+const IPCC_RECEIVED: usize = 0x10;
+const IPCC_RECEIVE_ENABLE: usize = 0x14;
+const IPCC_RECEIVE_CLEAR: usize = 0x1c;
+const IPCC_NOTHING_RECEIVED: u32 = u32::MAX;
 const IPCC_CLIENT_SHIFT: u32 = 16;
+
+/// Takes every signal waiting at the IPCC whose registers are `regs`, clearing each: whether
+/// one was waiting (#235). Takes no lock, as an interrupt's acknowledgment must.
+pub fn take_ipcc_signals(regs: &impl RegisterIo) -> bool {
+    let mut any = false;
+    loop {
+        let received = regs.read32(IPCC_RECEIVED);
+        if received == IPCC_NOTHING_RECEIVED {
+            return any;
+        }
+        regs.write32(IPCC_RECEIVE_CLEAR, received);
+        any = true;
+    }
+}
+
+/// Lets signal `signal` of IPCC client `client` raise the IPCC's interrupt here.
+pub fn enable_ipcc_signal(regs: &impl RegisterIo, client: u32, signal: u32) {
+    regs.write32(
+        IPCC_RECEIVE_ENABLE,
+        (client << IPCC_CLIENT_SHIFT) | (signal & 0xffff),
+    );
+}
 
 /// The doorbell a GLINK edge's `mboxes` names.
 pub enum Mailbox<R: RegisterIo> {
@@ -311,6 +337,11 @@ impl<R: RegisterIo, D: Doorbell> Glink<R, D> {
         message.extend_from_slice(&second.to_le_bytes());
         message.extend_from_slice(extra);
         self.write(&message)
+    }
+
+    /// Gives SMEM and the doorbell back, as restarting the coprocessor needs (#235).
+    pub fn into_parts(self) -> (Smem<R>, D) {
+        (self.smem, self.doorbell)
     }
 
     /// Starts the version negotiation.

@@ -962,6 +962,14 @@ fn mdp5_dsi_sink(
     Some((sink, lanes as u8))
 }
 
+fn reported_plug(calls: &ProbeCalls, phy_start: u64) -> Option<qualcomm_qmp_dp::TypeCPlug> {
+    let mut state = abi::TypeCPlugState::default();
+    (calls.type_c_plug)(calls.context, phy_start, &mut state).then_some(qualcomm_qmp_dp::TypeCPlug {
+        reversed: state.reversed,
+        lanes: u32::from(state.lanes),
+    })
+}
+
 const DUAL_DSI: &[u8] = b"qcom,dual-dsi-mode";
 
 fn second_dsi(
@@ -1136,10 +1144,11 @@ fn dp_phy(
         .find_map(qualcomm_qmp_dp::Version::of_compatible);
     if let Some(version) = combo {
         let regs = map_ordinal(calls, tree, phy_ordinal)?;
+        let phy_start = phy_node.reg_entries().next().map_or(0, |(start, _)| start);
         return Some(DpPhy::Combo(QmpDpPhy {
             regs,
             version,
-            plug: None,
+            plug: reported_plug(calls, phy_start),
         }));
     }
     let version = if phy_node.is_compatible(qualcomm_edp_phy::VERSION_6_COMPATIBLE) {

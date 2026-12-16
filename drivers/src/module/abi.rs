@@ -8,7 +8,7 @@
 //! [`NetworkPort`].
 
 /// The interface's version; a module of another is refused.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The symbol of a module's entry, an [`Entry`].
 pub const ENTRY: &[u8] = b"eggos_module_entry";
 /// The bytes of a name: a module's or a driver's, UTF-8, zero-padded.
@@ -211,6 +211,17 @@ pub struct ProbeCalls {
     /// Arms the GPIO pin the ACPI device interrupts through to raise the host event `event`
     /// and wake the input thread; false when no GPIO controller serves the pin.
     pub bind_pin_interrupt: extern "C" fn(context: usize, event: usize) -> bool,
+    /// The plug a USB-C port manager reported on the port whose DisplayPort PHY's registers
+    /// start at `phy_start`, into `plug`; false when none reported one (#235).
+    pub type_c_plug: extern "C" fn(context: usize, phy_start: u64, plug: *mut TypeCPlugState) -> bool,
+}
+
+/// A USB-C plug as a port manager reports it: turned over or not, and the DisplayPort lanes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TypeCPlugState {
+    pub reversed: bool,
+    pub lanes: u8,
 }
 
 /// What [`I2cTarget::descriptor_register`] holds when the firmware names no register.

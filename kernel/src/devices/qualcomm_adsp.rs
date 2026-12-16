@@ -8,8 +8,17 @@
 //! each USB-C port's orientation, DisplayPort lanes and hot-plug, which the DisplayPort output
 //! takes over the firmware's guess, and the battery's charge and line power, which go into the
 //! machine's power state beside the other power sources.
+//!
+//! The thread sleeps until the ADSP interrupts it (#235): the GLINK edge's and SMP2P's signals
+//! arrive through the IPCC, whose own interrupt takes and clears them, or straight from the GIC;
+//! RPMh's votes wait on the RSC's completion interrupt. Over SMP2P the ADSP says it is ready and
+//! that it took over its power votes, which then drop to their lowest corner; when it says it
+//! crashed, the driver reads why from SMEM, asks it to stop, has TrustZone shut it down, frees
+//! the SMEM mutex it may hold and starts it again. UCSI over the same channel reports each
+//! USB-C connector's partner, data role and power role.
 
 use super::dma::DmaRegion;
+use super::interrupts::{self, DeviceEvents, Handler};
 use super::qualcomm_pmic::{Rails, SMEM_COMPATIBLE, mailbox, rails, shared_memory};
 use super::{Deadline, DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
 use crate::sync::SpinLock;
@@ -17,19 +26,22 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::dma::DmaMemory;
 use eggos_drivers::gpu::qualcomm_qmp_dp::TypeCPlug;
 use eggos_drivers::io::Mmio;
-use eggos_drivers::qualcomm::glink::{Event, Glink, Mailbox};
+use eggos_drivers::qualcomm::glink::{self, Event, Glink, Mailbox};
 use eggos_drivers::qualcomm::pmic_glink::{self, PortReport, Report};
 use eggos_drivers::qualcomm::rpmh;
 use eggos_drivers::qualcomm::scm::{Scm, SecureMonitor};
 use eggos_drivers::qualcomm::smem::{self, HardwareMutex, Smem};
+use eggos_drivers::qualcomm::smp2p::{self, Smp2p, q6};
+use eggos_drivers::qualcomm::ucsi_glink::{ConnectorStatus, Ucsi};
 use eggos_drivers::qualcomm::{ADSP_COMPATIBLE, ADSP_RAILS, mdt};
-use eggos_hal::{PhysicalRange, Platform, fdt};
+use eggos_hal::fdt::InterruptSpecifier;
+use eggos_hal::{DeviceLine, PhysicalRange, Platform, fdt};
 
 pub static QUALCOMM_ADSP_DRIVER: DriverDescriptor = DriverDescriptor {
     name: "qualcomm-adsp",
@@ -50,6 +62,14 @@ const LOCK_TIMEOUT_MS: u64 = 1000;
 const PARTITION_TRIES: u32 = 50;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STATUS_EVERY_POLLS: u32 = 600;
+const STATUS_EVERY_MS: u64 = 30_000;
+const STOP_TIMEOUT_MS: u64 = 5_000;
+const CRASH_REASON_ITEM: u16 = 423;
+const CRASH_REASON_BYTES: usize = 64;
+const SMP2P_COMPATIBLE: &[u8] = b"qcom,smp2p";
+const RSC_COMPATIBLE: &[u8] = b"qcom,rpmh-rsc";
+const IPCC_REGISTER_BYTES: usize = 0x40;
+const LOCK_TRIES: u32 = 1000;
 const FIRST_BATTERY: u32 = 0;
 
 struct Carveout {
@@ -64,6 +84,13 @@ struct Image {
     carveout: Carveout,
 }
 
+struct Smp2pPlace {
+    smem: Smem<Mmio>,
+    items: (u16, u16),
+    hosts: (u16, u16),
+    mailbox: Mailbox<Mmio>,
+}
+
 struct Found {
     images: Vec<Image>,
     rails: Option<Rails>,
@@ -71,6 +98,7 @@ struct Found {
     mutex: Option<(HardwareMutex<Mmio>, usize)>,
     remote: u16,
     mailbox: Mailbox<Mmio>,
+    smp2p: Option<Smp2pPlace>,
 }
 
 struct Port {
@@ -78,12 +106,18 @@ struct Port {
     phy_start: u64,
     plug: Option<TypeCPlug>,
     hot_plug: bool,
+    status: Option<ConnectorStatus>,
 }
 
 static FOUND: SpinLock<Option<Found>> = SpinLock::new(None);
 static PORTS: SpinLock<Vec<Port>> = SpinLock::new(Vec::new());
 static STATUS: SpinLock<&'static str> = SpinLock::new("no ADSP");
 static HOT_PLUG_EVENTS: AtomicU32 = AtomicU32::new(0);
+static ADSP_EVENTS: DeviceEvents = DeviceEvents::new();
+static RSC_EVENTS: DeviceEvents = DeviceEvents::new();
+static ADSP_INTERRUPTS: AtomicBool = AtomicBool::new(false);
+static RSC_INTERRUPT: AtomicBool = AtomicBool::new(false);
+static LAST_CRASH: SpinLock<String> = SpinLock::new(String::new());
 
 fn set_status(words: &'static str) {
     *STATUS.lock() = words;
@@ -112,6 +146,20 @@ pub fn display_port_hot_plug(phy_start: u64) -> Option<bool> {
         .iter()
         .find(|port| port.phy_start == phy_start)
         .map(|port| port.hot_plug)
+}
+
+/// Why the ADSP last crashed, as its firmware wrote it in SMEM; empty when it has not.
+pub fn last_crash() -> String {
+    LAST_CRASH.lock().clone()
+}
+
+/// Each USB-C connector's state as UCSI last reported it: the port number and its status.
+pub fn type_c_ports() -> Vec<(u8, ConnectorStatus)> {
+    PORTS
+        .lock()
+        .iter()
+        .filter_map(|port| Some((port.number, port.status?)))
+        .collect()
 }
 
 /// How many times a DisplayPort sink was plugged, unplugged or raised a hot-plug interrupt on
@@ -246,6 +294,7 @@ fn note_ports(tree: &fdt::Fdt<'static>) {
             phy_start,
             plug: None,
             hot_plug: false,
+            status: None,
         });
     }
 }
@@ -282,11 +331,170 @@ fn probe(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
         mutex: hardware_mutex(probe, &tree),
         remote,
         mailbox: mailbox(probe, &tree, edge).map_err(refused)?,
+        smp2p: None,
     };
+    let smp2p_ordinal = smp2p_node(&tree, remote);
+    let found = Found {
+        smp2p: smp2p_ordinal.and_then(|node| smp2p_place(probe, &tree, node, remote)),
+        ..found
+    };
+    let interrupting = connect_adsp_interrupts(probe, &tree, [Some(edge), smp2p_ordinal]);
+    ADSP_INTERRUPTS.store(interrupting, Ordering::Release);
+    RSC_INTERRUPT.store(connect_rsc_interrupt(probe, &tree), Ordering::Release);
     note_ports(&tree);
     *FOUND.lock() = Some(found);
     set_status("waiting for the ADSP firmware");
     Ok(())
+}
+
+fn smp2p_node(tree: &fdt::Fdt<'static>, remote: u16) -> Option<usize> {
+    tree.nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .find(|(ordinal, node)| {
+            let remote_pid = tree
+                .property(*ordinal, b"qcom,remote-pid")
+                .and_then(|value| device_tree::cell(value, 0));
+            node.enabled
+                && node.is_compatible(SMP2P_COMPATIBLE)
+                && remote_pid == Some(u32::from(remote))
+        })
+        .map(|(ordinal, _)| ordinal)
+}
+
+fn smp2p_place(
+    probe: &mut dyn Probe,
+    tree: &fdt::Fdt<'static>,
+    node: usize,
+    remote: u16,
+) -> Option<Smp2pPlace> {
+    let items = tree.property(node, b"qcom,smem")?;
+    let local = tree
+        .property(node, b"qcom,local-pid")
+        .and_then(|value| device_tree::cell(value, 0))
+        .unwrap_or(0) as u16;
+    Some(Smp2pPlace {
+        smem: shared_memory(probe, tree).ok()?,
+        items: (
+            device_tree::cell(items, 0)? as u16,
+            device_tree::cell(items, 1)? as u16,
+        ),
+        hosts: (local, remote),
+        mailbox: mailbox(probe, tree, node).ok()?,
+    })
+}
+
+fn interrupt_of(tree: &fdt::Fdt<'static>, node: usize, index: usize) -> Option<InterruptSpecifier> {
+    let cells_of = |phandle: u32| {
+        tree.with_phandle(phandle)
+            .and_then(|parent| tree.property(parent, b"#interrupt-cells"))
+            .and_then(|value| device_tree::cell(value, 0))
+    };
+    tree.nodes()
+        .map_while(Result::ok)
+        .nth(node)?
+        .interrupt_specifiers(cells_of)
+        .nth(index)
+}
+
+fn acknowledge_nothing(_: usize) {}
+
+fn acknowledge_ipcc(context: usize) {
+    // SAFETY: `context` is the IPCC's register window, which probe mapped for good.
+    let regs = unsafe { Mmio::new(context, IPCC_REGISTER_BYTES) };
+    glink::take_ipcc_signals(&regs);
+}
+
+fn connect_line(
+    probe: &mut dyn Probe,
+    line: DeviceLine,
+    (acknowledge, context): (fn(usize), usize),
+    events: &'static DeviceEvents,
+) -> bool {
+    let handler = Handler {
+        acknowledge,
+        context,
+        events,
+    };
+    match interrupts::connect(line, handler) {
+        Ok(()) => {
+            probe.interrupt_connected(line);
+            true
+        }
+        Err(_) => {
+            probe.release_interrupt(line);
+            false
+        }
+    }
+}
+
+fn connect_adsp_interrupts(
+    probe: &mut dyn Probe,
+    tree: &fdt::Fdt<'static>,
+    nodes: [Option<usize>; 2],
+) -> bool {
+    let mut ipcc: Option<(usize, usize)> = None;
+    let mut connected = false;
+    for node in nodes.into_iter().flatten() {
+        let Some(specifier) = interrupt_of(tree, node, 0) else {
+            continue;
+        };
+        let controller = tree.with_phandle(specifier.controller);
+        let through_ipcc = controller.is_some_and(|controller| {
+            device_tree::is_compatible(tree, controller, glink::IPCC_COMPATIBLE)
+        });
+        match (through_ipcc, controller) {
+            (true, Some(controller)) => {
+                let window = match ipcc {
+                    Some((_, window)) => Some(window),
+                    None => tree.registers(controller).and_then(|(start, bytes)| {
+                        probe
+                            .map_window(PhysicalRange::from_start_length(start, bytes))
+                            .ok()
+                    }),
+                };
+                let Some(window) = window else {
+                    continue;
+                };
+                // SAFETY: `window` maps the IPCC's registers as device memory for good.
+                let regs = unsafe { Mmio::new(window, IPCC_REGISTER_BYTES) };
+                glink::enable_ipcc_signal(&regs, specifier.cells[0], specifier.cells[1]);
+                ipcc = Some((controller, window));
+            }
+            _ => {
+                if let Ok(line) = probe.route_interrupt(&specifier) {
+                    connected |= connect_line(probe, line, (acknowledge_nothing, 0), &ADSP_EVENTS);
+                }
+            }
+        }
+    }
+    if let Some((controller, window)) = ipcc
+        && let Some(specifier) = interrupt_of(tree, controller, 0)
+        && let Ok(line) = probe.route_interrupt(&specifier)
+    {
+        connected |= connect_line(probe, line, (acknowledge_ipcc, window), &ADSP_EVENTS);
+    }
+    connected
+}
+
+fn connect_rsc_interrupt(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>) -> bool {
+    let Some(rsc) = tree.compatible(RSC_COMPATIBLE) else {
+        return false;
+    };
+    let Some(drv) = tree
+        .property(rsc, b"qcom,drv-id")
+        .and_then(|value| device_tree::cell(value, 0))
+    else {
+        return false;
+    };
+    let Some(specifier) = interrupt_of(tree, rsc, drv as usize) else {
+        return false;
+    };
+    let Ok(line) = probe.route_masked_interrupt(&specifier) else {
+        return false;
+    };
+    RSC_EVENTS.set_masked_line(line);
+    connect_line(probe, line, (acknowledge_nothing, 0), &RSC_EVENTS)
 }
 
 struct Monitor<P: Platform>(PhantomData<P>);
@@ -357,25 +565,38 @@ fn boot_image<P: Platform>(scm: &mut Scm<Monitor<P>>, image: &Image) -> Result<(
     started
 }
 
+fn rsc_wait<P: Platform>(milliseconds: u64) -> impl FnMut() -> bool {
+    let mut deadline = Deadline::after::<P>(milliseconds);
+    let interrupting = RSC_INTERRUPT.load(Ordering::Acquire);
+    let mut seen = RSC_EVENTS.raised();
+    move || match interrupting {
+        true => deadline.sleep_until_raised(&RSC_EVENTS, &mut seen),
+        false => deadline.keep_waiting(),
+    }
+}
+
 fn vote_rails<P: Platform>(rails: &Rails) {
     for rail in ADSP_RAILS {
-        let mut deadline = Deadline::after::<P>(VOTE_TIMEOUT_MS);
-        if !rpmh::vote_highest_corner(&rails.database, &rails.rsc, rail, &mut || {
-            deadline.keep_waiting()
-        }) {
+        let mut wait = rsc_wait::<P>(VOTE_TIMEOUT_MS);
+        if !rpmh::vote_highest_corner(&rails.database, &rails.rsc, rail, &mut wait) {
             set_status("RPMh did not take the ADSP's power vote");
         }
     }
 }
 
-fn open_edge<P: Platform>(found: Found) -> Result<Glink<Mmio, Mailbox<Mmio>>, &'static str> {
-    let Found {
-        smem,
-        mutex,
-        remote,
-        mailbox,
-        ..
-    } = found;
+fn drop_proxy_votes<P: Platform>(rails: &Rails) {
+    for rail in ADSP_RAILS {
+        let mut wait = rsc_wait::<P>(VOTE_TIMEOUT_MS);
+        rpmh::vote_lowest_corner(&rails.database, &rails.rsc, rail, &mut wait);
+    }
+}
+
+fn open_edge<P: Platform>(
+    smem: Smem<Mmio>,
+    mutex: &Option<(HardwareMutex<Mmio>, usize)>,
+    remote: u16,
+    mailbox: Mailbox<Mmio>,
+) -> Result<Glink<Mmio, Mailbox<Mmio>>, &'static str> {
     let mut partition = None;
     for _ in 0..PARTITION_TRIES {
         partition = smem.partition(remote);
@@ -385,14 +606,14 @@ fn open_edge<P: Platform>(found: Found) -> Result<Glink<Mmio, Mailbox<Mmio>>, &'
         crate::thread::sleep::<P>(POLL_INTERVAL);
     }
     let partition = partition.ok_or("SMEM has no partition shared with the ADSP")?;
-    if let Some((mutex, lock)) = &mutex {
+    if let Some((mutex, lock)) = mutex {
         let mut deadline = Deadline::after::<P>(LOCK_TIMEOUT_MS);
         if !mutex.lock(*lock, &mut || deadline.keep_waiting()) {
             return Err("SMEM's hardware mutex stayed taken");
         }
     }
     let edge = Glink::new(smem, partition, mailbox);
-    if let Some((mutex, lock)) = &mutex {
+    if let Some((mutex, lock)) = mutex {
         mutex.unlock(*lock);
     }
     edge.map_err(|_| "SMEM has no room for GLINK's rings")
@@ -438,16 +659,129 @@ fn answer<P: Platform>(message: &[u8], outgoing: &mut VecDeque<Vec<u8>>, full_ch
     }
 }
 
-fn serve<P: Platform>(mut edge: Glink<Mmio, Mailbox<Mmio>>) {
+fn record_connectors(ucsi: &Ucsi) {
+    let mut ports = PORTS.lock();
+    for (index, status) in ucsi.statuses.iter().enumerate() {
+        let Some(status) = status else {
+            continue;
+        };
+        if let Some(port) = ports
+            .iter_mut()
+            .find(|port| usize::from(port.number) == index)
+        {
+            port.status = Some(*status);
+        }
+    }
+}
+
+struct Signals {
+    smp2p: Option<Smp2p<Mmio, Mailbox<Mmio>>>,
+    stop_entry: Option<usize>,
+    handed_over: bool,
+}
+
+impl Signals {
+    fn new(
+        place: Option<Smp2pPlace>,
+        mutex: &Option<(HardwareMutex<Mmio>, usize)>,
+        remote: u16,
+    ) -> Self {
+        let smp2p = place.and_then(|place| {
+            let partition = place.smem.partition(remote)?;
+            if let Some((mutex, lock)) = mutex {
+                let mut tries = 0u32;
+                if !mutex.lock(*lock, &mut || {
+                    tries += 1;
+                    tries < LOCK_TRIES
+                }) {
+                    return None;
+                }
+            }
+            let made = Smp2p::new(
+                place.smem,
+                partition,
+                place.items,
+                place.hosts,
+                place.mailbox,
+            );
+            if let Some((mutex, lock)) = mutex {
+                mutex.unlock(*lock);
+            }
+            made.ok()
+        });
+        let mut signals = Self {
+            smp2p,
+            stop_entry: None,
+            handed_over: false,
+        };
+        signals.stop_entry = signals
+            .smp2p
+            .as_mut()
+            .and_then(|state| state.entry(smp2p::MASTER_KERNEL).ok());
+        signals
+    }
+
+    fn remote(&self) -> u32 {
+        self.smp2p
+            .as_ref()
+            .and_then(|smp2p| smp2p.inbound(smp2p::SLAVE_KERNEL))
+            .unwrap_or(0)
+    }
+
+    fn set_stop(&mut self, stop: bool) {
+        if let (Some(smp2p), Some(entry)) = (self.smp2p.as_mut(), self.stop_entry) {
+            smp2p.update(entry, q6::STOP, if stop { q6::STOP } else { 0 });
+        }
+    }
+}
+
+enum Ended {
+    Crashed(Glink<Mmio, Mailbox<Mmio>>),
+    Failed,
+}
+
+fn wait_for_signal<P: Platform>(seen: &mut u64) -> bool {
+    match ADSP_INTERRUPTS.load(Ordering::Acquire) {
+        true => {
+            let before = *seen;
+            let mut deadline = Deadline::after::<P>(STATUS_EVERY_MS);
+            deadline.sleep_until_raised(&ADSP_EVENTS, seen);
+            *seen == before
+        }
+        false => {
+            crate::thread::sleep::<P>(POLL_INTERVAL);
+            false
+        }
+    }
+}
+
+fn serve<P: Platform>(
+    mut edge: Glink<Mmio, Mailbox<Mmio>>,
+    signals: &mut Signals,
+    rails: &Option<Rails>,
+) -> Ended {
     let channel = edge.listen(pmic_glink::CHANNEL);
     if edge.start().is_err() {
-        return set_status("GLINK's ring to the ADSP is full");
+        set_status("GLINK's ring to the ADSP is full");
+        return Ended::Failed;
     }
     set_status("waiting for the ADSP's PMIC services");
     let mut outgoing: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut ucsi = Ucsi::default();
     let mut full_charge = 0;
     let mut polls = 0u32;
+    let mut seen = ADSP_EVENTS.raised();
     loop {
+        let remote = signals.remote();
+        if remote & q6::FATAL != 0 {
+            return Ended::Crashed(edge);
+        }
+        if remote & q6::HANDOVER != 0 && !signals.handed_over {
+            signals.handed_over = true;
+            if let Some(rails) = rails {
+                drop_proxy_votes::<P>(rails);
+            }
+        }
         for event in edge.poll() {
             match event {
                 Event::Opened(opened) if opened == channel => {
@@ -457,9 +791,18 @@ fn serve<P: Platform>(mut edge: Glink<Mmio, Mailbox<Mmio>>) {
                         pmic_glink::battery_notifications_on().to_vec(),
                         pmic_glink::battery_info_request(FIRST_BATTERY).to_vec(),
                     ]);
+                    outgoing.extend(ucsi.start());
                 }
                 Event::Message(from, message) if from == channel => {
-                    answer::<P>(&message, &mut outgoing, &mut full_charge);
+                    match ucsi.on_message(&message) {
+                        Some(replies) => {
+                            outgoing.extend(replies);
+                            if ucsi.take_changed() {
+                                record_connectors(&ucsi);
+                            }
+                        }
+                        None => answer::<P>(&message, &mut outgoing, &mut full_charge),
+                    }
                 }
                 Event::Closed(closed) if closed == channel => {
                     set_status("the ADSP closed its PMIC services");
@@ -475,28 +818,107 @@ fn serve<P: Platform>(mut edge: Glink<Mmio, Mailbox<Mmio>>) {
             outgoing.pop_front();
         }
         polls += 1;
-        if polls >= STATUS_EVERY_POLLS && edge.is_open(channel) {
+        let timed_out = wait_for_signal::<P>(&mut seen);
+        let refresh = match ADSP_INTERRUPTS.load(Ordering::Acquire) {
+            true => timed_out,
+            false => polls >= STATUS_EVERY_POLLS,
+        };
+        if refresh && edge.is_open(channel) {
             polls = 0;
             outgoing.push_back(pmic_glink::battery_status_request(FIRST_BATTERY).to_vec());
         }
-        crate::thread::sleep::<P>(POLL_INTERVAL);
     }
 }
 
-fn bring_up<P: Platform>(mut found: Found) {
-    if let Some(rails) = &found.rails {
-        vote_rails::<P>(rails);
+fn note_crash_reason(smem: &Smem<Mmio>, remote: u16) {
+    let Some(partition) = smem.partition(remote) else {
+        return;
+    };
+    let Ok(Some(item)) = smem.get(&partition, CRASH_REASON_ITEM) else {
+        return;
+    };
+    let mut reason = [0u8; CRASH_REASON_BYTES];
+    for (index, byte) in reason.iter_mut().enumerate().take(item.bytes) {
+        *byte = smem.memory.read8(item.at + index);
     }
-    let mut scm = Scm::new(Monitor::<P>(PhantomData));
-    set_status("starting the ADSP");
-    for image in core::mem::take(&mut found.images) {
-        if let Err(reason) = boot_image::<P>(&mut scm, &image) {
-            return set_status(reason);
+    let end = reason
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(reason.len());
+    *LAST_CRASH.lock() = String::from_utf8_lossy(&reason[..end]).into_owned();
+}
+
+fn stop<P: Platform>(scm: &mut Scm<Monitor<P>>, signals: &mut Signals, peripheral: u32) {
+    signals.set_stop(true);
+    let mut deadline = Deadline::after::<P>(STOP_TIMEOUT_MS);
+    let mut seen = ADSP_EVENTS.raised();
+    while signals.remote() & q6::STOP_ACKNOWLEDGED == 0 {
+        let ahead = match ADSP_INTERRUPTS.load(Ordering::Acquire) {
+            true => deadline.sleep_until_raised(&ADSP_EVENTS, &mut seen),
+            false => {
+                crate::thread::sleep::<P>(POLL_INTERVAL);
+                deadline.keep_waiting()
+            }
+        };
+        if !ahead {
+            break;
         }
     }
-    match open_edge::<P>(found) {
-        Ok(edge) => serve::<P>(edge),
-        Err(reason) => set_status(reason),
+    if scm.pas_shutdown(peripheral).is_err() {
+        set_status("TrustZone did not shut the ADSP down");
+    }
+    signals.set_stop(false);
+    signals.handed_over = false;
+}
+
+fn boot<P: Platform>(
+    scm: &mut Scm<Monitor<P>>,
+    images: &[Image],
+    rails: &Option<Rails>,
+) -> Result<(), &'static str> {
+    if let Some(rails) = rails {
+        vote_rails::<P>(rails);
+    }
+    set_status("starting the ADSP");
+    for image in images {
+        boot_image::<P>(scm, image)?;
+    }
+    Ok(())
+}
+
+fn bring_up<P: Platform>(found: Found) {
+    let Found {
+        images,
+        rails,
+        smem,
+        mutex,
+        remote,
+        mailbox,
+        smp2p,
+    } = found;
+    let mut scm = Scm::new(Monitor::<P>(PhantomData));
+    let mut signals = Signals::new(smp2p, &mutex, remote);
+    let mut parts = (smem, mailbox);
+    let peripheral = images.first().map_or(0, |image| image.peripheral);
+    loop {
+        if let Err(reason) = boot::<P>(&mut scm, &images, &rails) {
+            return set_status(reason);
+        }
+        let edge = match open_edge::<P>(parts.0, &mutex, remote, parts.1) {
+            Ok(edge) => edge,
+            Err(reason) => return set_status(reason),
+        };
+        let edge = match serve::<P>(edge, &mut signals, &rails) {
+            Ended::Crashed(edge) => edge,
+            Ended::Failed => return,
+        };
+        set_status("the ADSP crashed: restarting it");
+        parts = edge.into_parts();
+        note_crash_reason(&parts.0, remote);
+        stop::<P>(&mut scm, &mut signals, peripheral);
+        if let Some((mutex, lock)) = &mutex {
+            mutex.bust(*lock, remote);
+        }
     }
 }
 

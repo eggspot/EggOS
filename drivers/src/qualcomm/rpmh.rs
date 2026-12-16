@@ -291,6 +291,20 @@ pub fn vote_highest_corner<D: RegisterIo, R: RegisterIo>(
     rsc.write_active(resource.address, highest as u32, keep_waiting)
 }
 
+/// Votes power rail `name` down to its lowest corner again, as once a coprocessor took over
+/// its own votes (#235): whether RPMh took the vote.
+pub fn vote_lowest_corner<D: RegisterIo, R: RegisterIo>(
+    database: &CommandDatabase<D>,
+    rsc: &Rsc<R>,
+    name: &[u8],
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> bool {
+    let Some(resource) = database.resource(name) else {
+        return false;
+    };
+    rsc.write_active(resource.address, 0, keep_waiting)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
