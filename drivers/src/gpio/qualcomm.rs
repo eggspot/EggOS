@@ -3,7 +3,8 @@
 //! in/out register right after it, its pair `0x1000` from the next pin's within its tile. The
 //! SDM845 keeps its tiles in one window at fixed offsets; the SC7180, SM8150 and SM8250 (#232)
 //! put each tile in a window the device tree names (`reg-names`); the MSM8916, MSM8996, SC7280,
-//! SM8350 and later chips have one flat window.
+//! SM8350 and later chips have one flat window. A pin can also be handed to one of its
+//! functions, such as the MSM8916's secondary MI2S lines (#234).
 
 use crate::io::RegisterIo;
 
@@ -26,6 +27,10 @@ const PIN_STRIDE: usize = 0x1000;
 const CONFIG: usize = 0x0;
 const FUNCTION_MASK: u32 = 0xf << 2;
 const OUTPUT_ENABLED: u32 = 1 << 9;
+const FUNCTION_SHIFT: u32 = 2;
+const PULL_MASK: u32 = 0x3;
+const DRIVE_SHIFT: u32 = 6;
+const DRIVE_MASK: u32 = 0x7 << 6;
 const IN_OUT: usize = 0x4;
 const OUTPUT_HIGH: u32 = 1 << 1;
 
@@ -199,6 +204,18 @@ pub fn drive<R: RegisterIo>(regs: &R, offset: usize, high: bool) {
     };
     regs.write32(offset + IN_OUT, level | wanted);
     regs.write32(offset + CONFIG, config | OUTPUT_ENABLED);
+}
+
+/// Hands the pin whose registers sit at `offset` of `regs` to its function `function`, with
+/// no pull and a drive of `milliamps` (2 to 16).
+pub fn select_function<R: RegisterIo>(regs: &R, offset: usize, function: u32, milliamps: u32) {
+    let drive = (milliamps.clamp(2, 16) / 2 - 1) << DRIVE_SHIFT;
+    let config =
+        regs.read32(offset + CONFIG) & !(FUNCTION_MASK | PULL_MASK | DRIVE_MASK | OUTPUT_ENABLED);
+    regs.write32(
+        offset + CONFIG,
+        config | (function << FUNCTION_SHIFT) & FUNCTION_MASK | drive,
+    );
 }
 
 #[cfg(test)]

@@ -59,6 +59,8 @@ Linux's `disp/mdp5/mdp5_cfg.c`, `mdp5_ctl.c`, `mdp5_cmd_encoder.c` and `mdp5_smp
 `mdp5_encoder.c`, `mdp5_cmd_encoder.c` and `mdp5_ctl.c` as of v5.4 (split display and control
 path pairing), the register description `registers/display/mdp5.xml`, `dsi/phy/dsi_phy_28nm.c`,
 and `drivers/clk/qcom/mmcc-msm8974.c`, `mmcc-msm8996.c` and `gcc-msm8916.c`.
+The ADV7533's I2S audio input, N and CTS and audio InfoFrame (`adv7533.rs`, #234) were learned
+the same way from Linux's `drivers/gpu/drm/bridge/adv7511/adv7511_audio.c` and `adv7511.h`.
 The MSM8916's DSI path (#224): the DSI host and 28 nm PHY (`qualcomm_dsi.rs`), the MDP5's
 shared-memory allocation, the QUP I2C controller (`../i2c/qup.rs`) and the ADV7533 bridge
 (`adv7533.rs`) were learned the same way from Linux's `disp/mdp5/mdp5_smp.c`, `dsi/dsi_host.c`,

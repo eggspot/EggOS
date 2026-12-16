@@ -970,12 +970,16 @@ fn second_dsi(
     tree: &fdt::Fdt<'_>,
     first: usize,
 ) -> Option<SecondDsi<Mmio>> {
-    let (host, host_node) = tree.nodes().map_while(Result::ok).enumerate().find(|(ordinal, node)| {
-        *ordinal != first
-            && node.enabled
-            && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
-            && tree.property(*ordinal, DUAL_DSI).is_some()
-    })?;
+    let (host, host_node) = tree
+        .nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .find(|(ordinal, node)| {
+            *ordinal != first
+                && node.enabled
+                && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+                && tree.property(*ordinal, DUAL_DSI).is_some()
+        })?;
     let phy_ordinal = device_tree::follow(tree, host, b"phys")?;
     let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
     Some(SecondDsi {

@@ -1,8 +1,10 @@
 //! Sound devices (D773): what every sound driver shares (the PCM format the mixer hands them,
 //! interleaved signed 16-bit little-endian frames) and Intel High Definition Audio
-//! ([`hda`]); the virtio sound device is [`crate::virtio::sound`].
+//! ([`hda`]); the virtio sound device is [`crate::virtio::sound`]; the MSM8916's LPASS for the
+//! DragonBoard 410c's HDMI audio ([`qualcomm_lpass`]).
 
 pub mod hda;
+pub mod qualcomm_lpass;
 
 /// The bytes of one stereo 16-bit frame.
 pub const FRAME_BYTES: usize = 4;

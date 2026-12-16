@@ -262,6 +262,26 @@ impl<R: RegisterIo> Mdp5Dsi<R> {
         fits.then_some((timing, hdmi))
     }
 
+    /// Starts the ADV7533's I2S audio input for the mode at `timing`, `channels` channels at
+    /// 48 kHz; an error when the host drives a panel.
+    pub fn start_bridge_audio(
+        &mut self,
+        timing: &crate::edid::Timing,
+        channels: u8,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), &'static str> {
+        let DsiSink::Bridge { i2c, address, .. } = &mut self.sink else {
+            return Err("the DSI host drives a panel, not an HDMI bridge");
+        };
+        let mut bridge = Adv7533 {
+            bus: i2c,
+            address: *address,
+        };
+        bridge
+            .start_audio(timing.clock_khz, channels, keep_waiting)
+            .map_err(|_| "the HDMI bridge did not take audio")
+    }
+
     fn power_panel(&self, pause: &mut dyn FnMut(u32)) {
         if let DsiSink::Panel { enable, reset, .. } = &self.sink {
             if let Some(enable) = enable {

@@ -3,7 +3,8 @@
 //! map at addresses it is told. Powered up with hot-plug forced, it reads the screen's EDID
 //! itself into its EDID map once asked for a segment; then its DSI receiver takes the lanes and
 //! its timing generator the mode, and its HDMI side runs in DVI mode, or in HDMI mode with an
-//! AVI InfoFrame for an HDMI sink (#229).
+//! AVI InfoFrame for an HDMI sink (#229). Its I2S input takes 16-bit audio at 48 kHz, sent on
+//! with N 6144, the CTS the mode's TMDS clock gives and an audio InfoFrame (#234).
 
 use crate::i2c::I2cBus;
 
@@ -55,6 +56,32 @@ const DSI_ENABLE: u8 = 0x03;
 const DSI_ON: u8 = 0x89;
 const AUDIO_OFF: u8 = 0x55;
 const EDID_CHUNK: usize = 14;
+const AUDIO_N: u8 = 0x01;
+const AUDIO_CTS: u8 = 0x07;
+const AUDIO_SOURCE: u8 = 0x0a;
+const AUDIO_SOURCE_MASK: u8 = 0x70;
+const AUDIO_CONFIG: u8 = 0x0b;
+const SPDIF_RECEIVER: u8 = 1 << 7;
+const BIT_CLOCK_INVERTED: u8 = 1 << 6;
+const I2S_CONFIG: u8 = 0x0c;
+const I2S_FORMAT_MASK: u8 = 0x03;
+const I2S_0_ENABLED: u8 = 1 << 2;
+const AUDIO_CONFIG_1: u8 = 0x12;
+const NOT_COPYRIGHTED: u8 = 1 << 5;
+const SAMPLE_LENGTH: u8 = 0x14;
+const SAMPLE_LENGTH_MASK: u8 = 0x0f;
+const SIXTEEN_BITS: u8 = 0x2;
+const SAMPLE_RATE: u8 = 0x15;
+const SAMPLE_RATE_MASK: u8 = 0xf0;
+const FORTY_EIGHT_KHZ: u8 = 0x2 << 4;
+const AUDIO_INFOFRAME_HELD: u8 = 1 << 5;
+const AUDIO_INFOFRAME_VERSION: u8 = 0x70;
+const AUDIO_PACKETS: u8 = 1 << 3 | 1 << 5 | 1 << 6;
+const GENERAL_CONTROL: u8 = 0x4b;
+const AV_MUTE_MASK: u8 = 1 << 7 | 1 << 6;
+const AV_MUTE_CLEARED: u8 = 1 << 7;
+const AUDIO_RATE_HZ: u64 = 48_000;
+const AUDIO_N_48_KHZ: u32 = 6144;
 
 /// Why the bridge did not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +106,13 @@ impl<B: I2cBus> Adv7533<'_, B> {
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), BridgeError> {
         self.bus
-            .transfer(u16::from(map), false, &[register, value], &mut [], keep_waiting)
+            .transfer(
+                u16::from(map),
+                false,
+                &[register, value],
+                &mut [],
+                keep_waiting,
+            )
             .map_err(|_| BridgeError::Bus)
     }
 
@@ -106,6 +139,55 @@ impl<B: I2cBus> Adv7533<'_, B> {
         self.read(self.address, register, &mut current, keep_waiting)?;
         let updated = current[0] & !mask | value & mask;
         self.write(self.address, register, updated, keep_waiting)
+    }
+
+    /// Takes 16-bit I2S audio at 48 kHz with `channels` channels for the screen of a mode at
+    /// `pixel_khz`: its N and CTS, the audio InfoFrame, its audio packets on and AV mute off.
+    pub fn start_audio(
+        &mut self,
+        pixel_khz: u32,
+        channels: u8,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), BridgeError> {
+        let main = self.address;
+        let n = AUDIO_N_48_KHZ;
+        let cts = (u64::from(pixel_khz) * 1000 * u64::from(n) / (128 * AUDIO_RATE_HZ)) as u32;
+        for (first, value) in [(AUDIO_N, n), (AUDIO_CTS, cts)] {
+            let bytes = [(value >> 16) as u8 & 0xf, (value >> 8) as u8, value as u8];
+            for (index, byte) in bytes.into_iter().enumerate() {
+                self.write(main, first + index as u8, byte, keep_waiting)?;
+            }
+        }
+        let settings = [
+            (AUDIO_SOURCE, AUDIO_SOURCE_MASK, 0),
+            (AUDIO_CONFIG, BIT_CLOCK_INVERTED | SPDIF_RECEIVER, 0),
+            (I2S_CONFIG, I2S_FORMAT_MASK | I2S_0_ENABLED, I2S_0_ENABLED),
+            (SAMPLE_LENGTH, SAMPLE_LENGTH_MASK, SIXTEEN_BITS),
+            (SAMPLE_RATE, SAMPLE_RATE_MASK, FORTY_EIGHT_KHZ),
+            (INFOFRAME_UPDATE, AUDIO_INFOFRAME_HELD, AUDIO_INFOFRAME_HELD),
+        ];
+        for (register, mask, value) in settings {
+            self.update(register, mask, value, keep_waiting)?;
+        }
+        let frame = super::hdmi_sink::audio_infoframe(channels);
+        for (index, &byte) in frame.iter().skip(1).enumerate() {
+            self.write(
+                main,
+                AUDIO_INFOFRAME_VERSION + index as u8,
+                byte,
+                keep_waiting,
+            )?;
+        }
+        let settings = [
+            (INFOFRAME_UPDATE, AUDIO_INFOFRAME_HELD, 0),
+            (PACKET_ENABLE_1, AUDIO_PACKETS, AUDIO_PACKETS),
+            (AUDIO_CONFIG_1, NOT_COPYRIGHTED, NOT_COPYRIGHTED),
+            (GENERAL_CONTROL, AV_MUTE_MASK, AV_MUTE_CLEARED),
+        ];
+        for (register, mask, value) in settings {
+            self.update(register, mask, value, keep_waiting)?;
+        }
+        Ok(())
     }
 
     /// Powers the bridge up with hot-plug forced, its CEC and EDID maps at their usual
@@ -184,9 +266,8 @@ impl<B: I2cBus> Adv7533<'_, B> {
         let divider = [6u8, 4, 3][usize::from(lanes - 2)];
         let h_total = timing.width + timing.horizontal_blank;
         let v_total = timing.height + timing.vertical_blank;
-        let h_back = timing.horizontal_blank
-            - timing.horizontal_sync_offset
-            - timing.horizontal_sync_width;
+        let h_back =
+            timing.horizontal_blank - timing.horizontal_sync_offset - timing.horizontal_sync_width;
         let v_back =
             timing.vertical_blank - timing.vertical_sync_offset - timing.vertical_sync_width;
         let values = [
@@ -275,7 +356,10 @@ mod tests {
         bridge.start(&timing, 4, &mut || false).unwrap();
         assert!(bus.writes.contains(&(0x3c, vec![0x16, 3 << 3])));
         assert!(bus.writes.contains(&(0x3c, vec![0x28, (1650 >> 4) as u8])));
-        assert!(bus.writes.contains(&(0x3c, vec![0x29, (1650u32 << 4) as u8])));
+        assert!(
+            bus.writes
+                .contains(&(0x3c, vec![0x29, (1650u32 << 4) as u8]))
+        );
         assert!(bus.writes.contains(&(0x3c, vec![0x1c, 4 << 4])));
     }
 
@@ -291,6 +375,29 @@ mod tests {
         assert!(bus.writes.contains(&(0x39, vec![AVI_VERSION, 2])));
         assert!(bus.writes.contains(&(0x39, vec![AVI_VERSION + 1, 13])));
         assert!(bus.writes.contains(&(0x39, vec![HDMI_CONFIG, HDMI_MODE])));
+    }
+
+    #[test]
+    fn audio_takes_n_and_cts_for_the_mode_and_its_infoframe() {
+        let mut bus = FakeBus::default();
+        let mut bridge = Adv7533 {
+            bus: &mut bus,
+            address: 0x39,
+        };
+        bridge.start_audio(148_500, 2, &mut || false).unwrap();
+        assert!(bus.writes.contains(&(0x39, vec![AUDIO_N + 1, 0x18])));
+        assert!(bus.writes.contains(&(0x39, vec![AUDIO_N + 2, 0x00])));
+        assert!(bus.writes.contains(&(0x39, vec![AUDIO_CTS, 0x02])));
+        assert!(bus.writes.contains(&(0x39, vec![AUDIO_CTS + 1, 0x44])));
+        assert!(bus.writes.contains(&(0x39, vec![AUDIO_CTS + 2, 0x14])));
+        assert!(
+            bus.writes
+                .contains(&(0x39, vec![AUDIO_INFOFRAME_VERSION + 1, 10]))
+        );
+        assert!(
+            bus.writes
+                .contains(&(0x39, vec![AUDIO_INFOFRAME_VERSION + 3, 1]))
+        );
     }
 
     #[test]

@@ -40,9 +40,7 @@ use eggos_drivers::gpu::inno_dsi_dphy::InnoDsiDphy;
 use eggos_drivers::gpu::mipi_dsi;
 use eggos_drivers::gpu::panel;
 use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
-use eggos_drivers::gpu::qualcomm_display::{
-    DsiSink, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi, SecondDsi,
-};
+use eggos_drivers::gpu::qualcomm_display::{DsiSink, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi, SecondDsi};
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
@@ -68,6 +66,8 @@ use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::gpu::rockchip_vop2::{self, Chip, Vop2};
 use eggos_drivers::i2c::qup::QupI2c;
 use eggos_drivers::io::Mmio;
+use eggos_drivers::sound::FRAME_BYTES;
+use eggos_drivers::sound::qualcomm_lpass::{self, AudioClocks, Lpass, Ring};
 use eggos_hal::PhysicalRange;
 use eggos_hal::fdt;
 
@@ -701,12 +701,16 @@ fn second_dsi(
     tree: &fdt::Fdt<'_>,
     first: usize,
 ) -> Option<SecondDsi<Mmio>> {
-    let (host, host_node) = tree.nodes().map_while(Result::ok).enumerate().find(|(ordinal, node)| {
-        *ordinal != first
-            && node.enabled
-            && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
-            && tree.property(*ordinal, DUAL_DSI).is_some()
-    })?;
+    let (host, host_node) = tree
+        .nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .find(|(ordinal, node)| {
+            *ordinal != first
+                && node.enabled
+                && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+                && tree.property(*ordinal, DUAL_DSI).is_some()
+        })?;
     let phy_ordinal = device_tree::follow(tree, host, b"phys")?;
     let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
     Some(SecondDsi {
@@ -768,8 +772,105 @@ fn light_mdp5_dsi(
         if let Some(backlight) = &backlight {
             backlight.light(&probe.deadline(0));
         }
+        if hdmi
+            && !crate::sound::is_present()
+            && let Some(sound) = lpass_output(probe)
+        {
+            let mut deadline = probe.deadline(MODE_SET_MS);
+            let channels = qualcomm_lpass::FORMAT.channels;
+            let started =
+                output.start_bridge_audio(&timing, channels, &mut || deadline.keep_waiting());
+            if started.is_ok() {
+                let _ = crate::sound::install(alloc::boxed::Box::new(sound));
+            }
+        }
         Ok((timing.width, timing.height, stride, buffers, scanout))
     })())
+}
+
+const LPASS_RING_BYTES: usize = 16 * 1024;
+const LPASS_PERIOD_BYTES: u32 = 4 * 1024;
+const LPASS_CLOCK_MS: u64 = 10;
+const I2S_PIN_MILLIAMPS: u32 = 8;
+const MSM8916_PINCTRL: &[u8] = b"qcom,msm8916-pinctrl";
+
+struct LpassOutput {
+    lpass: Lpass<Mmio>,
+    ring: Ring,
+    memory: DmaRegion,
+}
+
+impl crate::sound::SoundOutput for LpassOutput {
+    fn id(&self) -> &'static str {
+        "lpass0-out"
+    }
+
+    fn name(&self) -> &'static str {
+        "HDMI"
+    }
+
+    fn format(&self) -> eggos_drivers::sound::PcmFormat {
+        qualcomm_lpass::FORMAT
+    }
+
+    fn write(&mut self, samples: &[u8]) -> usize {
+        let room = self.ring.room(self.lpass.position());
+        let count = samples.len().min(room) / FRAME_BYTES * FRAME_BYTES;
+        let mut taken = 0;
+        for (at, length) in self.ring.pieces(count) {
+            if length == 0 {
+                continue;
+            }
+            // SAFETY: `at + length` stays inside the ring, which this output alone owns.
+            let place =
+                unsafe { core::slice::from_raw_parts_mut(self.memory.as_mut_ptr().add(at), length) };
+            place.copy_from_slice(&samples[taken..taken + length]);
+            // SAFETY: `place` lies in the ring, memory the LPASS's DMA reads.
+            unsafe { eggos_hal::cache::write_back_for_device(place.as_ptr(), length) };
+            taken += length;
+        }
+        self.ring.advance(count);
+        count
+    }
+}
+
+fn lpass_output(probe: &mut dyn Probe) -> Option<LpassOutput> {
+    let blob = probe.device_tree()?;
+    let lpass = Lpass {
+        regs: mapped_node(probe, blob, qualcomm_lpass::COMPATIBLE)?,
+    };
+    let clocks = AudioClocks {
+        regs: mapped_node(probe, blob, qualcomm_dsi::GCC_COMPATIBLE)?,
+    };
+    let mux = mapped_node(probe, blob, qualcomm_lpass::SOUND_CARD_COMPATIBLE)?;
+    let pins = mapped_node(probe, blob, MSM8916_PINCTRL)?;
+    let memory = DmaRegion::allocate(LPASS_RING_BYTES)
+        .ok()
+        .filter(|region| region.physical() + LPASS_RING_BYTES as u64 <= FOUR_GIGABYTES)?;
+    for pin in qualcomm_lpass::I2S_PINS {
+        let place = tlmm::pin_place(MSM8916_PINCTRL, pin)?;
+        tlmm::select_function(
+            &pins,
+            place.offset,
+            qualcomm_lpass::I2S_PIN_FUNCTION,
+            I2S_PIN_MILLIAMPS,
+        );
+    }
+    let mut deadline = probe.deadline(LPASS_CLOCK_MS);
+    if !clocks.start(&mut || deadline.keep_waiting()) {
+        return None;
+    }
+    qualcomm_lpass::route_quaternary_to_pins(&mux);
+    let ring = (memory.physical(), LPASS_RING_BYTES as u32);
+    lpass.start_playback(qualcomm_lpass::QUATERNARY, ring, LPASS_PERIOD_BYTES);
+    Some(LpassOutput {
+        lpass,
+        ring: Ring {
+            bytes: LPASS_RING_BYTES,
+            written: 0,
+        },
+        memory,
+    })
 }
 
 fn mdp5_panel_power(probe: &mut dyn Probe) -> Option<super::qualcomm_pmic::Backlight> {
