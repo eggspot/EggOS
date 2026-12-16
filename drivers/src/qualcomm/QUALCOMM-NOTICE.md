@@ -32,3 +32,7 @@ and protocols, so no licence text is reproduced here. The sources, all in the Li
 - `spmi.rs` (#232): the PMIC arbiter's versions 5 and 7, the PPID-to-channel table and its owners, the observer and channel registers and the command word, from `drivers/spmi/spmi-pmic-arb.c`.
 - `wled.rs` (#232): WLED4's and WLED5's control and sink registers, string enables, brightness and sync, from `drivers/video/backlight/qcom-wled.c`.
 - `rpmh.rs`'s regulators (#232): the resource names and the VRM voltage and enable registers, from `drivers/regulator/qcom-rpmh-regulator.c`.
+- `smem.rs`'s global heap (#234): the header's table of contents and its entries, from `drivers/soc/qcom/smem.c`.
+- `smd.rs` (#234): the channel allocation tables, the info and FIFO items, the byte and word info layouts, the packet header and the open handshake, from `drivers/rpmsg/qcom_smd.c`.
+- `smd_rpm.rs` (#234): the request and answer formats, from `drivers/soc/qcom/smd-rpm.c` and `include/linux/soc/qcom/smd-rpm.h`; the regulators' resource types and keys, from `drivers/regulator/qcom_smd-regulator.c`.
+- `spmi.rs`'s versions 1 to 3 (#234) and `wled.rs`'s WLED3 (#234), from `drivers/spmi/spmi-pmic-arb.c` and `drivers/video/backlight/qcom-wled.c`.

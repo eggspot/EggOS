@@ -725,6 +725,10 @@ fn light_mdp5_dsi(
         return None;
     }
     let mut output = mdp5_dsi(probe)?;
+    let backlight = match output.sink {
+        DsiSink::Panel { .. } => mdp5_panel_power(probe),
+        DsiSink::Bridge { .. } => None,
+    };
     let mut deadline = probe.deadline(SINK_ANSWER_MS);
     let (timing, hdmi) = output.preferred_timing(&mut || deadline.keep_waiting())?;
     let stride = timing.width * 4;
@@ -761,8 +765,24 @@ fn light_mdp5_dsi(
                 &mut |microseconds| pause_on(&*probe, microseconds),
             )
             .map_err(ProbeError::Refused)?;
+        if let Some(backlight) = &backlight {
+            backlight.light(&probe.deadline(0));
+        }
         Ok((timing.width, timing.height, stride, buffers, scanout))
     })())
+}
+
+fn mdp5_panel_power(probe: &mut dyn Probe) -> Option<super::qualcomm_pmic::Backlight> {
+    let blob = probe.device_tree()?;
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let host = tree.nodes().map_while(Result::ok).position(|node| {
+        node.enabled && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+    })?;
+    let panel = panel::panel_of(&tree, host)?;
+    if let Some(mut rails) = super::qualcomm_pmic::smd_rails(probe, &tree) {
+        super::qualcomm_pmic::enable_smd_supplies(&mut rails, &tree, panel, &probe.deadline(0));
+    }
+    super::qualcomm_pmic::backlight(probe, &tree, panel)
 }
 
 fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {

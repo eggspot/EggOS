@@ -1,12 +1,17 @@
 //! The Snapdragon power plumbing several drivers share (#230, #232): RPMh's command database
 //! and the application processor's RSC, through which a coprocessor's rails and a panel's
 //! supplies are voted on, and the SPMI PMIC arbiter with the WLED that lights a panel's
-//! backlight.
+//! backlight. Older Snapdragons (the MSM8916, MSM8974 and MSM8996) vote their panels' supplies
+//! through the RPM over SMD and reach older SPMI arbiters and the PM8941's WLED (#234).
 
 use super::{Deadline, Probe};
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::io::Mmio;
+use eggos_drivers::qualcomm::glink::{self, Mailbox};
 use eggos_drivers::qualcomm::rpmh::{self, CommandDatabase, Rsc};
+use eggos_drivers::qualcomm::smd::{self, SmdChannel};
+use eggos_drivers::qualcomm::smd_rpm::{self, SmdRpm};
+use eggos_drivers::qualcomm::smem::Smem;
 use eggos_drivers::qualcomm::spmi::PmicArbiter;
 use eggos_drivers::qualcomm::wled::{self, Wled};
 use eggos_hal::{PhysicalRange, fdt};
@@ -17,6 +22,11 @@ const ARBITER_COMPATIBLE_SUFFIX: &[u8] = b"spmi-pmic-arb";
 const VOTE_TIMEOUT_MS: u64 = 100;
 const SPMI_TIMEOUT_MS: u64 = 10;
 const ALL_STRINGS: u8 = 0xf;
+const SMD_OPEN_TIMEOUT_MS: u64 = 1000;
+const SMD_CHANNELS: &[u8] = b"qcom,smd-channels";
+
+/// The device tree `compatible` string of the shared memory node.
+pub const SMEM_COMPATIBLE: &[u8] = b"qcom,smem";
 const SUPPLIES: [&[u8]; 14] = [
     b"vddio-supply",
     b"vdd-supply",
@@ -61,6 +71,144 @@ fn strings(value: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn named_block(tree: &fdt::Fdt<'static>, node: usize, wanted: &[u8]) -> Option<(u64, u64)> {
     let index = strings(tree.property(node, b"reg-names")?).position(|name| name == wanted)?;
     node_at(tree, node)?.reg_entries().nth(index)
+}
+
+/// The doorbell of the GLINK or SMD edge `edge`: the APCS IPC register its `qcom,ipc` or
+/// `mboxes` names, or an IPCC signal.
+pub fn mailbox(
+    probe: &mut dyn Probe,
+    tree: &fdt::Fdt<'static>,
+    edge: usize,
+) -> Result<Mailbox<Mmio>, &'static str> {
+    if let Some(ipc) = tree.property(edge, b"qcom,ipc") {
+        let node = device_tree::cell(ipc, 0)
+            .and_then(|phandle| tree.with_phandle(phandle))
+            .ok_or("the edge's doorbell is not in the device tree")?;
+        let regs = tree
+            .registers(node)
+            .and_then(|block| map(probe, block))
+            .ok_or("no doorbell registers")?;
+        return Ok(Mailbox::Apcs {
+            regs,
+            offset: device_tree::cell(ipc, 1).unwrap_or(0) as usize,
+            bit: device_tree::cell(ipc, 2).unwrap_or(0),
+        });
+    }
+    let mboxes = tree
+        .property(edge, b"mboxes")
+        .ok_or("the edge names no doorbell")?;
+    let node = device_tree::cell(mboxes, 0)
+        .and_then(|phandle| tree.with_phandle(phandle))
+        .ok_or("the edge's doorbell is not in the device tree")?;
+    let regs = tree
+        .registers(node)
+        .and_then(|block| map(probe, block))
+        .ok_or("no doorbell registers")?;
+    if device_tree::is_compatible(tree, node, glink::IPCC_COMPATIBLE) {
+        return Ok(Mailbox::Ipcc {
+            regs,
+            client: device_tree::cell(mboxes, 1).unwrap_or(0),
+            signal: device_tree::cell(mboxes, 2).unwrap_or(0),
+        });
+    }
+    let offset = glink::APCS_LAYOUTS
+        .iter()
+        .find(|(compatible, _)| device_tree::is_compatible(tree, node, compatible))
+        .map(|&(_, offset)| offset)
+        .ok_or("a doorbell of a kind EggOS does not know")?;
+    Ok(Mailbox::Apcs {
+        regs,
+        offset,
+        bit: device_tree::cell(mboxes, 1).unwrap_or(0),
+    })
+}
+
+/// The shared memory region the device tree's `qcom,smem` node names.
+pub fn shared_memory(
+    probe: &mut dyn Probe,
+    tree: &fdt::Fdt<'static>,
+) -> Result<Smem<Mmio>, &'static str> {
+    let node = tree
+        .compatible(SMEM_COMPATIBLE)
+        .ok_or("no SMEM in the device tree")?;
+    let region = tree
+        .registers(node)
+        .or_else(|| {
+            device_tree::follow(tree, node, b"memory-region")
+                .and_then(|region| tree.registers(region))
+        })
+        .ok_or("SMEM has no memory")?;
+    Ok(Smem {
+        memory: map(probe, region).ok_or("SMEM could not be mapped")?,
+        bytes: region.1 as usize,
+    })
+}
+
+/// The RPM's request channel over SMD, on chips whose RPM takes requests that way.
+pub struct SmdRails {
+    rpm: SmdRpm<Mmio, Mailbox<Mmio>>,
+}
+
+/// Opens the RPM's request channel the device tree's `rpm_requests` node names.
+pub fn smd_rails(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>) -> Option<SmdRails> {
+    let (requests, _) = tree
+        .nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .find(|(ordinal, _)| {
+            tree.property(*ordinal, SMD_CHANNELS)
+                .is_some_and(|names| strings(names).any(|name| name == smd_rpm::CHANNEL))
+        })?;
+    let edge = tree.parent(requests)?;
+    let number = tree
+        .property(edge, b"qcom,smd-edge")
+        .and_then(|value| device_tree::cell(value, 0))
+        .unwrap_or(smd::RPM_EDGE);
+    let smem = shared_memory(probe, tree).ok()?;
+    let doorbell = mailbox(probe, tree, edge).ok()?;
+    let mut wait = probe.deadline(SMD_OPEN_TIMEOUT_MS);
+    let channel = SmdChannel::open(smem, doorbell, number, smd_rpm::CHANNEL, &mut || {
+        wait.keep_waiting()
+    })
+    .ok()?;
+    Some(SmdRails {
+        rpm: SmdRpm::new(channel),
+    })
+}
+
+/// Switches on the RPM regulators `node`'s supply properties name, each at its
+/// `regulator-min-microvolt`: how many the RPM took.
+pub fn enable_smd_supplies(
+    rails: &mut SmdRails,
+    tree: &fdt::Fdt<'static>,
+    node: usize,
+    deadline: &Deadline,
+) -> usize {
+    let mut enabled = 0;
+    for supply in SUPPLIES {
+        let Some(regulator) = device_tree::follow(tree, node, supply) else {
+            continue;
+        };
+        let Some(resource) = tree.parent(regulator).and_then(|parent| {
+            let compatible = tree.property(parent, b"compatible")?;
+            smd_rpm::regulator(tree.name(regulator)?, compatible)
+        }) else {
+            continue;
+        };
+        let microvolts = tree
+            .property(regulator, b"regulator-min-microvolt")
+            .and_then(|value| device_tree::cell(value, 0))
+            .unwrap_or(0);
+        let mut wait = deadline.again_after(VOTE_TIMEOUT_MS);
+        if rails
+            .rpm
+            .enable_regulator(resource, microvolts, &mut || wait.keep_waiting())
+            .is_ok()
+        {
+            enabled += 1;
+        }
+    }
+    enabled
 }
 
 /// The command database and the RSC's DRV the device tree names (`qcom,cmd-db`,
@@ -160,20 +308,26 @@ pub fn backlight(
         .map(|&(_, generation)| generation)?;
     let reg = tree.property(node, b"reg")?;
     let control = device_tree::cell(reg, 0)? as u16;
-    let sink = device_tree::cell(reg, 1)? as u16;
+    let sink = device_tree::cell(reg, 1).map_or(control, |sink| sink as u16);
     let pmic = tree.parent(node)?;
     let slave = device_tree::cell(tree.property(pmic, b"reg")?, 0)? as u8;
     let (top, bus) = arbiter_of(tree, pmic)?;
     let block =
         |wanted: &[u8]| named_block(tree, bus, wanted).or_else(|| named_block(tree, top, wanted));
-    let (core, channels, observer, config) = (
-        block(b"core")?,
-        block(b"chnls")?,
-        block(b"obsrvr")?,
+    let core = block(b"core")?;
+    let (channels, observer, config) = (
+        block(b"chnls").unwrap_or(core),
+        block(b"obsrvr").unwrap_or(core),
         block(b"cnfg")?,
     );
+    let single_channel = block(b"chnls").is_none();
+    let place = if single_channel {
+        b"qcom,channel".as_slice()
+    } else {
+        b"qcom,ee".as_slice()
+    };
     let environment = tree
-        .property(top, b"qcom,ee")
+        .property(top, place)
         .and_then(|value| device_tree::cell(value, 0))
         .unwrap_or(0) as usize;
     let arbiter = PmicArbiter::new(

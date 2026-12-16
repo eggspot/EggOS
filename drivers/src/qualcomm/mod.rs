@@ -2,13 +2,16 @@
 //! its authentication service, the split firmware images it checks, RPMh's power votes, the
 //! shared memory the processors talk through, GLINK on top of it, and the PMIC GLINK services
 //! that report USB-C plugs and the battery on Snapdragon laptops; the SPMI arbiter to the
-//! PMICs, their WLED backlight, and RPMh's regulators for a panel's supplies (#232).
+//! PMICs, their WLED backlight, and RPMh's regulators for a panel's supplies (#232); SMD and
+//! the RPM's regulators on older Snapdragons (#234).
 
 pub mod glink;
 pub mod mdt;
 pub mod pmic_glink;
 pub mod rpmh;
 pub mod scm;
+pub mod smd;
+pub mod smd_rpm;
 pub mod smem;
 pub mod spmi;
 pub mod wled;

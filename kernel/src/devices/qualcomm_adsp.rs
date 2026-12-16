@@ -10,7 +10,7 @@
 //! machine's power state beside the other power sources.
 
 use super::dma::DmaRegion;
-use super::qualcomm_pmic::{Rails, rails};
+use super::qualcomm_pmic::{Rails, SMEM_COMPATIBLE, mailbox, rails, shared_memory};
 use super::{Deadline, DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
@@ -23,7 +23,7 @@ use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::dma::DmaMemory;
 use eggos_drivers::gpu::qualcomm_qmp_dp::TypeCPlug;
 use eggos_drivers::io::Mmio;
-use eggos_drivers::qualcomm::glink::{self, Event, Glink, Mailbox};
+use eggos_drivers::qualcomm::glink::{Event, Glink, Mailbox};
 use eggos_drivers::qualcomm::pmic_glink::{self, PortReport, Report};
 use eggos_drivers::qualcomm::rpmh;
 use eggos_drivers::qualcomm::scm::{Scm, SecureMonitor};
@@ -51,7 +51,6 @@ const PARTITION_TRIES: u32 = 50;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STATUS_EVERY_POLLS: u32 = 600;
 const FIRST_BATTERY: u32 = 0;
-const SMEM_COMPATIBLE: &[u8] = b"qcom,smem";
 
 struct Carveout {
     start: u64,
@@ -201,80 +200,6 @@ fn images(
     Ok(found)
 }
 
-fn mailbox(
-    probe: &mut dyn Probe,
-    tree: &fdt::Fdt<'static>,
-    edge: usize,
-) -> Result<Mailbox<Mmio>, ProbeError> {
-    if let Some(ipc) = tree.property(edge, b"qcom,ipc") {
-        let node = device_tree::cell(ipc, 0)
-            .and_then(|phandle| tree.with_phandle(phandle))
-            .ok_or(refused(
-                "the GLINK edge's doorbell is not in the device tree",
-            ))?;
-        let regs = map(
-            probe,
-            tree.registers(node)
-                .ok_or(refused("no doorbell registers"))?,
-        )?;
-        return Ok(Mailbox::Apcs {
-            regs,
-            offset: device_tree::cell(ipc, 1).unwrap_or(0) as usize,
-            bit: device_tree::cell(ipc, 2).unwrap_or(0),
-        });
-    }
-    let mboxes = tree
-        .property(edge, b"mboxes")
-        .ok_or(refused("the GLINK edge names no doorbell"))?;
-    let node = device_tree::cell(mboxes, 0)
-        .and_then(|phandle| tree.with_phandle(phandle))
-        .ok_or(refused(
-            "the GLINK edge's doorbell is not in the device tree",
-        ))?;
-    let regs = map(
-        probe,
-        tree.registers(node)
-            .ok_or(refused("no doorbell registers"))?,
-    )?;
-    if device_tree::is_compatible(tree, node, glink::IPCC_COMPATIBLE) {
-        return Ok(Mailbox::Ipcc {
-            regs,
-            client: device_tree::cell(mboxes, 1).unwrap_or(0),
-            signal: device_tree::cell(mboxes, 2).unwrap_or(0),
-        });
-    }
-    let offset = glink::APCS_LAYOUTS
-        .iter()
-        .find(|(compatible, _)| device_tree::is_compatible(tree, node, compatible))
-        .map(|&(_, offset)| offset)
-        .ok_or(refused("a doorbell of a kind EggOS does not know"))?;
-    Ok(Mailbox::Apcs {
-        regs,
-        offset,
-        bit: device_tree::cell(mboxes, 1).unwrap_or(0),
-    })
-}
-
-fn shared_memory(
-    probe: &mut dyn Probe,
-    tree: &fdt::Fdt<'static>,
-) -> Result<Smem<Mmio>, ProbeError> {
-    let node = tree
-        .compatible(SMEM_COMPATIBLE)
-        .ok_or(refused("no SMEM in the device tree"))?;
-    let region = tree
-        .registers(node)
-        .or_else(|| {
-            device_tree::follow(tree, node, b"memory-region")
-                .and_then(|region| tree.registers(region))
-        })
-        .ok_or(refused("SMEM has no memory"))?;
-    Ok(Smem {
-        memory: map(probe, region)?,
-        bytes: region.1 as usize,
-    })
-}
-
 fn hardware_mutex(
     probe: &mut dyn Probe,
     tree: &fdt::Fdt<'static>,
@@ -353,10 +278,10 @@ fn probe(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let found = Found {
         images: images(probe, &tree, node, (peripheral, dtb_peripheral))?,
         rails: rails(probe, &tree),
-        smem: shared_memory(probe, &tree)?,
+        smem: shared_memory(probe, &tree).map_err(refused)?,
         mutex: hardware_mutex(probe, &tree),
         remote,
-        mailbox: mailbox(probe, &tree, edge)?,
+        mailbox: mailbox(probe, &tree, edge).map_err(refused)?,
     };
     note_ports(&tree);
     *FOUND.lock() = Some(found);

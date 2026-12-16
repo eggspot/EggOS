@@ -4,6 +4,11 @@
 //! growing up from its header (uncached) and down from its end (cached), each behind a header
 //! with a canary. Items are allocated under one of the TCSR hardware mutexes, which a
 //! processor holds once the mutex reads back its own number.
+//!
+//! Older Snapdragons (the MSM8916, MSM8974 and MSM8996) keep the items they share with every
+//! processor, the SMD channels to the RPM among them, in the global heap (#234): a table of
+//! contents of 512 entries after the header's process-communication words and versions, each
+//! entry saying whether the item is allocated and where it sits.
 
 use crate::io::RegisterIo;
 
@@ -26,6 +31,11 @@ const CANARY: u16 = 0xa5a5;
 const ITEM_ALIGNMENT: usize = 8;
 
 const APPS_LOCK_OWNER: u32 = 1;
+const HOST_COMMON: u16 = 0xfffe;
+const GLOBAL_TABLE_AT: usize = 208;
+const GLOBAL_ENTRY_BYTES: usize = 16;
+const GLOBAL_ITEMS: u16 = 512;
+const OTHER_REGION_MASK: u32 = 0xffff_fffc;
 
 /// The device tree `compatible` strings of the hardware mutexes, with where the first mutex
 /// sits and how far apart they are.
@@ -138,6 +148,48 @@ impl<R: RegisterIo> Smem<R> {
                 cacheline: (self.memory.read32(entry + 16) as usize).max(1),
             })
         })
+    }
+
+    fn common_partition(&self) -> Option<Partition> {
+        let table = self.table()?;
+        let count = self.memory.read32(table + 8) as usize;
+        (0..count).find_map(|index| {
+            let entry = table + TABLE_ENTRIES_AT + index * TABLE_ENTRY_BYTES;
+            let start = self.memory.read32(entry) as usize;
+            let bytes = self.memory.read32(entry + 4) as usize;
+            let hosts = [
+                self.memory.read16(entry + 12),
+                self.memory.read16(entry + 14),
+            ];
+            let usable = hosts == [HOST_COMMON, HOST_COMMON]
+                && start != 0
+                && start + bytes <= self.bytes
+                && self.magic_at(start, PARTITION_MAGIC);
+            usable.then_some(Partition {
+                start,
+                bytes,
+                cacheline: (self.memory.read32(entry + 16) as usize).max(1),
+            })
+        })
+    }
+
+    /// Global item `item`, shared with every processor: in the common partition where the
+    /// region has one, else in the global heap.
+    pub fn global(&self, item: u16) -> Option<Item> {
+        if let Some(partition) = self.common_partition() {
+            return self.get(&partition, item).ok().flatten();
+        }
+        if item >= GLOBAL_ITEMS {
+            return None;
+        }
+        let entry = GLOBAL_TABLE_AT + usize::from(item) * GLOBAL_ENTRY_BYTES;
+        if self.memory.read32(entry) == 0 || self.memory.read32(entry + 12) & OTHER_REGION_MASK != 0
+        {
+            return None;
+        }
+        let at = self.memory.read32(entry + 4) as usize;
+        let bytes = self.memory.read32(entry + 8) as usize;
+        (at + bytes <= self.bytes).then_some(Item { at, bytes })
     }
 
     fn entry(&self, at: usize) -> Result<(u16, usize, usize, usize), SmemError> {
@@ -290,6 +342,27 @@ pub(crate) mod tests {
         );
         io.write32(PARTITION_START + FREE_CACHED, PARTITION_BYTES as u32);
         memory
+    }
+
+    #[test]
+    fn a_global_heap_item_is_found_from_its_table_entry() {
+        let memory = Memory(RefCell::new(vec![0u8; 0x4000]));
+        let entry = GLOBAL_TABLE_AT + 13 * GLOBAL_ENTRY_BYTES;
+        (&memory).write32(entry, 1);
+        (&memory).write32(entry + 4, 0x2000);
+        (&memory).write32(entry + 8, 0x800);
+        let smem = Smem {
+            memory: &memory,
+            bytes: 0x4000,
+        };
+        assert_eq!(
+            smem.global(13),
+            Some(Item {
+                at: 0x2000,
+                bytes: 0x800
+            })
+        );
+        assert_eq!(smem.global(14), None);
     }
 
     #[test]
