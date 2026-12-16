@@ -60,6 +60,18 @@ shared-memory allocation, the QUP I2C controller (`../i2c/qup.rs`) and the ADV75
 `drivers/gpu/drm/bridge/adv7511/adv7511_drv.c`, `adv7533.c` and `adv7511.h`. The bridge's fixed
 register values and the PHY's regulator and lane settings are the hardware's register values.
 
+Command mode, the tear check and the frame start (`qualcomm_dsi.rs`, `qualcomm_dpu.rs`), DSC's
+encoders and the DSI hosts' compression registers, and the known Snapdragon panels' modes, DSC
+settings and power-on sequences (`dsi_panels.rs`, #232) were learned from Linux's
+`drivers/gpu/drm/msm/` (`dsi/dsi_host.c`, `registers/display/dsi.xml`,
+`disp/dpu1/dpu_hw_pingpong.c`, `dpu_hw_intf.c`, `dpu_hw_ctl.c`, `dpu_hw_dsc.c`,
+`dpu_hw_dsc_1_2.c`, the DPU catalogs) and `drivers/gpu/drm/panel/` (`panel-visionox-rm69299.c`,
+`panel-visionox-vtdr6130.c`), read as facts about the hardware; the panels' register values are
+the panel controllers' own. DSC's rate control (`dsc.rs`) follows the VESA DSC 1.1 standard's
+pre-SCR parameters and `drivers/gpu/drm/display/drm_dsc_helper.c`. SM8250's pin tiles
+(`gpio/qualcomm.rs`) are from `drivers/pinctrl/qcom/pinctrl-sm8250.c`. Linux is GPL-2.0; nothing
+was copied.
+
 ## Qualcomm Little Kernel
 
 Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.

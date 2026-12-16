@@ -1222,7 +1222,10 @@ fn dsi_panel_output(
             node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
         })?;
     let panel = panel::panel_of(&tree, host_ordinal)?;
-    let timing = panel::panel_timing(&tree, panel)?;
+    let known = tree
+        .property(panel, b"compatible")
+        .and_then(|list| list.split(|&byte| byte == 0).find_map(dsi_panels::known));
+    let timing = panel::panel_timing(&tree, panel).or(known.map(|panel| panel.timing))?;
     let phy_ordinal = device_tree::follow(&tree, host_ordinal, b"phys")?;
     let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
     let version = phy_node
@@ -1252,6 +1255,9 @@ fn dsi_panel_output(
         lanes: panel::dsi_lanes(&tree, host_ordinal),
         enable: panel_line(probe, &tree, panel, b"enable-gpios"),
         reset: panel_line(probe, &tree, panel, b"reset-gpios"),
+        steps: known.map_or(&mipi_dsi::WAKE[..], |panel| panel.steps),
+        command_mode: known.is_some_and(|panel| panel.command_mode),
+        dsc: known.and_then(|panel| panel.dsc),
     })
 }
 
@@ -1262,6 +1268,7 @@ fn light_dsi_panel(
 ) -> Option<Result<DpuLit, ProbeError>> {
     let blob = probe.device_tree()?;
     let output = dsi_panel_output(probe, blob, dpu_start).filter(DsiPanelOutput::reachable)?;
+    let backlight = panel_power(probe, blob, dpu_start);
     let commands = DmaRegion::allocate(DSI_COMMAND_BYTES)
         .ok()
         .filter(|region| region.physical() + DSI_COMMAND_BYTES as u64 <= FOUR_GIGABYTES)?;
@@ -1296,8 +1303,31 @@ fn light_dsi_panel(
                 &mut |microseconds| pause_on(&*probe, microseconds),
             )
             .map_err(ProbeError::Refused)?;
+        if let Some(backlight) = &backlight {
+            backlight.light(&probe.deadline(0));
+        }
         Ok((timing.width, timing.height, stride, buffers, scanout))
     })())
+}
+
+fn panel_power(
+    probe: &mut dyn Probe,
+    blob: &'static [u8],
+    dpu_start: u64,
+) -> Option<super::qualcomm_pmic::Backlight> {
+    let tree = fdt::Fdt::new(blob).ok()?;
+    let host = tree.nodes().map_while(Result::ok).position(|node| {
+        let ours = node
+            .reg_entries()
+            .next()
+            .is_some_and(|(start, _)| start & SUBSYSTEM_WINDOW == dpu_start & SUBSYSTEM_WINDOW);
+        node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+    })?;
+    let panel = panel::panel_of(&tree, host)?;
+    if let Some(rails) = super::qualcomm_pmic::rails(probe, &tree) {
+        super::qualcomm_pmic::enable_supplies(&rails, &tree, panel, &probe.deadline(0));
+    }
+    super::qualcomm_pmic::backlight(probe, &tree, panel)
 }
 
 fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {

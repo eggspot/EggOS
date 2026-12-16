@@ -14,6 +14,8 @@ pub struct DscPanel {
     pub bits_per_pixel: u32,
     pub version_minor: u8,
     pub block_prediction: bool,
+    /// Whether the panel wants the DCS compression mode command after the parameter set.
+    pub compression_mode_command: bool,
 }
 
 /// One of the fifteen rate-control ranges: its quantiser bounds and its bits-per-group offset.
@@ -538,6 +540,7 @@ mod tests {
         bits_per_pixel: 8,
         version_minor: 1,
         block_prediction: true,
+        compression_mode_command: false,
     };
 
     #[test]

@@ -29,3 +29,6 @@ and protocols, so no licence text is reproduced here. The sources, all in the Li
   `drivers/power/supply/qcom_battmgr.c`.
 - `mod.rs` and the kernel's `qualcomm_adsp` (#230): the ADSPs' PAS peripherals, their device
   tree images and the power rails they need, from `drivers/remoteproc/qcom_q6v5_pas.c`.
+- `spmi.rs` (#232): the PMIC arbiter's versions 5 and 7, the PPID-to-channel table and its owners, the observer and channel registers and the command word, from `drivers/spmi/spmi-pmic-arb.c`.
+- `wled.rs` (#232): WLED4's and WLED5's control and sink registers, string enables, brightness and sync, from `drivers/video/backlight/qcom-wled.c`.
+- `rpmh.rs`'s regulators (#232): the resource names and the VRM voltage and enable registers, from `drivers/regulator/qcom-rpmh-regulator.c`.

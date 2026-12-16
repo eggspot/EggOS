@@ -48,6 +48,8 @@ mod pci_bus;
 pub mod pci_hotplug;
 #[cfg(any(test, feature = "qualcomm-adsp"))]
 pub mod qualcomm_adsp;
+#[cfg(any(test, feature = "qualcomm-adsp", feature = "soc-display"))]
+pub mod qualcomm_pmic;
 #[cfg(any(test, feature = "rtc"))]
 pub mod rtc;
 pub(crate) mod selftest;

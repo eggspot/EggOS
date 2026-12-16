@@ -1,19 +1,20 @@
 //! Qualcomm's TLMM pin controller driven as outputs (#226): a panel's reset and enable lines.
 //! Each pin has a configuration register (its function, drive and output enable) and an
 //! in/out register right after it, its pair `0x1000` from the next pin's within its tile. The
-//! SDM845 keeps its tiles in one window at fixed offsets; the SC7180 and SM8150 put each tile in
-//! a window the device tree names (`reg-names`); the MSM8916, MSM8996, SC7280, SM8350 and later
-//! chips have one flat window.
+//! SDM845 keeps its tiles in one window at fixed offsets; the SC7180, SM8150 and SM8250 (#232)
+//! put each tile in a window the device tree names (`reg-names`); the MSM8916, MSM8996, SC7280,
+//! SM8350 and later chips have one flat window.
 
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` strings of the controllers this driver knows.
-pub const COMPATIBLE: [&[u8]; 10] = [
+pub const COMPATIBLE: [&[u8]; 11] = [
     b"qcom,msm8916-pinctrl",
     b"qcom,msm8996-pinctrl",
     b"qcom,sdm845-pinctrl",
     b"qcom,sc7180-pinctrl",
     b"qcom,sm8150-pinctrl",
+    b"qcom,sm8250-pinctrl",
     b"qcom,sc7280-pinctrl",
     b"qcom,sm8350-tlmm",
     b"qcom,sm8450-tlmm",
@@ -131,8 +132,25 @@ const SM8150_TILES: [(u32, Tile); 19] = [
     (174, North),
 ];
 
+const SM8250_TILES: [(u32, Tile); 12] = [
+    (3, South),
+    (23, North),
+    (27, South),
+    (31, North),
+    (65, South),
+    (68, North),
+    (76, South),
+    (84, North),
+    (91, South),
+    (124, North),
+    (132, South),
+    (179, West),
+];
+
 fn tile_in(runs: &[(u32, Tile)], pin: u32) -> Option<Tile> {
-    runs.iter().find(|&&(last, _)| pin <= last).map(|&(_, tile)| tile)
+    runs.iter()
+        .find(|&&(last, _)| pin <= last)
+        .map(|&(_, tile)| tile)
 }
 
 /// Where a pin's registers are: the tile window that holds them (`None` for the controller's
@@ -157,6 +175,10 @@ pub fn pin_place(compatible: &[u8], pin: u32) -> Option<PinPlace> {
         }),
         b"qcom,sm8150-pinctrl" => Some(PinPlace {
             tile: Some(tile_in(&SM8150_TILES, pin)?),
+            offset: in_tile,
+        }),
+        b"qcom,sm8250-pinctrl" => Some(PinPlace {
+            tile: Some(tile_in(&SM8250_TILES, pin)?),
             offset: in_tile,
         }),
         _ if COMPATIBLE.contains(&compatible) => Some(PinPlace {
@@ -193,10 +215,19 @@ mod tests {
                 offset: 0x0050_0000 + 6 * 0x1000
             })
         );
-        assert_eq!(pin_place(b"qcom,sc7180-pinctrl", 87).unwrap().tile, Some(North));
-        assert_eq!(pin_place(b"qcom,sm8150-pinctrl", 170).unwrap().tile, Some(North));
+        assert_eq!(
+            pin_place(b"qcom,sc7180-pinctrl", 87).unwrap().tile,
+            Some(North)
+        );
+        assert_eq!(
+            pin_place(b"qcom,sm8150-pinctrl", 170).unwrap().tile,
+            Some(North)
+        );
         assert_eq!(pin_place(b"qcom,sc7180-pinctrl", 119), None);
-        assert_eq!(pin_place(b"qcom,sc7280-pinctrl", 44).unwrap().offset, 44 * 0x1000);
+        assert_eq!(
+            pin_place(b"qcom,sc7280-pinctrl", 44).unwrap().offset,
+            44 * 0x1000
+        );
     }
 
     #[test]

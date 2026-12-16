@@ -227,6 +227,53 @@ impl<R: RegisterIo> Rsc<R> {
     }
 }
 
+const REGULATOR_VOLTAGE: u32 = 0x0;
+const REGULATOR_ENABLE: u32 = 0x4;
+
+/// The RPMh resource of a PMIC regulator: its node's name in the device tree's
+/// `qcom,*-rpmh-regulators` (`ldo14`, `smps5`, `bob`, `vs1`) and that node's `qcom,pmic-id`
+/// (`b`), as the command database names it (`ldob14`, `smpb5`, `bobb1`, `vsb1`).
+pub fn regulator_resource(node_name: &[u8], pmic_id: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let name = node_name.split(|&byte| byte == b'@').next()?;
+    let (kind, number): (&[u8], &[u8]) = if let Some(number) = name.strip_prefix(b"ldo") {
+        (b"ldo", number)
+    } else if let Some(number) = name.strip_prefix(b"smps") {
+        (b"smp", number)
+    } else if let Some(number) = name.strip_prefix(b"vs") {
+        (b"vs", number)
+    } else if name.starts_with(b"bob") {
+        (b"bob", b"1")
+    } else {
+        return None;
+    };
+    let id = pmic_id.split(|&byte| byte == 0).next()?;
+    if id.is_empty() || number.is_empty() || !number.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut resource = alloc::vec::Vec::with_capacity(8);
+    resource.extend_from_slice(kind);
+    resource.extend_from_slice(id);
+    resource.extend_from_slice(number);
+    Some(resource)
+}
+
+/// Switches the PMIC regulator RPMh calls `name` on at `millivolts` while the processor is
+/// active: whether RPMh took both votes.
+pub fn enable_regulator<D: RegisterIo, R: RegisterIo>(
+    database: &CommandDatabase<D>,
+    rsc: &Rsc<R>,
+    name: &[u8],
+    millivolts: u32,
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> bool {
+    let Some(resource) = database.resource(name) else {
+        return false;
+    };
+    let address = resource.address;
+    (millivolts == 0 || rsc.write_active(address + REGULATOR_VOLTAGE, millivolts, keep_waiting))
+        && rsc.write_active(address + REGULATOR_ENABLE, 1, keep_waiting)
+}
+
 /// Votes the highest corner of power rail `name` (such as `b"lcx.lvl"`) through `rsc`, as a
 /// coprocessor needs before it starts: whether RPMh took the vote.
 pub fn vote_highest_corner<D: RegisterIo, R: RegisterIo>(

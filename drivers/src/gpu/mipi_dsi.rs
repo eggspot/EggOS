@@ -12,6 +12,8 @@ const DCS_READ: u8 = 0x06;
 const GENERIC_SHORT_WRITES: [u8; 3] = [0x03, 0x13, 0x23];
 const GENERIC_LONG_WRITE: u8 = 0x29;
 const SET_MAXIMUM_RETURN_SIZE: u8 = 0x37;
+const COMPRESSION_MODE: u8 = 0x07;
+const PICTURE_PARAMETER_SET: u8 = 0x0a;
 
 /// The DCS command that takes a panel out of sleep.
 pub const EXIT_SLEEP_MODE: u8 = 0x11;
@@ -50,7 +52,10 @@ pub struct Packet<'a> {
 impl Packet<'_> {
     /// Whether the packet is a long one, with a payload.
     pub fn is_long(&self) -> bool {
-        matches!(self.data_type, DCS_LONG_WRITE | GENERIC_LONG_WRITE)
+        matches!(
+            self.data_type,
+            DCS_LONG_WRITE | GENERIC_LONG_WRITE | PICTURE_PARAMETER_SET
+        )
     }
 }
 
@@ -107,6 +112,24 @@ pub fn packet_of(step: &Step) -> Option<Packet<'static>> {
         Step::Write(bytes) => dcs_write(bytes),
         Step::GenericWrite(bytes) => generic_write(bytes),
         Step::Pause(_) => None,
+    }
+}
+
+/// The packet that sends the panel's DSC decoder its picture parameter set `pps` (#232).
+pub fn picture_parameter_set(pps: &[u8]) -> Packet<'_> {
+    Packet {
+        data_type: PICTURE_PARAMETER_SET,
+        header: (pps.len() as u16).to_le_bytes(),
+        payload: pps,
+    }
+}
+
+/// The packet that turns the panel's DSC decoding on or off (#232).
+pub fn compression_mode(on: bool) -> Packet<'static> {
+    Packet {
+        data_type: COMPRESSION_MODE,
+        header: [u8::from(on), 0],
+        payload: &[],
     }
 }
 

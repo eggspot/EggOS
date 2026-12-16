@@ -52,6 +52,8 @@ const DCS_LONG_WRITE: u32 = 0x39;
 const BLOCK_DMA_WITHIN_FRAME: u32 = 1 << 12;
 const MDP_CONTROL_2: usize = 0x1b4;
 const BURST_MODE: u32 = 1 << 16;
+const VIDEO_COMPRESSION: usize = 0x29c;
+const COMPRESSED_PIXEL_STREAM: u32 = 0x0b;
 const COMMAND_COMPRESSION: usize = 0x2a4;
 const COMMAND_COMPRESSION_2: usize = 0x2a8;
 const COMPRESSION_ENABLED: u32 = 1 << 0;
@@ -508,6 +510,16 @@ impl<R: RegisterIo> DsiHost<R> {
         self.write(
             CONTROL,
             CLOCK_LANE | lanes_enabled(lanes) | COMMAND_MODE | ENABLED,
+        );
+    }
+
+    /// Has the video stream carry DSC-compressed lines packed as `compression` says (#232),
+    /// before [`Self::start_video`] at the compressed line's timing.
+    pub fn compress_video(&self, compression: Compression) {
+        let bytes_per_packet = compression.chunk_bytes * compression.slices_per_packet;
+        self.write(
+            VIDEO_COMPRESSION,
+            (bytes_per_packet & 0xffff) << 16 | compression.control(COMPRESSED_PIXEL_STREAM),
         );
     }
 }

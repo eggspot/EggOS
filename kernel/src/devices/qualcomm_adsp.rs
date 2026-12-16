@@ -10,6 +10,7 @@
 //! machine's power state beside the other power sources.
 
 use super::dma::DmaRegion;
+use super::qualcomm_pmic::{Rails, rails};
 use super::{Deadline, DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
@@ -24,7 +25,7 @@ use eggos_drivers::gpu::qualcomm_qmp_dp::TypeCPlug;
 use eggos_drivers::io::Mmio;
 use eggos_drivers::qualcomm::glink::{self, Event, Glink, Mailbox};
 use eggos_drivers::qualcomm::pmic_glink::{self, PortReport, Report};
-use eggos_drivers::qualcomm::rpmh::{self, CommandDatabase, Rsc};
+use eggos_drivers::qualcomm::rpmh;
 use eggos_drivers::qualcomm::scm::{Scm, SecureMonitor};
 use eggos_drivers::qualcomm::smem::{self, HardwareMutex, Smem};
 use eggos_drivers::qualcomm::{ADSP_COMPATIBLE, ADSP_RAILS, mdt};
@@ -51,8 +52,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STATUS_EVERY_POLLS: u32 = 600;
 const FIRST_BATTERY: u32 = 0;
 const SMEM_COMPATIBLE: &[u8] = b"qcom,smem";
-const COMMAND_DATABASE_COMPATIBLE: &[u8] = b"qcom,cmd-db";
-const RSC_COMPATIBLE: &[u8] = b"qcom,rpmh-rsc";
 
 struct Carveout {
     start: u64,
@@ -64,11 +63,6 @@ struct Image {
     peripheral: u32,
     path: String,
     carveout: Carveout,
-}
-
-struct Rails {
-    database: CommandDatabase<Mmio>,
-    rsc: Rsc<Mmio>,
 }
 
 struct Found {
@@ -129,10 +123,6 @@ pub fn hot_plug_events() -> u32 {
 
 fn refused(words: &'static str) -> ProbeError {
     ProbeError::Refused(words)
-}
-
-fn node_at(tree: &fdt::Fdt<'static>, ordinal: usize) -> Option<fdt::Node<'static>> {
-    tree.nodes().map_while(Result::ok).nth(ordinal)
 }
 
 fn map(probe: &mut dyn Probe, (start, bytes): (u64, u64)) -> Result<Mmio, ProbeError> {
@@ -305,30 +295,6 @@ fn hardware_mutex(
         },
         lock,
     ))
-}
-
-fn rails(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>) -> Option<Rails> {
-    let database_node = tree.compatible(COMMAND_DATABASE_COMPATIBLE)?;
-    let database = CommandDatabase {
-        memory: map(probe, tree.registers(database_node)?).ok()?,
-    };
-    let rsc_node = tree.compatible(RSC_COMPATIBLE)?;
-    let drv = device_tree::cell(tree.property(rsc_node, b"qcom,drv-id")?, 0)?;
-    let wanted = alloc::format!("drv-{drv}");
-    let index = strings(tree.property(rsc_node, b"reg-names")?)
-        .position(|name| name == wanted.as_bytes())?;
-    let block = node_at(tree, rsc_node)?.reg_entries().nth(index)?;
-    let tcs_offset = device_tree::cell(tree.property(rsc_node, b"qcom,tcs-offset")?, 0)?;
-    let config_cells = tree.property(rsc_node, b"qcom,tcs-config")?;
-    let mut config = [(0, 0); 4];
-    for (pair, entry) in config.iter_mut().enumerate() {
-        *entry = (
-            device_tree::cell(config_cells, pair * 2)?,
-            device_tree::cell(config_cells, pair * 2 + 1)?,
-        );
-    }
-    let rsc = Rsc::new(map(probe, block).ok()?, tcs_offset as usize, drv, config)?;
-    Some(Rails { database, rsc })
 }
 
 fn note_ports(tree: &fdt::Fdt<'static>) {

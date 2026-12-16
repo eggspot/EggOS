@@ -1198,7 +1198,10 @@ fn dsi_panel_output(calls: &ProbeCalls, dpu_start: u64) -> Option<DsiPanelOutput
             node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
         })?;
     let panel = panel::panel_of(&tree, host_ordinal)?;
-    let timing = panel::panel_timing(&tree, panel)?;
+    let known = tree
+        .property(panel, b"compatible")
+        .and_then(|list| list.split(|&byte| byte == 0).find_map(dsi_panels::known));
+    let timing = panel::panel_timing(&tree, panel).or(known.map(|panel| panel.timing))?;
     let phy_ordinal = device_tree::follow(&tree, host_ordinal, b"phys")?;
     let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
     let version = phy_node
@@ -1228,6 +1231,9 @@ fn dsi_panel_output(calls: &ProbeCalls, dpu_start: u64) -> Option<DsiPanelOutput
         lanes: panel::dsi_lanes(&tree, host_ordinal),
         enable: panel_line(calls, &tree, panel, b"enable-gpios"),
         reset: panel_line(calls, &tree, panel, b"reset-gpios"),
+        steps: known.map_or(&mipi_dsi::WAKE[..], |panel| panel.steps),
+        command_mode: known.is_some_and(|panel| panel.command_mode),
+        dsc: known.and_then(|panel| panel.dsc),
     })
 }
 

@@ -318,7 +318,15 @@ pub const SECOND_ROUTE: Scanout = Scanout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Lighting {
     pub command_mode: bool,
-    pub dsc: Option<usize>,
+    pub dsc: Option<DscRoute>,
+}
+
+/// The DSC encoder compressing a route's picture, and the width of a compressed line in
+/// pixel clocks, which the interface's timing generator runs at in video mode (#232).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DscRoute {
+    pub encoder: usize,
+    pub compressed_width: u32,
 }
 
 /// What the firmware left a pipe showing.
@@ -827,7 +835,7 @@ impl<R: RegisterIo> Dpu<R> {
                     top |= COMMAND_MODE_SELECT;
                 }
                 self.regs.write32(control + CONTROL_TOP, top);
-                let encoders = lighting.dsc.map_or(0, |dsc| 1 << dsc);
+                let encoders = lighting.dsc.map_or(0, |dsc| 1 << dsc.encoder);
                 self.regs.write32(control + DSC_ACTIVE, encoders);
                 if encoders != 0 {
                     bits |= FLUSH_DSC;
@@ -857,7 +865,21 @@ impl<R: RegisterIo> Dpu<R> {
         }
         match (display_port, lighting.command_mode) {
             (true, _) => self.set_interface_timing(base, timing),
-            (false, false) => self.set_dsi_timing(base, timing),
+            (false, false) => match lighting.dsc {
+                Some(dsc) => {
+                    let compressed = crate::edid::Timing {
+                        width: dsc.compressed_width,
+                        ..*timing
+                    };
+                    self.set_dsi_timing(base, &compressed);
+                    if self.generation != Generation::Four {
+                        let configuration = self.regs.read32(base + INTERFACE_CONFIG_2);
+                        self.regs
+                            .write32(base + INTERFACE_CONFIG_2, configuration | DATA_COMPRESS);
+                    }
+                }
+                None => self.set_dsi_timing(base, timing),
+            },
             (false, true) => {
                 if self.generation != Generation::Four {
                     let compressed = match lighting.dsc {
