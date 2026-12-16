@@ -611,7 +611,7 @@ fn mdp5_dsi_phy(
                 high_performance: true,
             },
             clocks: Mmcc {
-                regs: mapped_node(probe, blob, qualcomm_mmcc::MSM8974_COMPATIBLE)?,
+                regs: first_mapped(probe, blob, &qualcomm_mmcc::MSM8974_FAMILY)?.0,
             },
         });
     }
@@ -895,8 +895,8 @@ fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
         Some(_) => None,
         None => probe
             .device_tree()
-            .and_then(|tree| mapped_node(probe, tree, qualcomm_mmcc::MSM8974_COMPATIBLE))
-            .map(|regs| Mmcc { regs }),
+            .and_then(|tree| first_mapped(probe, tree, &qualcomm_mmcc::MSM8974_FAMILY))
+            .map(|(regs, _)| Mmcc { regs }),
     };
     let mut deadline = probe.deadline(MODE_SET_MS);
     let powered = match (&mmcc, &msm8974_mmcc) {

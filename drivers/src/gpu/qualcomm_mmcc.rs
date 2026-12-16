@@ -6,7 +6,7 @@
 //! which clears once done; a branch clock is switched on in its control register and reports
 //! itself running by clearing `CLOCK_OFF`.
 //!
-//! The MSM8974's controller keeps its display clocks at the same places (#234): it has no
+//! The MSM8974's and APQ8084's controllers keep their display clocks at the same places (#234): it has no
 //! MMAGIC domain, its MDSS bus runs through the MMSS NoC clocks, and its MDP core clock runs at
 //! 240 MHz from GPLL0. Either DSI host's byte and pixel clocks may come from either PHY's PLL,
 //! as a panel bonded to both hosts needs, and the vsync clock paces command-mode panels.
@@ -16,8 +16,9 @@ use crate::io::RegisterIo;
 /// The device tree `compatible` string of the controller.
 pub const COMPATIBLE: &[u8] = b"qcom,mmcc-msm8996";
 
-/// The device tree `compatible` string of the MSM8974's controller.
-pub const MSM8974_COMPATIBLE: &[u8] = b"qcom,mmcc-msm8974";
+/// The device tree `compatible` strings of the MSM8974's and the APQ8084's controllers, which
+/// keep their display clocks at the same places.
+pub const MSM8974_FAMILY: [&[u8]; 2] = [b"qcom,mmcc-msm8974", b"qcom,mmcc-apq8084"];
 
 const MMAGIC_MDSS_DOMAIN: usize = 0x247c;
 const MDSS_DOMAIN: usize = 0x2304;

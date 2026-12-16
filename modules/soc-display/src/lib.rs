@@ -846,8 +846,8 @@ fn powered_clocks(calls: &ProbeCalls) -> Result<Option<Mmcc<Mmio>>, &'static str
             false => Err("the display's power domain did not come up"),
         };
     }
-    let Some(regs) =
-        tree.and_then(|tree| mapped_node(calls, tree, qualcomm_mmcc::MSM8974_COMPATIBLE))
+    let Some((regs, _)) =
+        tree.and_then(|tree| first_mapped(calls, tree, &qualcomm_mmcc::MSM8974_FAMILY))
     else {
         return Ok(None);
     };
@@ -907,7 +907,7 @@ fn mdp5_dsi_phy(
                 high_performance: true,
             },
             clocks: Mmcc {
-                regs: mapped_node(calls, blob, qualcomm_mmcc::MSM8974_COMPATIBLE)?,
+                regs: first_mapped(calls, blob, &qualcomm_mmcc::MSM8974_FAMILY)?.0,
             },
         });
     }
