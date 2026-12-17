@@ -6,7 +6,7 @@ and every edition (personal, professional, enterprise, server). Always the faste
 
 ## IMPORTANT: notes for every task
 Check each task against these before starting and again before opening the PR.
-1. **GUI design is done by Claude Fable.** A new look (the design system, icons, the motion style, and each
+1. **Claude Fable designs new GUI looks only.** A new look (the design system, icons, the motion style, and each
    desktop shell part, system app, settings page, installer or flow with no pattern in `docs/ux/`
    yet) gets its design from Claude Fable, once: one brief to a fresh agent on the `fable` model
    (Agent tool, `model: "fable"`; currently `claude-fable-5-1`), recorded in `docs/ux/`, then

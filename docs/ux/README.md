@@ -2,7 +2,8 @@
 
 EggOS should feel familiar on day one to someone coming from macOS, Windows or a Linux desktop
 (GNOME, KDE Plasma), and then feel like an upgrade. This folder collects what those users expect
-and how EggOS maps each habit, so the desktop (M12) is designed before it is built. Designs are made by Claude Fable (D16).
+and how EggOS maps each habit, so the desktop (M12) is designed before it is built. A new look is designed by Claude Fable, once (D16;
+CLAUDE.md note 1); more screens in a look already here, fixes and polish follow these files on the session's own model.
 Sources: each platform's public user documentation and human interface guidelines, and observed
 behaviour. A UX regression is treated like a performance regression.
 
