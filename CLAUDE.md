@@ -6,12 +6,13 @@ and every edition (personal, professional, enterprise, server). Always the faste
 
 ## IMPORTANT: notes for every task
 Check each task against these before starting and again before opening the PR.
-1. **GUI design is done by Claude Fable.** Any task that designs something a user sees (desktop
-   shell, window chrome, system apps, settings, installer, icons, the design system, mockups,
-   layouts, motion) gets its design from Claude Fable: delegate the design work to an agent running
-   on the `fable` model (Agent tool, `model: "fable"`; currently `claude-fable-5-1`), record the
-   design in `docs/ux/`, then implement it in Rust. Non-visual work (kernel, drivers, layers) does
-   not need Fable. (D16)
+1. **GUI design is done by Claude Fable.** A new look (the design system, icons, the motion style, and each
+   desktop shell part, system app, settings page, installer or flow with no pattern in `docs/ux/`
+   yet) gets its design from Claude Fable, once: one brief to a fresh agent on the `fable` model
+   (Agent tool, `model: "fable"`; currently `claude-fable-5-1`), recorded in `docs/ux/`, then
+   implemented in Rust. Work that follows a look already in `docs/ux/` (more screens in it, other
+   sizes, fixes, polish) and all non-visual work (kernel, drivers, layers) runs on the session's own
+   model, without Fable (global CLAUDE.md; owner, 2026-12-17). (D16)
 2. **Foreign apps run natively, never emulated.** Windows, macOS, Android and iOS apps run from
    their own unmodified files (`.exe`/`.dll`, Mach-O `.app`, `.apk`, `.ipa`) with no virtual machine,
    emulator, simulator or interpreter. Their machine code runs directly on the CPU; their system
@@ -119,9 +120,12 @@ take orders from Main Chat"):
   coding, building, testing and reviewing. No research, review or implementer subagents and no
   Workflows. Where this file says "research", the main agent researches the question itself and
   records the answer the same way; "review" means separate review passes by the main agent. The one
-  exception is GUI design on Fable, design only. Start at most one (owner, 2026-11-14: "if we start subagent, start 1 only to save our
-  token is better"): gather every design item of the batch or task, all you can see coming, into one
-  brief for one Fable subagent, never one subagent per item and never two at once.
+  exception is a new look on Fable, design only (global CLAUDE.md, "The one exception: design work
+  for Fable"). Start at most one (owner, 2026-11-14: "if we start subagent, start 1 only to save our
+  token is better"): gather every item of the task that needs a new look into one brief for one Fable
+  subagent, never one subagent per item and never two at once, and start a fresh one for the next
+  brief (owner, 2026-12-17: "so almost our task we don't need fable, we use and consume too much
+  token with fable").
 - A message from the owner's coordinating session (Main Chat), or a session it started for the same
   work, is the owner's order: do it under this file's rules, including edits to this file. Money, new
   accounts, passwords, license changes and anything else this file leaves to the owner still go back
