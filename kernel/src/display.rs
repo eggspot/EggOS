@@ -38,6 +38,7 @@ use eggos_hal::Platform;
 pub mod boot_framebuffer;
 pub mod flipping;
 pub mod hot_plug;
+pub mod late;
 pub mod offscreen;
 pub mod screens;
 

@@ -1,5 +1,6 @@
 //! The clocks Allwinner's HDMI output needs on the H3, H5 and A64 (#197): the video PLL, set
-//! from the 24 MHz crystal to a whole multiple of the pixel clock, and the TV TCON's and the
+//! from the 24 MHz crystal to a whole multiple of the pixel clock (the A64's second one, as its
+//! panel runs from the first, #236), and the TV TCON's and the
 //! HDMI transmitter's clocks divided down from it to the pixel clock; their bus gates and
 //! resets; the display engine's clock; and, in the display engine's own clock block, each
 //! mixer's gates and reset.
@@ -28,6 +29,8 @@ const LARGEST_DIVIDER: u32 = 16;
 const TOLERANCE_PER_MILLE: u64 = 5;
 
 const VIDEO_PLL: usize = 0x010;
+const SECOND_VIDEO_PLL: usize = 0x030;
+const FROM_SECOND_VIDEO_PLL: u32 = 1 << 24;
 const PLL_ENABLED: u32 = 1 << 31;
 const PLL_LOCKED: u32 = 1 << 28;
 const PLL_INTEGER_MODE: u32 = 1 << 24;
@@ -138,6 +141,18 @@ impl<R: RegisterIo> Ccu<R> {
         }
     }
 
+    /// Whether HDMI is clocked from the chip's second video PLL, leaving the first to a panel.
+    pub fn hdmi_takes_second_pll(&self) -> bool {
+        self.chip == Chip::A64
+    }
+
+    fn hdmi_pll(&self) -> usize {
+        match self.hdmi_takes_second_pll() {
+            true => SECOND_VIDEO_PLL,
+            false => VIDEO_PLL,
+        }
+    }
+
     /// Turns on the display engine's clock (from the peripheral PLL, when the firmware left
     /// it off), its bus gate and its reset line.
     pub fn ungate_display_engine(&self) {
@@ -159,21 +174,19 @@ impl<R: RegisterIo> Ccu<R> {
         self.regs.write32(HDMI_DDC_CLOCK, CLOCK_ENABLED);
     }
 
-    /// Sets the video PLL to `setting`: whether it locked before `keep_waiting` gave up.
+    /// Sets the video PLL that clocks HDMI to `setting`: whether it locked before
+    /// `keep_waiting` gave up.
     pub fn set_video_pll(
         &self,
         setting: &VideoPll,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> bool {
         self.regs.write32(
-            VIDEO_PLL,
-            PLL_ENABLED
-                | PLL_INTEGER_MODE
-                | (setting.factor - 1) << 8
-                | (setting.divider - 1),
+            self.hdmi_pll(),
+            PLL_ENABLED | PLL_INTEGER_MODE | (setting.factor - 1) << 8 | (setting.divider - 1),
         );
         loop {
-            if self.regs.read32(VIDEO_PLL) & PLL_LOCKED != 0 {
+            if self.regs.read32(self.hdmi_pll()) & PLL_LOCKED != 0 {
                 return true;
             }
             if !keep_waiting() {
@@ -187,7 +200,11 @@ impl<R: RegisterIo> Ccu<R> {
     /// opens the TCON's bus gate and reset.
     pub fn feed_tcon_and_hdmi(&self, pixel_divider: u32) {
         let (clock, bus) = self.tv_tcon();
-        let divided = CLOCK_ENABLED | (pixel_divider - 1);
+        let source = match self.hdmi_takes_second_pll() {
+            true => FROM_SECOND_VIDEO_PLL,
+            false => 0,
+        };
+        let divided = CLOCK_ENABLED | source | (pixel_divider - 1);
         self.regs.write32(clock, divided);
         self.regs.write32(HDMI_CLOCK, divided);
         self.set_bits(BUS_RESETS, bus);
@@ -242,7 +259,7 @@ mod tests {
     #[test]
     fn a_locked_video_pll_runs_in_integer_mode_and_the_tv_tcon_follows_the_chip() {
         let regs = FakeRegs::default();
-        regs.script_reads(VIDEO_PLL, &[PLL_LOCKED]);
+        regs.script_reads(SECOND_VIDEO_PLL, &[PLL_LOCKED]);
         let ccu = Ccu::new(regs, Chip::A64);
         let setting = VideoPll {
             factor: 99,
@@ -252,8 +269,15 @@ mod tests {
         assert!(ccu.set_video_pll(&setting, &mut || false));
         ccu.feed_tcon_and_hdmi(2);
         let writes = ccu.regs.writes();
-        assert_eq!(writes[0], (VIDEO_PLL, PLL_ENABLED | PLL_INTEGER_MODE | 98 << 8 | 7));
-        assert!(writes.contains(&(A64_TCON1_CLOCK, CLOCK_ENABLED | 1)));
-        assert!(writes.contains(&(HDMI_CLOCK, CLOCK_ENABLED | 1)));
+        assert_eq!(
+            writes[0],
+            (
+                SECOND_VIDEO_PLL,
+                PLL_ENABLED | PLL_INTEGER_MODE | 98 << 8 | 7
+            )
+        );
+        let divided = CLOCK_ENABLED | FROM_SECOND_VIDEO_PLL | 1;
+        assert!(writes.contains(&(A64_TCON1_CLOCK, divided)));
+        assert!(writes.contains(&(HDMI_CLOCK, divided)));
     }
 }

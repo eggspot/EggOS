@@ -8,7 +8,7 @@
 //! [`NetworkPort`].
 
 /// The interface's version; a module of another is refused.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// The symbol of a module's entry, an [`Entry`].
 pub const ENTRY: &[u8] = b"eggos_module_entry";
 /// The bytes of a name: a module's or a driver's, UTF-8, zero-padded.
@@ -213,7 +213,40 @@ pub struct ProbeCalls {
     pub bind_pin_interrupt: extern "C" fn(context: usize, event: usize) -> bool,
     /// The plug a USB-C port manager reported on the port whose DisplayPort PHY's registers
     /// start at `phy_start`, into `plug`; false when none reported one (#235).
-    pub type_c_plug: extern "C" fn(context: usize, phy_start: u64, plug: *mut TypeCPlugState) -> bool,
+    pub type_c_plug:
+        extern "C" fn(context: usize, phy_start: u64, plug: *mut TypeCPlugState) -> bool,
+    /// Registers an output `port` lights when a screen is plugged in, beside the first screen
+    /// (#236); false once the machine has booted.
+    pub register_connector: extern "C" fn(context: usize, port: *const ConnectorPort) -> bool,
+}
+
+/// An output a module lights while the machine runs. `context` goes back with the calls about
+/// the output, and what `light` returned with those about the pipe showing its frames, which
+/// the kernel may make at the same time.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectorPort {
+    pub context: usize,
+    /// What the screen on it is called, zero-padded.
+    pub name: [u8; NAME_BYTES],
+    /// Whether it is the built-in panel's.
+    pub built_in: bool,
+    /// Whether the engine reaches only the first 4 GiB.
+    pub below_4_gib: bool,
+    /// Whether a screen is connected now.
+    pub sink_present: extern "C" fn(context: usize) -> bool,
+    /// The size the connected screen is shown at; false when it does not answer.
+    pub preferred_size: extern "C" fn(context: usize, width: *mut u32, height: *mut u32) -> bool,
+    /// Shows the frame at `address`, rows `stride` bytes apart, at that size: the pipe, or 0.
+    pub light: extern "C" fn(context: usize, address: u64, stride: u32) -> usize,
+    /// Shows the frame at `address` on the pipe from the next frame on.
+    pub flip: extern "C" fn(pipe: usize, address: u64),
+    /// Whether the pipe shows what the last flip named.
+    pub flipped: extern "C" fn(pipe: usize) -> bool,
+    /// Gives the pipe back, no flip under way.
+    pub release: extern "C" fn(pipe: usize),
+    /// Turns the output off, its pipe given back.
+    pub dark: extern "C" fn(context: usize),
 }
 
 /// A USB-C plug as a port manager reports it: turned over or not, and the DisplayPort lanes.
@@ -377,6 +410,11 @@ pub struct FlipPort {
     /// Shows the cursor with its top left at (`x`, `y`), moves it there, or hides it
     /// ([`CURSOR_SHOW`], [`CURSOR_MOVE`], [`CURSOR_HIDE`]).
     pub cursor: extern "C" fn(context: usize, action: u32, x: i32, y: i32),
+    /// What the screen is called, zero-padded: a named one joins a display already in use as a
+    /// further screen, one without a name is refused then.
+    pub screen_name: [u8; NAME_BYTES],
+    /// Whether it is the built-in panel.
+    pub built_in: bool,
 }
 
 /// The side of a flip port's cursor image, in pixels.
@@ -504,7 +542,10 @@ pub struct SoundPort {
 
 /// A name or reason's text, up to its first zero byte (empty when not UTF-8).
 pub fn text(bytes: &[u8]) -> &str {
-    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
     core::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 

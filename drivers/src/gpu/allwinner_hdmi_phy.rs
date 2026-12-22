@@ -58,6 +58,7 @@ const PLL_1: usize = 0x2c;
 const PLL_OUTPUT_DIVIDERS: u32 = 1 << 31 | 1 << 30;
 const PLL_1_BASE: u32 =
     1 << 29 | 1 << 28 | 7 << 22 | 1 << 20 | 1 << 19 | 1 << 18 | 2 << 13 | 63 << 7 | 1 << 6;
+const CLOCK_FROM_SECOND_PLL: u32 = 1 << 26;
 const HIGH_VOLTAGE_3V3: u32 = 1 << 27;
 const CLOCK_FROM_SECOND_PLL: u32 = 1 << 26;
 const PLL_ENABLED: u32 = 1 << 25;
@@ -146,7 +147,10 @@ const BANDS: [Band; 4] = [
 ];
 
 fn band(pixel_khz: u32) -> Option<Band> {
-    BANDS.iter().copied().find(|band| pixel_khz <= band.up_to_khz)
+    BANDS
+        .iter()
+        .copied()
+        .find(|band| pixel_khz <= band.up_to_khz)
 }
 
 /// Why the PHY did not come up.
@@ -225,12 +229,13 @@ impl<R: RegisterIo> HdmiPhy<R> {
         Ok(())
     }
 
-    /// Clocks the PHY at `pixel_khz` from a video PLL `predivider` times faster, with the sync
-    /// polarities of `timing`, and drives its lanes. `pause` waits the microseconds it is given.
+    /// Clocks the PHY at `timing`'s pixel clock from a video PLL (the chip's second one when
+    /// `second_pll`) `predivider` times faster, with the sync polarities of `timing`, and drives
+    /// its lanes. `pause` waits the microseconds it is given.
     pub fn set_mode(
         &self,
         timing: &crate::edid::Timing,
-        predivider: u32,
+        (predivider, second_pll): (u32, bool),
         pause: &mut dyn FnMut(u32),
     ) -> Result<(), PhyError> {
         let band = band(timing.clock_khz).ok_or(PhyError::OutOfReach)?;
@@ -252,10 +257,10 @@ impl<R: RegisterIo> HdmiPhy<R> {
         if band.low_voltage {
             pll_1 |= HIGH_VOLTAGE_3V3;
         }
-        let pll_2 = PLL_2_BASE
-            | band.vco << VCO_SHIFT
-            | band.step << STEP_SHIFT
-            | (predivider - 1);
+        if second_pll {
+            pll_1 |= CLOCK_FROM_SECOND_PLL;
+        }
+        let pll_2 = PLL_2_BASE | band.vco << VCO_SHIFT | band.step << STEP_SHIFT | (predivider - 1);
         let mut analog_1 = LANES_STRONG
             | RESISTOR_CALIBRATION
             | CALIBRATION_LOGIC
@@ -340,12 +345,12 @@ mod tests {
         regs.script_reads(STATUS, &[CALIBRATED, 0x12, 9 << PLL_BAND_SHIFT]);
         let mut phy = HdmiPhy::new(regs);
         assert_eq!(
-            phy.set_mode(&full_hd(), 2, &mut |_| {}),
+            phy.set_mode(&full_hd(), (2, false), &mut |_| {}),
             Err(PhyError::NotCalibrated)
         );
         phy.power_up(&mut || false, &mut |_| {}).unwrap();
         assert_eq!(phy.calibration, Some(4));
-        phy.set_mode(&full_hd(), 2, &mut |_| {}).unwrap();
+        phy.set_mode(&full_hd(), (2, false), &mut |_| {}).unwrap();
         let writes = phy.regs.writes();
         assert!(writes.contains(&(DEBUG_CONTROL, VSYNC_NEGATIVE)));
         assert!(writes.contains(&(PLL_2, PLL_2_BASE | 4 << 12 | 6 << 6 | 1)));

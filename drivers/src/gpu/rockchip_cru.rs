@@ -1,7 +1,8 @@
 //! The RK3399's clock and reset unit, as far as its displays need it (#197): the video PLL
 //! (VPLL), set to a screen's pixel clock from the 24 MHz crystal, and each VOP's display clock
 //! taken from it undivided; the HDMI controller's clocks ungated. The RK3568's the same way
-//! through its HDMI PLL (HPLL), in the PMU's CRU. The RK3588 clocks a VOP2 port from its first
+//! through its HDMI PLL (HPLL), in the PMU's CRU, or for a panel its video PLL, so a panel and an
+//! HDMI screen are lit at the same time (#236). The RK3588 clocks a VOP2 port from its first
 //! video PLL (V0PLL) when an HDMI 2.1 link's PHY runs at the link rate, not the pixel rate
 //! (#233); Linux's `clk-rk3588.c` names its places. Every CRU register takes a
 //! write mask in its upper half. Places and fields are from the RK3399 TRM's CRU chapter, read
@@ -182,6 +183,10 @@ pub const RK3568_COMPATIBLE: &[u8] = b"rockchip,rk3568-cru";
 pub const RK3568_PMU_COMPATIBLE: &[u8] = b"rockchip,rk3568-pmucru";
 
 const RK3568_HPLL: usize = 0x0040;
+const RK3568_VPLL: usize = 0x00a0;
+const RK3568_CRU_MODE: usize = 0x00c0;
+const RK3568_VPLL_MODE_SHIFT: u32 = 12;
+const RK3568_DCLK_SOURCE_VPLL: u32 = 1;
 const RK3568_PMU_MODE: usize = 0x0080;
 const RK3568_HPLL_MODE_SHIFT: u32 = 2;
 const RK3568_PLL_LOCKED: u32 = 1 << 10;
@@ -204,6 +209,42 @@ pub struct Rk3568Clocks<R: RegisterIo> {
     pub pmu_cru: R,
 }
 
+fn run_rk3568_pll(
+    regs: &impl RegisterIo,
+    pll: usize,
+    (mode_register, mode_shift): (usize, u32),
+    setting: &PllSetting,
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> bool {
+    let control = |index: usize| pll + 4 * index;
+    let mode = |value: u32| masked(value, 0x3, mode_shift);
+    regs.write32(mode_register, mode(MODE_SLOW));
+    regs.write32(
+        control(0),
+        masked(setting.fbdiv, 0xfff, 0) | masked(setting.postdiv1, 0x7, 12),
+    );
+    let integer = u32::from(setting.frac == 0);
+    regs.write32(
+        control(1),
+        masked(setting.refdiv, 0x3f, 0)
+            | masked(setting.postdiv2, 0x7, 6)
+            | masked(integer, 0x1, RK3568_DSMPD_SHIFT),
+    );
+    let kept = regs.read32(control(2)) & !0xff_ffff;
+    regs.write32(control(2), kept | setting.frac & 0xff_ffff);
+    let locked = loop {
+        if regs.read32(control(1)) & RK3568_PLL_LOCKED != 0 {
+            break true;
+        }
+        if !keep_waiting() {
+            break false;
+        }
+        core::hint::spin_loop();
+    };
+    regs.write32(mode_register, mode(MODE_NORMAL));
+    locked
+}
+
 impl<R: RegisterIo> Rk3568Clocks<R> {
     /// Runs the HDMI PLL at `setting`, slowed to the crystal while it changes; whether it
     /// locked in time.
@@ -212,47 +253,37 @@ impl<R: RegisterIo> Rk3568Clocks<R> {
         setting: &PllSetting,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> bool {
-        let control = |index: usize| RK3568_HPLL + 4 * index;
-        let mode = |value: u32| masked(value, 0x3, RK3568_HPLL_MODE_SHIFT);
-        self.pmu_cru.write32(RK3568_PMU_MODE, mode(MODE_SLOW));
-        self.pmu_cru.write32(
-            control(0),
-            masked(setting.fbdiv, 0xfff, 0) | masked(setting.postdiv1, 0x7, 12),
-        );
-        let integer = u32::from(setting.frac == 0);
-        self.pmu_cru.write32(
-            control(1),
-            masked(setting.refdiv, 0x3f, 0)
-                | masked(setting.postdiv2, 0x7, 6)
-                | masked(integer, 0x1, RK3568_DSMPD_SHIFT),
-        );
-        let kept = self.pmu_cru.read32(control(2)) & !0xff_ffff;
-        self.pmu_cru
-            .write32(control(2), kept | setting.frac & 0xff_ffff);
-        let locked = loop {
-            if self.pmu_cru.read32(control(1)) & RK3568_PLL_LOCKED != 0 {
-                break true;
-            }
-            if !keep_waiting() {
-                break false;
-            }
-            core::hint::spin_loop();
-        };
-        self.pmu_cru.write32(RK3568_PMU_MODE, mode(MODE_NORMAL));
-        locked
+        let mode = (RK3568_PMU_MODE, RK3568_HPLL_MODE_SHIFT);
+        run_rk3568_pll(&self.pmu_cru, RK3568_HPLL, mode, setting, keep_waiting)
+    }
+
+    /// Runs the video PLL at `setting`, slowed to the crystal while it changes; whether it
+    /// locked in time.
+    pub fn set_video_pll(
+        &self,
+        setting: &PllSetting,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let mode = (RK3568_CRU_MODE, RK3568_VPLL_MODE_SHIFT);
+        run_rk3568_pll(&self.cru, RK3568_VPLL, mode, setting, keep_waiting)
     }
 
     /// Clocks video port `port` (0 to 2) straight from the HDMI PLL.
     pub fn take_display_clock_from_hdmi_pll(&self, port: usize) {
+        self.take_display_clock(port, RK3568_DCLK_SOURCE_HPLL);
+    }
+
+    /// Clocks video port `port` (0 to 2) straight from the video PLL.
+    pub fn take_display_clock_from_video_pll(&self, port: usize) {
+        self.take_display_clock(port, RK3568_DCLK_SOURCE_VPLL);
+    }
+
+    fn take_display_clock(&self, port: usize, source: u32) {
         let port = port.min(2);
         self.cru.write32(
             CLOCK_SELECT + 4 * RK3568_VOP_DCLK_SELECT[port],
             masked(0, DCLK_DIVIDER_MASK, 0)
-                | masked(
-                    RK3568_DCLK_SOURCE_HPLL,
-                    DCLK_SOURCE_MASK,
-                    RK3568_DCLK_SOURCE_SHIFT,
-                ),
+                | masked(source, DCLK_SOURCE_MASK, RK3568_DCLK_SOURCE_SHIFT),
         );
         let (gate, bits) = RK3568_VOP_DCLK_GATE;
         self.cru
@@ -293,6 +324,8 @@ const RK3588_HDMI_GATES: [[(usize, u32); 4]; 2] = [
 const RK3588_PHY_RESETS: [[(usize, u32); 2]; 2] = [[(72, 14), (72, 12)], [(73, 1), (72, 15)]];
 const RK3588_DCLK_VOP0_SELECT: usize = 112;
 const RK3588_DCLK_SOURCE_SHIFT: u32 = 7;
+const RK3588_PORT_DCLK_SHIFTS: [u32; 3] = [RK3588_DCLK_SOURCE_SHIFT, 9, 11];
+const RK3588_PORT_DCLK_GATES: [(usize, u32); 3] = [(52, 13), (53, 0), (53, 1)];
 const RK3588_DCLK_FROM_HDMI_PHY_0: u32 = 1;
 const RK3588_DCLK_FROM_SOURCE: u32 = 0;
 const RK3588_DCLK_VOP0_SOURCE_SELECT: usize = 111;
@@ -400,13 +433,17 @@ impl<R: RegisterIo> Rk3588Clocks<R> {
         );
     }
 
-    /// Clocks VOP2 port 0 from HDMI PHY `phy`'s (0 or 1) PLL.
-    pub fn take_display_clock_from_hdmi_phy(&self, phy: usize) {
+    /// Clocks VOP2 port `port` (0 to 2) from HDMI PHY `phy`'s (0 or 1) PLL.
+    pub fn take_display_clock_from_hdmi_phy(&self, port: usize, phy: usize) {
+        let port = port.min(2);
         let source = RK3588_DCLK_FROM_HDMI_PHY_0 + phy.min(1) as u32;
         self.regs.write32(
             RK3588_CLOCK_SELECT + 4 * RK3588_DCLK_VOP0_SELECT,
-            masked(source, 0x3, RK3588_DCLK_SOURCE_SHIFT),
+            masked(source, 0x3, RK3588_PORT_DCLK_SHIFTS[port]),
         );
+        let (gate, bit) = RK3588_PORT_DCLK_GATES[port];
+        self.regs
+            .write32(RK3588_CLOCK_GATE + 4 * gate, masked(0, 0x1, bit));
     }
 
     /// Sets V0PLL to `setting`, slowed to the crystal while it changes: whether it locked
@@ -498,6 +535,26 @@ mod tests {
         assert_eq!(writes.first(), Some(&(RK3588_PLL_MODE, 0x3 << 20)));
         assert_eq!(writes.last(), Some(&(RK3588_PLL_MODE, 0x3 << 20 | 1 << 4)));
         assert!(writes.contains(&(RK3588_V0PLL, 0x3ff << 16 | 198)));
+    }
+
+    #[test]
+    fn an_rk3568_panel_and_an_hdmi_screen_take_their_clocks_from_two_plls() {
+        let clocks = Rk3568Clocks {
+            cru: FakeRegs::default(),
+            pmu_cru: FakeRegs::default(),
+        };
+        clocks
+            .cru
+            .script_reads(RK3568_VPLL + 4, &[RK3568_PLL_LOCKED]);
+        let setting = pll_setting(74_250_000).unwrap();
+        assert!(clocks.set_video_pll(&setting, &mut || false));
+        clocks.take_display_clock_from_video_pll(0);
+        clocks.take_display_clock_from_hdmi_pll(1);
+        let writes = clocks.cru.writes();
+        assert_eq!(writes.first(), Some(&(0xc0, 0x3 << 28)));
+        assert!(writes.contains(&(0x100 + 4 * 39, 0xff << 16 | 0x3 << 26 | 1 << 10)));
+        assert!(writes.contains(&(0x100 + 4 * 40, 0xff << 16 | 0x3 << 26)));
+        assert!(clocks.pmu_cru.writes().is_empty());
     }
 
     #[test]

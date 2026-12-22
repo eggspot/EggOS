@@ -9,10 +9,12 @@
 //! MSM8996's 14 nm PHY. The MSM8974 lights its DSI outputs through its 28 nm high-performance
 //! PHY and multimedia clocks; a command-mode panel takes its frames from the MDP5's control
 //! start, and a panel bonded to both DSI hosts gets half its width from each, the second PHY
-//! clocked from the first PHY's PLL (#234).
+//! clocked from the first PHY's PLL (#234). A screen plugged into the MSM8996's HDMI beside its
+//! panel lights on the MDP5's second route ([`LateMsm8996Hdmi`], #236).
 
 use super::adv7533::{self, Adv7533};
 use super::hdmi_sink;
+use super::late_output::{LateEngine, LateOutput};
 use super::mipi_dsi::Step;
 use super::qualcomm_dsi::{self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
 use super::qualcomm_dsi_output::PanelLine;
@@ -25,6 +27,8 @@ use super::qualcomm_mdp5::{
 use super::qualcomm_mmcc::Mmcc;
 use crate::i2c::qup::QupI2c;
 use crate::io::RegisterIo;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 
 const LARGEST_WIDTH: u32 = 5120;
 const LARGEST_HEIGHT: u32 = 4096;
@@ -64,7 +68,19 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
         &self,
         mdp: &Mdp5<M>,
         timing: &crate::edid::Timing,
+        frame: (u64, u32),
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<Scanout, &'static str> {
+        self.light_on(mdp, timing, frame, false, keep_waiting, pause)
+    }
+
+    fn light_on<M: RegisterIo>(
+        &self,
+        mdp: &Mdp5<M>,
+        timing: &crate::edid::Timing,
         (address, stride): (u64, u32),
+        beside: bool,
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> Result<Scanout, &'static str> {
@@ -77,11 +93,103 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
         if !self.mmcc.pixel_clock_from_hdmi_pll(keep_waiting) {
             return Err("the pixel clock did not start");
         }
-        let scanout = mdp
-            .set_mode(HDMI_INTERFACE, timing, address, stride)
-            .ok_or("the MDP5 does not reach the mode")?;
+        let scanout = match beside {
+            true => mdp.light_beside(HDMI_INTERFACE, timing, (address, stride)),
+            false => mdp.set_mode(HDMI_INTERFACE, timing, address, stride),
+        };
+        let scanout = scanout.ok_or("the MDP5 does not reach the mode")?;
         self.hdmi.enable_dvi();
         Ok(scanout)
+    }
+}
+
+const FULL_HD_60: crate::edid::Timing = crate::edid::Timing {
+    clock_khz: 148_500,
+    width: 1920,
+    height: 1080,
+    horizontal_blank: 280,
+    vertical_blank: 45,
+    horizontal_sync_offset: 88,
+    horizontal_sync_width: 44,
+    vertical_sync_offset: 4,
+    vertical_sync_width: 5,
+    horizontal_sync_positive: true,
+    vertical_sync_positive: true,
+};
+
+struct LateMdp5<R: RegisterIo> {
+    mdp: Mdp5<Arc<R>>,
+    scanout: Scanout,
+}
+
+impl<R: RegisterIo + Send + Sync> LateEngine for LateMdp5<R> {
+    fn flip(&mut self, address: u64) {
+        self.mdp.flip(self.scanout, address);
+    }
+
+    fn flipped(&mut self) -> bool {
+        self.mdp.flipped(self.scanout)
+    }
+}
+
+/// The MSM8996's HDMI lit after boot on the second route of the MDP5 behind `mdp`. A screen
+/// that prefers more than one layer mixer's width is shown 1920 by 1080.
+#[derive(Debug)]
+pub struct LateMsm8996Hdmi<R: RegisterIo> {
+    pub hdmi: Msm8996Hdmi<R>,
+    pub mdp: Arc<R>,
+}
+
+impl<R: RegisterIo> LateMsm8996Hdmi<R> {
+    /// Sets the output up to look for a screen; `false` when its clocks do not start or the
+    /// chip has no second route.
+    pub fn prepare(&self, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        let routed = Mdp5::new(&*self.mdp).is_some_and(|mdp| mdp.has_route_beside());
+        if !routed || !self.hdmi.mmcc.ungate_hdmi(keep_waiting) {
+            return false;
+        }
+        self.hdmi.hdmi.enable_hot_plug();
+        true
+    }
+}
+
+impl<R: RegisterIo + Send + Sync + 'static> LateOutput for LateMsm8996Hdmi<R> {
+    fn sink_present(&mut self) -> bool {
+        self.hdmi.hdmi.hot_plugged()
+    }
+
+    fn preferred_timing(
+        &mut self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> Option<crate::edid::Timing> {
+        let widest = Mdp5::new(&*self.mdp)?.mixer_width();
+        let timing = self.hdmi.preferred_timing(keep_waiting)?;
+        Some(match timing.width <= widest {
+            true => timing,
+            false => FULL_HD_60,
+        })
+    }
+
+    fn light(
+        &mut self,
+        timing: &crate::edid::Timing,
+        frame: (u64, u32),
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<Box<dyn LateEngine>, &'static str> {
+        let mdp = Mdp5::new(self.mdp.clone()).ok_or("the display processor is not an MDP5")?;
+        let scanout = self
+            .hdmi
+            .light_on(&mdp, timing, frame, true, keep_waiting, pause)?;
+        Ok(Box::new(LateMdp5 { mdp, scanout }))
+    }
+
+    fn darken(&mut self) {
+        self.hdmi.hdmi.disable();
+        if let Some(mdp) = Mdp5::new(&*self.mdp) {
+            mdp.stop_interface(HDMI_INTERFACE);
+        }
     }
 }
 

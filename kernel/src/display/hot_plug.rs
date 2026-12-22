@@ -2,7 +2,8 @@
 //! it can light beyond the screen it lit at probe, and a thread asks every connector twice a
 //! second whether a sink is there. A sink that came is lit and added beside the main screen,
 //! one that left is taken away and its connector turned off; the desktop then takes its new
-//! size, moves its shell onto the main screen and says what changed.
+//! size, moves its shell onto the main screen and says what changed. A sink that could not be
+//! lit three times is left alone until it is plugged in again.
 
 use super::{Scanout, ScreenKind};
 use crate::sync::SpinLock;
@@ -14,6 +15,7 @@ use core::time::Duration;
 use eggos_hal::Platform;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MOST_TRIES: u8 = 3;
 
 /// A connector a display driver can light after boot.
 pub trait Connector: Send {
@@ -35,6 +37,7 @@ pub trait Connector: Send {
 struct Entry {
     connector: Box<dyn Connector>,
     screen: Option<u16>,
+    failed_tries: u8,
 }
 
 static CONNECTORS: SpinLock<Vec<Entry>> = SpinLock::new(Vec::new());
@@ -46,6 +49,7 @@ pub fn register(connector: Box<dyn Connector>, lit: Option<u16>) {
     CONNECTORS.lock().push(Entry {
         connector,
         screen: lit,
+        failed_tries: 0,
     });
 }
 
@@ -79,18 +83,22 @@ fn poll<P: Platform>() -> Option<Vec<u8>> {
     for entry in &mut entries {
         let present = entry.connector.sink_present();
         match (present, entry.screen) {
-            (true, None) => {
+            (true, None) if entry.failed_tries < MOST_TRIES => {
                 let Some(scanout) = entry.connector.light() else {
+                    entry.failed_tries += 1;
                     continue;
                 };
+                entry.failed_tries = 0;
                 let name = entry.connector.name();
                 entry.screen = super::add_screen::<P>(&name, entry.connector.kind(), scanout);
                 if let Some(id) = entry.screen {
                     said = Some(connected_notice(&name, id));
                 }
             }
+            (false, None) => entry.failed_tries = 0,
             (false, Some(id)) => {
                 entry.screen = None;
+                entry.failed_tries = 0;
                 if let Some(scanout) = super::remove_screen::<P>(id) {
                     entry.connector.dark(scanout);
                     said = Some(

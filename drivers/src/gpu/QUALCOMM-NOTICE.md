@@ -83,6 +83,10 @@ slave PHY's external bit clock in `qualcomm_dsi_phy.rs`, DSI 1's clocks in `qual
 and the split picture in `qualcomm_dpu.rs`) follows `dsi/phy/dsi_phy_7nm.c`, `dsi_host.c` and
 `drivers/clk/qcom/dispcc-sdm845.c` and `dispcc-sm8250.c`. Linux is GPL-2.0; nothing was copied.
 
+Further screens (#236): the MDP5's second route (mixers, control paths and the HDMI interface) and
+the HDMI block's hot-plug sensing were learned from Linux's `mdp5_cfg.c`, `mdp5_ctl.c` and
+`hdmi_hpd.c`; no code was copied.
+
 ## Qualcomm Little Kernel
 
 Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.

@@ -45,6 +45,7 @@ const FC_DATAUTO3: usize = 0x10b7;
 const PHY_CONF0: usize = 0x3000;
 const PHY_TST0: usize = 0x3001;
 const PHY_STAT0: usize = 0x3004;
+const HOT_PLUGGED: u8 = 1 << 1;
 const PHY_I2CM_SLAVE: usize = 0x3020;
 const PHY_I2CM_ADDRESS: usize = 0x3021;
 const PHY_I2CM_DATAO_1: usize = 0x3022;
@@ -233,6 +234,11 @@ impl<R: RegisterIo> DwHdmi<R> {
             }
             core::hint::spin_loop();
         }
+    }
+
+    /// Whether a screen holds the hot-plug line up.
+    pub fn hot_plugged(&self) -> bool {
+        self.read(PHY_STAT0) & HOT_PLUGGED != 0
     }
 
     /// Reads EDID block `block` (0 the base block, 1 its first extension, 2 on through the

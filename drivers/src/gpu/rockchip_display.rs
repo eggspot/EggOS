@@ -11,7 +11,8 @@
 //! the VOP2's port 0 (#223). An HDMI 2.1 screen beyond the PHY's TMDS rates, or whose preferred
 //! CTA format is one (3840 by 2160 at 100 or 120 Hz), gets an FRL link (#233): the transmitter's
 //! HDMI 2.1 mode on in the video output GRF, the VOP2's port clocked from V0PLL, the PHY at the
-//! link rate, then link training with the screen.
+//! link rate, then link training with the screen. An HDMI output the first screen does not use
+//! lights later on a video port of its own ([`LateVop2Hdmi`], #236).
 
 use super::analogix_dp::{self, AnalogixDp};
 use super::dsi_panels::KnownPanel;
@@ -20,13 +21,17 @@ use super::dw_hdmi_qp::{DwHdmiQp, FrlRequest};
 use super::dw_mipi_dsi::{DwMipiDsi, LaneClock, lane_clock};
 use super::hdmi_sink;
 use super::inno_dsi_dphy::{self, InnoDsiDphy};
+use super::late_output::{LIGHT_MS, LateEngine, LateOutput};
 use super::mipi_dsi::Step;
 use super::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks, Rk3588PhyReset};
 use super::rockchip_hdptx::{self, HdptxPhy, HdptxReset};
 use super::rockchip_panel::{PanelHardware, PanelPower};
 use super::rockchip_vop::{Output, Vop};
-use super::rockchip_vop2::{self, Vop2};
+use super::rockchip_vop2::{self, Chip, PortWindows, Vop2};
 use crate::io::RegisterIo;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 /// The device tree `compatible` string of the RK3399's general register files.
 pub const GRF_COMPATIBLE: &[u8] = b"rockchip,rk3399-grf";
@@ -124,26 +129,34 @@ pub const RK3568_GRF_COMPATIBLE: &[u8] = b"rockchip,rk3568-grf";
 const RK3568_GRF_VO_CON1: usize = 0x0364;
 const RK3568_HDMI_DDC_INPUTS: u32 = 1 << 15 | 1 << 14;
 
-/// The pieces the RK3568's HDMI needs: the transmitter, the clocks and the GRF.
+/// The pieces the RK3568's HDMI needs: the transmitter, the clocks, the GRF and the VOP2's
+/// video port that shows it.
 #[derive(Debug)]
 pub struct Rk3568Hdmi<R: RegisterIo> {
     pub hdmi: DwHdmi<R>,
     pub clocks: Rk3568Clocks<R>,
     pub grf: R,
+    pub port: usize,
 }
 
 impl<R: RegisterIo> Rk3568Hdmi<R> {
-    /// The timing the screen on HDMI prefers, as [`RockchipHdmi::preferred_timing`] finds it:
-    /// the transmitter's clocks on and its DDC lines let in through the GRF first.
-    pub fn preferred_timing(
-        &self,
-        keep_waiting: &mut dyn FnMut() -> bool,
-    ) -> Option<crate::edid::Timing> {
+    /// Turns the transmitter's clocks on and lets its DDC lines in through the GRF: what
+    /// looking for a screen needs.
+    pub fn prepare(&self) {
         self.clocks.ungate_hdmi();
         self.grf.write32(
             RK3568_GRF_VO_CON1,
             RK3568_HDMI_DDC_INPUTS << 16 | RK3568_HDMI_DDC_INPUTS,
         );
+    }
+
+    /// The timing the screen on HDMI prefers, as [`RockchipHdmi::preferred_timing`] finds it,
+    /// the output prepared first.
+    pub fn preferred_timing(
+        &self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<crate::edid::Timing> {
+        self.prepare();
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
         let timing = crate::edid::Edid::parse(&block)?.preferred?;
@@ -156,7 +169,7 @@ impl<R: RegisterIo> Rk3568Hdmi<R> {
     }
 
     /// Shows the frame at `address` (rows `stride` bytes apart) on HDMI at `timing` through
-    /// video port 0 of `vop`.
+    /// `vop`, which lights the same video port.
     pub fn light<V: RegisterIo>(
         &self,
         vop: &mut Vop2<V>,
@@ -169,7 +182,7 @@ impl<R: RegisterIo> Rk3568Hdmi<R> {
         if !self.clocks.set_hdmi_pll(&setting, keep_waiting) {
             return Err("the HDMI PLL did not lock");
         }
-        self.clocks.take_display_clock_from_hdmi_pll(0);
+        self.clocks.take_display_clock_from_hdmi_pll(self.port);
         vop.set_mode(timing, address, stride);
         self.hdmi
             .set_mode(
@@ -226,18 +239,18 @@ impl<R: RegisterIo> Rk3568Panel<R> {
         let phy_setting = inno_dsi_dphy::pll_setting(u64::from(clock.mbps) * 1_000_000)
             .ok_or("the D-PHY's PLL does not reach the lane rate")?;
         let pixel = rockchip_cru::pll_setting(u64::from(timing.clock_khz) * 1000)
-            .ok_or("the pixel clock is out of the HDMI PLL's reach")?;
+            .ok_or("the pixel clock is out of the video PLL's reach")?;
         self.clocks.ungate_dsi_0();
         if !hardware.power_panel(&self.power) {
             return Err("the panel's supplies did not come up");
         }
         if !self
             .clocks
-            .set_hdmi_pll(&pixel, &mut *hardware.keep_waiting)
+            .set_video_pll(&pixel, &mut *hardware.keep_waiting)
         {
-            return Err("the HDMI PLL did not lock");
+            return Err("the video PLL did not lock");
         }
-        self.clocks.take_display_clock_from_hdmi_pll(0);
+        self.clocks.take_display_clock_from_video_pll(0);
         self.grf
             .write32(RK3568_GRF_VO_CON2, RK3568_DSI_0_LANE_CONTROLS << 16);
         self.phy.power_on(&phy_setting, &mut *hardware.pause);
@@ -451,6 +464,7 @@ pub const RK3588_VO1_GRF_COMPATIBLE: &[u8] = b"rockchip,rk3588-vo1-grf";
 pub const RK3588_VOP_GRF_COMPATIBLE: &[u8] = b"rockchip,rk3588-vop-grf";
 
 const RK3588_HOTPLUG_PATH: (usize, u32) = (0x031c, 0x3 << 12);
+const RK3588_HOTPLUG_LEVELS: (usize, [u32; 2]) = (0x0384, [1 << 16, 1 << 24]);
 const RK3588_HDMI_POLARITY: usize = 0x0000;
 const RK3588_HDMI_INPUT_BITS: u32 = 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13;
 
@@ -503,7 +517,8 @@ fn set_bits_of(regs: &impl RegisterIo, (register, bits): (usize, u32)) {
 }
 
 /// The pieces one of the RK3588's HDMI outputs (`output` 0 or 1) needs: its QP transmitter, its
-/// HDPTX PHY, the CRU and the system, video output and VOP GRFs.
+/// HDPTX PHY, the CRU, the system, video output and VOP GRFs, and the VOP2's video port that
+/// shows it.
 #[derive(Debug)]
 pub struct Rk3588Hdmi<R: RegisterIo> {
     pub hdmi: DwHdmiQp<R>,
@@ -513,18 +528,13 @@ pub struct Rk3588Hdmi<R: RegisterIo> {
     pub vo1_grf: R,
     pub vop_grf: R,
     pub output: usize,
+    pub port: usize,
 }
 
 impl<R: RegisterIo> Rk3588Hdmi<R> {
-    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it: the
-    /// CTA format its preference block names, else its first detailed timing; over TMDS up to
-    /// the PHY's 594 MHz (above 340 MHz only for a sink that offers SCDC), or over an FRL link
-    /// the screen trains to. The transmitter's clocks, DDC lines and hot-plug path are set up
-    /// first.
-    pub fn preferred_timing(
-        &self,
-        keep_waiting: &mut dyn FnMut() -> bool,
-    ) -> Option<crate::edid::Timing> {
+    /// Sets up the transmitter's clocks, DDC lines and hot-plug path: what looking for a screen
+    /// needs.
+    pub fn prepare(&self) {
         let port = &RK3588_HDMI_PORTS[self.output.min(1)];
         self.clocks.ungate_hdmi(self.output);
         set_bits_of(&self.vo1_grf, port.inputs);
@@ -532,6 +542,24 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         set_bits_of(&self.vo1_grf, port.grant);
         set_bits_of(&self.sys_grf, port.hotplug_mask);
         self.hdmi.initialize();
+    }
+
+    /// Whether the hot-plug line of the prepared output is up.
+    pub fn hot_plugged(&self) -> bool {
+        let (register, levels) = RK3588_HOTPLUG_LEVELS;
+        self.sys_grf.read32(register) & levels[self.output.min(1)] != 0
+    }
+
+    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it: the
+    /// CTA format its preference block names, else its first detailed timing; over TMDS up to
+    /// the PHY's 594 MHz (above 340 MHz only for a sink that offers SCDC), or on video port 0,
+    /// the one V0PLL clocks, over an FRL link the screen trains to. The output is prepared
+    /// first.
+    pub fn preferred_timing(
+        &self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<crate::edid::Timing> {
+        self.prepare();
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
         let detailed = crate::edid::Edid::parse(&block)?.preferred;
@@ -540,7 +568,7 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         [preferred, detailed]
             .into_iter()
             .flatten()
-            .find(|timing| Self::reaches(&sink, timing))
+            .find(|timing| self.reaches(&sink, timing))
     }
 
     fn sink(&self, base: &[u8], keep_waiting: &mut dyn FnMut() -> bool) -> hdmi_sink::HdmiSink {
@@ -573,14 +601,15 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
             .then_some((fastest, slowest))
     }
 
-    fn reaches(sink: &hdmi_sink::HdmiSink, timing: &crate::edid::Timing) -> bool {
+    fn reaches(&self, sink: &hdmi_sink::HdmiSink, timing: &crate::edid::Timing) -> bool {
         timing.width <= LARGEST_WIDTH
             && timing.height <= RK3588_LARGEST_HEIGHT
-            && (Self::over_tmds(sink, timing) || Self::frl_link(sink, timing).is_some())
+            && (Self::over_tmds(sink, timing)
+                || self.port == 0 && Self::frl_link(sink, timing).is_some())
     }
 
     /// Shows the frame at `address` (rows `stride` bytes apart) on HDMI at `timing` through
-    /// video port 0 of `vop`. `pause` waits the microseconds it is given.
+    /// `vop`, which lights the same video port. `pause` waits the microseconds it is given.
     pub fn light<V: RegisterIo>(
         &self,
         vop: &mut Vop2<V>,
@@ -595,6 +624,9 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
             Err(_) => hdmi_sink::HdmiSink::default(),
         };
         if !Self::over_tmds(&sink, timing) {
+            if self.port != 0 {
+                return Err("only video port 0 is clocked for an FRL link");
+            }
             return self.light_frl(vop, &sink, timing, (address, stride), keep_waiting, pause);
         }
         let (mode_register, mode_bit) = RK3588_HDMI_2_1_MODE[self.output.min(1)];
@@ -608,7 +640,8 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
             return Err("the HDMI PHY did not lock");
         }
         let port = &RK3588_HDMI_PORTS[self.output.min(1)];
-        self.clocks.take_display_clock_from_hdmi_phy(self.output);
+        self.clocks
+            .take_display_clock_from_hdmi_phy(self.port, self.output);
         set_bits_of(&self.vop_grf, port.from_vop);
         self.set_polarity(timing);
         vop.set_hdmi_mode(timing, (address, stride), self.output);
@@ -707,5 +740,127 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
             )
             .map(|_| ())
             .map_err(|_| "the HDMI screen did not train the FRL link")
+    }
+}
+
+/// An HDMI output of a VOP2's chip.
+#[derive(Debug)]
+pub enum Vop2Hdmi<R: RegisterIo> {
+    Rk3568(Rk3568Hdmi<R>),
+    Rk3588(Rk3588Hdmi<R>),
+}
+
+/// The HDMI outputs of `vop`'s chip no video port feeds yet, each with a free video port to
+/// light it on: `lit` when `vop` shows the first screen, whose port is taken.
+pub fn free_hdmi_outputs<V: RegisterIo>(
+    vop: &Vop2<V>,
+    chip: Chip,
+    lit: bool,
+) -> Vec<(usize, usize)> {
+    let outputs = match chip {
+        Chip::Rk3588 => 2,
+        Chip::Rk3566 | Chip::Rk3568 => 1,
+    };
+    let ports = (0..3).filter(|&port| !lit || port != vop.output_port());
+    (0..outputs)
+        .filter(|&output| !vop.feeds_hdmi(output))
+        .zip(ports)
+        .collect()
+}
+
+/// An HDMI output lit after boot beside the first screen, on its own video port of the VOP2
+/// behind `vop`, through that port's window of `windows`.
+#[derive(Debug)]
+pub struct LateVop2Hdmi<R: RegisterIo> {
+    pub hdmi: Vop2Hdmi<R>,
+    pub vop: Arc<R>,
+    pub chip: Chip,
+    pub windows: PortWindows,
+}
+
+impl<R: RegisterIo> LateVop2Hdmi<R> {
+    /// Sets the output up to look for a screen.
+    pub fn prepare(&self) {
+        match &self.hdmi {
+            Vop2Hdmi::Rk3568(hdmi) => hdmi.prepare(),
+            Vop2Hdmi::Rk3588(hdmi) => hdmi.prepare(),
+        }
+    }
+
+    fn port_of_vop(&self) -> Vop2<Arc<R>> {
+        let port = match &self.hdmi {
+            Vop2Hdmi::Rk3568(hdmi) => hdmi.port,
+            Vop2Hdmi::Rk3588(hdmi) => hdmi.port,
+        };
+        Vop2::on_port(self.vop.clone(), self.chip, port, self.windows)
+    }
+}
+
+impl<R: RegisterIo + Send + Sync + 'static> LateOutput for LateVop2Hdmi<R> {
+    fn sink_present(&mut self) -> bool {
+        match &self.hdmi {
+            Vop2Hdmi::Rk3568(hdmi) => hdmi.hdmi.hot_plugged(),
+            Vop2Hdmi::Rk3588(hdmi) => hdmi.hot_plugged(),
+        }
+    }
+
+    fn preferred_timing(
+        &mut self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> Option<crate::edid::Timing> {
+        match &self.hdmi {
+            Vop2Hdmi::Rk3568(hdmi) => hdmi.preferred_timing(keep_waiting),
+            Vop2Hdmi::Rk3588(hdmi) => hdmi.preferred_timing(keep_waiting),
+        }
+    }
+
+    fn light(
+        &mut self,
+        timing: &crate::edid::Timing,
+        frame: (u64, u32),
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<Box<dyn LateEngine>, &'static str> {
+        let mut vop = self.port_of_vop();
+        let lit = match &self.hdmi {
+            Vop2Hdmi::Rk3568(hdmi) => hdmi.light(&mut vop, timing, frame, keep_waiting),
+            Vop2Hdmi::Rk3588(hdmi) => hdmi.light(&mut vop, timing, frame, keep_waiting, pause),
+        };
+        if lit.is_err() {
+            vop.stop();
+        }
+        lit.map(|()| Box::new(vop) as Box<dyn LateEngine>)
+    }
+
+    fn darken(&mut self) {
+        self.port_of_vop().stop();
+    }
+
+    fn light_ms(&self) -> u64 {
+        match self.hdmi {
+            Vop2Hdmi::Rk3568(_) => LIGHT_MS,
+            Vop2Hdmi::Rk3588(_) => RK3588_HDMI_LIGHT_MS,
+        }
+    }
+}
+
+#[cfg(test)]
+mod late_tests {
+    use super::*;
+    use crate::io::fake::FakeRegs;
+
+    #[test]
+    fn each_output_no_port_feeds_gets_a_port_the_first_screen_does_not_use() {
+        let vop = Vop2::new(FakeRegs::default(), Chip::Rk3588);
+        assert_eq!(
+            free_hdmi_outputs(&vop, Chip::Rk3588, true),
+            [(0, 1), (1, 2)]
+        );
+        assert_eq!(
+            free_hdmi_outputs(&vop, Chip::Rk3588, false),
+            [(0, 0), (1, 1)]
+        );
+        assert_eq!(free_hdmi_outputs(&vop, Chip::Rk3568, true), [(0, 1)]);
     }
 }

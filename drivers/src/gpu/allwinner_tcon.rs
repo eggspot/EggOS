@@ -40,6 +40,12 @@ impl<R: RegisterIo> Tcon<R> {
         Self { regs }
     }
 
+    /// Stops sending frames.
+    pub fn stop(&self) {
+        self.regs.write32(CHANNEL_1_CONTROL, 0);
+        self.regs.write32(GLOBAL_CONTROL, 0);
+    }
+
     /// Sends the mixer's frames out at `timing`, progressive, from the next frame.
     pub fn set_mode(&self, timing: &crate::edid::Timing) {
         let size = ((timing.width - 1) & SIZE_MASK) << 16 | ((timing.height - 1) & SIZE_MASK);
@@ -47,7 +53,10 @@ impl<R: RegisterIo> Tcon<R> {
         let v_total = timing.height + timing.vertical_blank;
         let h_back = timing.horizontal_blank - timing.horizontal_sync_offset;
         let v_back = timing.vertical_blank - timing.vertical_sync_offset;
-        let delay = timing.vertical_blank.saturating_sub(2).min(LARGEST_START_DELAY);
+        let delay = timing
+            .vertical_blank
+            .saturating_sub(2)
+            .min(LARGEST_START_DELAY);
         self.regs.write32(
             CHANNEL_1_CONTROL,
             CHANNEL_ENABLED | delay << START_DELAY_SHIFT,

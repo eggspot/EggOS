@@ -73,6 +73,11 @@ from Linux's `drivers/clk/rockchip/clk-rk3588.c`, `clk-pll.c`, `rockchip_vop2_re
 Forum block layouts and CTA-861's video format timings. The PHY's FRL register sequences and LC
 PLL settings are the hardware's register values.
 
+Further screens (#236): how VOP2 shares its windows and layers between video ports, which clocks
+each port and HDMI PHY takes, and how the A64 clocks HDMI from its second video PLL were learned
+from Linux's `rockchip_drm_vop2.c`, `rockchip_vop2_reg.c`, `clk-rk3568.c`, `clk-rk3588.c`,
+`sun8i_hdmi_phy.c`, `sun8i_hdmi_phy_clk.c` and `ccu-sun50i-a64.c`; no code was copied.
+
 ## Rockchip VOP
 
 Copyright (c) 2020-2021 Ruslan Bukin <br@bsdpad.com>

@@ -14,41 +14,50 @@
 //! (#199), or else the first monitor that answers on a DisplayPort connector or USB-C port of
 //! its display subsystem (#225). An RK3399 VOP left dark with no HDMI screen lights the board's
 //! built-in panel over eDP or DSI, powered as its device tree says (#222). An MSM8916's MDP5
-//! left dark lights its DSI-to-HDMI bridge (#224).
+//! left dark lights its DSI-to-HDMI bridge (#224). HDMI outputs the first screen leaves free are
+//! registered as connectors the kernel lights when a screen is plugged in, beside the first
+//! (#236).
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::edid::Timing;
+use eggos_drivers::gpio::qualcomm as tlmm;
+use eggos_drivers::gpu::adv7533;
 use eggos_drivers::gpu::allwinner_ccu::{self, Ccu, DisplayEngineClocks};
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
-use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
+use eggos_drivers::gpu::allwinner_display::{AllwinnerHdmi, LateAllwinnerHdmi};
 use eggos_drivers::gpu::allwinner_hdmi_phy;
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
+use eggos_drivers::gpu::analogix_dp;
 use eggos_drivers::gpu::dsi_panels;
 use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
-use eggos_drivers::gpu::adv7533;
+use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
+use eggos_drivers::gpu::dw_mipi_dsi;
+use eggos_drivers::gpu::inno_dsi_dphy::InnoDsiDphy;
+use eggos_drivers::gpu::late_output::{LateEngine, LateOutput};
+use eggos_drivers::gpu::mipi_dsi;
+use eggos_drivers::gpu::panel;
+use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
 use eggos_drivers::gpu::qualcomm_display::{
-    DsiSink, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi, SecondDsi,
+    DsiSink, LateMsm8996Hdmi, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi, SecondDsi,
 };
+use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
+use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy, LinkChoice};
+use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
 use eggos_drivers::gpu::qualcomm_dsi::{
     self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks,
 };
 use eggos_drivers::gpu::qualcomm_dsi_output::{BondedLink, DsiPanelOutput, PanelLine};
 use eggos_drivers::gpu::qualcomm_dsi_phy::{self, DsiPhy};
 use eggos_drivers::gpu::qualcomm_dsi_phy_14nm::{self, Dsi14nmPhy};
-use eggos_drivers::i2c::qup::QupI2c;
-use eggos_drivers::gpu::mipi_dsi;
-use eggos_drivers::gpu::panel;
-use eggos_drivers::gpio::qualcomm as tlmm;
-use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
-use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
-use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy, LinkChoice};
-use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
 use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
@@ -56,22 +65,18 @@ use eggos_drivers::gpu::qualcomm_mdp5::{self, DSI_INTERFACE, HDMI_INTERFACE, Mdp
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::qualcomm_qmp_dp::{self, QmpDpPhy};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
-use alloc::vec::Vec;
-use eggos_drivers::device_tree::{self, Tree};
-use eggos_drivers::gpu::analogix_dp;
-use eggos_drivers::gpu::dw_mipi_dsi;
-use eggos_drivers::gpu::inno_dsi_dphy::InnoDsiDphy;
-use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::rockchip_display::{
-    self, PanelLink, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
+    self, LateVop2Hdmi, PanelLink, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi,
+    RockchipPanel, Vop2Hdmi,
 };
 use eggos_drivers::gpu::rockchip_hdptx::HdptxPhy;
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
-use eggos_drivers::gpu::rockchip_vop2::{Chip, Vop2};
+use eggos_drivers::gpu::rockchip_vop2::{Chip, PortWindows, Vop2};
+use eggos_drivers::i2c::qup::QupI2c;
 use eggos_drivers::io::Mmio;
 use eggos_drivers::module::abi::{
-    self, Device, DeviceKind, Driver, FlipPort, Host, Module, Outcome, ProbeCalls,
+    self, ConnectorPort, Device, DeviceKind, Driver, FlipPort, Host, Module, Outcome, ProbeCalls,
 };
 use eggos_hal::fdt;
 
@@ -719,7 +724,10 @@ fn hdmi_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<Hdmi
     }
     let tree = device_tree(calls)?;
     let hdmi = RockchipHdmi {
-        hdmi: DwHdmi::new(mapped_node(calls, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[0])?, 4),
+        hdmi: DwHdmi::new(
+            mapped_node(calls, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[0])?,
+            4,
+        ),
         cru: Cru::new(mapped_node(calls, tree, rockchip_cru::COMPATIBLE)?),
         grf: mapped_node(calls, tree, rockchip_display::GRF_COMPATIBLE)?,
     };
@@ -734,16 +742,20 @@ fn hdmi_screen(calls: &ProbeCalls, vop: &Vop<Mmio>, little: bool) -> Option<Hdmi
 fn rk3588_hdmi(
     calls: &ProbeCalls,
     blob: &'static [u8],
-    output: usize,
+    (output, port): (usize, usize),
 ) -> Option<Rk3588Hdmi<Mmio>> {
     let tree = fdt::Fdt::new(blob).ok()?;
-    let (hdmi_node, _) = tree.nodes().map_while(Result::ok).enumerate().find(|(_, node)| {
-        let here = node
-            .reg_entries()
-            .next()
-            .and_then(|(start, _)| rockchip_display::rk3588_hdmi_output_of(start));
-        node.enabled && node.is_compatible(dw_hdmi_qp::COMPATIBLE) && here == Some(output)
-    })?;
+    let (hdmi_node, _) = tree
+        .nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .find(|(_, node)| {
+            let here = node
+                .reg_entries()
+                .next()
+                .and_then(|(start, _)| rockchip_display::rk3588_hdmi_output_of(start));
+            node.enabled && node.is_compatible(dw_hdmi_qp::COMPATIBLE) && here == Some(output)
+        })?;
     let phy_node = device_tree::follow(&tree, hdmi_node, b"phys")?;
     let phy_grf = device_tree::follow(&tree, phy_node, b"rockchip,grf")?;
     Some(Rk3588Hdmi {
@@ -759,6 +771,22 @@ fn rk3588_hdmi(
         vo1_grf: mapped_node(calls, blob, rockchip_display::RK3588_VO1_GRF_COMPATIBLE)?,
         vop_grf: mapped_node(calls, blob, rockchip_display::RK3588_VOP_GRF_COMPATIBLE)?,
         output,
+        port,
+    })
+}
+
+fn rk3568_hdmi(calls: &ProbeCalls, tree: &'static [u8], port: usize) -> Option<Rk3568Hdmi<Mmio>> {
+    Some(Rk3568Hdmi {
+        hdmi: DwHdmi::new(
+            mapped_node(calls, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[1])?,
+            4,
+        ),
+        clocks: Rk3568Clocks {
+            cru: mapped_node(calls, tree, rockchip_cru::RK3568_COMPATIBLE)?,
+            pmu_cru: mapped_node(calls, tree, rockchip_cru::RK3568_PMU_COMPATIBLE)?,
+        },
+        grf: mapped_node(calls, tree, rockchip_display::RK3568_GRF_COMPATIBLE)?,
+        port,
     })
 }
 
@@ -774,19 +802,12 @@ fn vop2_screen(
     let tree = device_tree(calls)?;
     if chip == Chip::Rk3588 {
         return (0..2).find_map(|output| {
-            let hdmi = rk3588_hdmi(calls, tree, output)?;
+            let hdmi = rk3588_hdmi(calls, tree, (output, vop.home_port()))?;
             let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
             Some(Vop2Screen::Rk3588(hdmi, timing))
         });
     }
-    let hdmi = Rk3568Hdmi {
-        hdmi: DwHdmi::new(mapped_node(calls, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[1])?, 4),
-        clocks: Rk3568Clocks {
-            cru: mapped_node(calls, tree, rockchip_cru::RK3568_COMPATIBLE)?,
-            pmu_cru: mapped_node(calls, tree, rockchip_cru::RK3568_PMU_COMPATIBLE)?,
-        },
-        grf: mapped_node(calls, tree, rockchip_display::RK3568_GRF_COMPATIBLE)?,
-    };
+    let hdmi = rk3568_hdmi(calls, tree, vop.home_port())?;
     let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
     Some(Vop2Screen::Rk3568(hdmi, timing))
 }
@@ -796,22 +817,18 @@ fn first_mapped(
     tree: &'static [u8],
     compatibles: &[&'static [u8]],
 ) -> Option<(Mmio, &'static [u8])> {
-    compatibles.iter().find_map(|&compatible| {
-        mapped_node(calls, tree, compatible).map(|regs| (regs, compatible))
-    })
+    compatibles
+        .iter()
+        .find_map(|&compatible| mapped_node(calls, tree, compatible).map(|regs| (regs, compatible)))
 }
 
-fn mixer_screen(calls: &ProbeCalls, identifier: &[u8]) -> Option<MixerScreen> {
-    if !allwinner_de2::HDMI_MIXERS.contains(&identifier) {
-        return None;
-    }
+fn allwinner_hdmi(calls: &ProbeCalls) -> Option<AllwinnerHdmi<Mmio>> {
     let tree = device_tree(calls)?;
     let (ccu, ccu_compatible) = first_mapped(calls, tree, &allwinner_ccu::COMPATIBLE)?;
     let chip = allwinner_ccu::Chip::of_compatible(ccu_compatible)?;
-    let engine_clocks =
-        first_mapped(calls, tree, &allwinner_ccu::DISPLAY_ENGINE_COMPATIBLE)?.0;
+    let engine_clocks = first_mapped(calls, tree, &allwinner_ccu::DISPLAY_ENGINE_COMPATIBLE)?.0;
     let (phy, _) = first_mapped(calls, tree, &allwinner_hdmi_phy::COMPATIBLE)?;
-    let mut hdmi = AllwinnerHdmi {
+    Some(AllwinnerHdmi {
         hdmi: DwHdmi::new(mapped_node(calls, tree, dw_hdmi::ALLWINNER_COMPATIBLE)?, 1),
         phy: allwinner_hdmi_phy::HdmiPhy::new(phy),
         tcon: Tcon::new(mapped_node(calls, tree, allwinner_tcon::COMPATIBLE)?),
@@ -819,7 +836,14 @@ fn mixer_screen(calls: &ProbeCalls, identifier: &[u8]) -> Option<MixerScreen> {
         engine_clocks: DisplayEngineClocks {
             regs: engine_clocks,
         },
-    };
+    })
+}
+
+fn mixer_screen(calls: &ProbeCalls, identifier: &[u8]) -> Option<MixerScreen> {
+    if !allwinner_de2::HDMI_MIXERS.contains(&identifier) {
+        return None;
+    }
+    let mut hdmi = allwinner_hdmi(calls)?;
     let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS), &mut pause)?;
     let mixer_index = usize::from(identifier == allwinner_de2::HDMI_MIXERS[1]);
     Some(MixerScreen {
@@ -857,6 +881,21 @@ fn powered_clocks(calls: &ProbeCalls) -> Result<Option<Mmcc<Mmio>>, &'static str
     }
 }
 
+fn msm8996_hdmi(calls: &ProbeCalls, mmcc: Mmcc<Mmio>) -> Option<Msm8996Hdmi<Mmio>> {
+    let tree = device_tree(calls)?;
+    let [pll, lane_0, lane_1, lane_2, lane_3, phy] =
+        mapped_entries::<6>(calls, tree, qualcomm_hdmi_phy::COMPATIBLE)?;
+    Some(Msm8996Hdmi {
+        hdmi: QualcommHdmi::new(mapped_node(calls, tree, qualcomm_hdmi::COMPATIBLE)?),
+        phy: HdmiPhy {
+            pll,
+            lanes: [lane_0, lane_1, lane_2, lane_3],
+            phy,
+        },
+        mmcc,
+    })
+}
+
 fn msm8996_screen(
     calls: &ProbeCalls,
     mdp: &Mdp5<Mmio>,
@@ -865,18 +904,7 @@ fn msm8996_screen(
     if !mdp.interface_free(HDMI_INTERFACE) {
         return None;
     }
-    let tree = device_tree(calls)?;
-    let [pll, lane_0, lane_1, lane_2, lane_3, phy] =
-        mapped_entries::<6>(calls, tree, qualcomm_hdmi_phy::COMPATIBLE)?;
-    let hdmi = Msm8996Hdmi {
-        hdmi: QualcommHdmi::new(mapped_node(calls, tree, qualcomm_hdmi::COMPATIBLE)?),
-        phy: HdmiPhy {
-            pll,
-            lanes: [lane_0, lane_1, lane_2, lane_3],
-            phy,
-        },
-        mmcc: mmcc?,
-    };
+    let hdmi = msm8996_hdmi(calls, mmcc?)?;
     let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
     Some((hdmi, timing))
 }
@@ -964,10 +992,12 @@ fn mdp5_dsi_sink(
 
 fn reported_plug(calls: &ProbeCalls, phy_start: u64) -> Option<qualcomm_qmp_dp::TypeCPlug> {
     let mut state = abi::TypeCPlugState::default();
-    (calls.type_c_plug)(calls.context, phy_start, &mut state).then_some(qualcomm_qmp_dp::TypeCPlug {
-        reversed: state.reversed,
-        lanes: u32::from(state.lanes),
-    })
+    (calls.type_c_plug)(calls.context, phy_start, &mut state).then_some(
+        qualcomm_qmp_dp::TypeCPlug {
+            reversed: state.reversed,
+            lanes: u32::from(state.lanes),
+        },
+    )
 }
 
 const DUAL_DSI: &[u8] = b"qcom,dual-dsi-mode";
@@ -978,16 +1008,16 @@ fn second_dsi(
     tree: &fdt::Fdt<'_>,
     first: usize,
 ) -> Option<SecondDsi<Mmio>> {
-    let (host, host_node) = tree
-        .nodes()
-        .map_while(Result::ok)
-        .enumerate()
-        .find(|(ordinal, node)| {
-            *ordinal != first
-                && node.enabled
-                && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
-                && tree.property(*ordinal, DUAL_DSI).is_some()
-        })?;
+    let (host, host_node) =
+        tree.nodes()
+            .map_while(Result::ok)
+            .enumerate()
+            .find(|(ordinal, node)| {
+                *ordinal != first
+                    && node.enabled
+                    && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+                    && tree.property(*ordinal, DUAL_DSI).is_some()
+            })?;
     let phy_ordinal = device_tree::follow(tree, host, b"phys")?;
     let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
     Some(SecondDsi {
@@ -1092,7 +1122,11 @@ fn dp_controllers(blob: &'static [u8], dpu_start: u64) -> Vec<DpController> {
             if !node.enabled || !known || !ours {
                 return None;
             }
-            Some((ordinal, node, qualcomm_dp_output::controller_of_address(start)?))
+            Some((
+                ordinal,
+                node,
+                qualcomm_dp_output::controller_of_address(start)?,
+            ))
         })
         .collect();
     found.sort_by_key(|&(_, _, number)| number != EDP_CONTROLLER);
@@ -1200,10 +1234,7 @@ fn dp_output(
     })
 }
 
-fn dp_screen(
-    calls: &ProbeCalls,
-    dpu_start: u64,
-) -> Option<(DpOutput<Mmio>, Timing, LinkChoice)> {
+fn dp_screen(calls: &ProbeCalls, dpu_start: u64) -> Option<(DpOutput<Mmio>, Timing, LinkChoice)> {
     let blob = device_tree(calls)?;
     dp_controllers(blob, dpu_start)
         .into_iter()
@@ -1252,17 +1283,16 @@ fn panel_line(
 fn dsi_panel_output(calls: &ProbeCalls, dpu_start: u64) -> Option<DsiPanelOutput<Mmio>> {
     let blob = device_tree(calls)?;
     let tree = fdt::Fdt::new(blob).ok()?;
-    let (host_ordinal, host_node) = tree
-        .nodes()
-        .map_while(Result::ok)
-        .enumerate()
-        .find(|(_, node)| {
-            let ours = node
-                .reg_entries()
-                .next()
-                .is_some_and(|(start, _)| start & SUBSYSTEM_WINDOW == dpu_start & SUBSYSTEM_WINDOW);
-            node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
-        })?;
+    let (host_ordinal, host_node) =
+        tree.nodes()
+            .map_while(Result::ok)
+            .enumerate()
+            .find(|(_, node)| {
+                let ours = node.reg_entries().next().is_some_and(|(start, _)| {
+                    start & SUBSYSTEM_WINDOW == dpu_start & SUBSYSTEM_WINDOW
+                });
+                node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+            })?;
     let panel = panel::panel_of(&tree, host_ordinal)?;
     let known = tree
         .property(panel, b"compatible")
@@ -1387,19 +1417,37 @@ fn found(
         let cursor = cursor_block(host);
         let lit = vop.take_lit_window();
         let screen = vop2_screen(calls, &vop, chip, lit.is_some()).or_else(|| {
-            let dark_rk3568 = chip == Chip::Rk3568 && lit.is_none();
+            let dark_rk3568 = chip != Chip::Rk3588 && lit.is_none();
             dark_rk3568.then(|| rk3568_panel_screen(calls)).flatten()
         });
         if let Some(screen) = screen {
             let timing = screen.timing();
             let plane = (0, timing.width, timing.height, timing.width * 4);
             let screen = Some(screen);
-            return Ok((Engine::Vop2 { vop, cursor, screen }, plane, true, true));
+            return Ok((
+                Engine::Vop2 {
+                    vop,
+                    cursor,
+                    screen,
+                },
+                plane,
+                true,
+                true,
+            ));
         }
         let lit = lit.ok_or("the firmware lit no 32-bit window")?;
         let plane = (lit.address, lit.width, lit.height, lit.stride);
         let screen = None;
-        return Ok((Engine::Vop2 { vop, cursor, screen }, plane, true, false));
+        return Ok((
+            Engine::Vop2 {
+                vop,
+                cursor,
+                screen,
+            },
+            plane,
+            true,
+            false,
+        ));
     }
     if rockchip_vop::COMPATIBLE.contains(&identifier) {
         let little = identifier == rockchip_vop::COMPATIBLE[1];
@@ -1409,20 +1457,47 @@ fn found(
             let (width, height) = (screen.timing.width, screen.timing.height);
             let plane = (0, width, height, width * 4);
             let screen = Some(VopScreen::Hdmi(screen));
-            return Ok((Engine::Vop { vop, cursor, screen }, plane, true, true));
+            return Ok((
+                Engine::Vop {
+                    vop,
+                    cursor,
+                    screen,
+                },
+                plane,
+                true,
+                true,
+            ));
         }
         if let Some(screen) = panel_screen(calls, &vop, little) {
             let (width, height) = (screen.timing.width, screen.timing.height);
             let plane = (0, width, height, width * 4);
             let screen = Some(VopScreen::Panel(screen));
-            return Ok((Engine::Vop { vop, cursor, screen }, plane, true, true));
+            return Ok((
+                Engine::Vop {
+                    vop,
+                    cursor,
+                    screen,
+                },
+                plane,
+                true,
+                true,
+            ));
         }
         let lit = vop
             .lit_window()
             .ok_or("the firmware lit no 32-bit window")?;
         let plane = (lit.address, lit.width, lit.height, lit.stride);
         let screen = None;
-        return Ok((Engine::Vop { vop, cursor, screen }, plane, true, false));
+        return Ok((
+            Engine::Vop {
+                vop,
+                cursor,
+                screen,
+            },
+            plane,
+            true,
+            false,
+        ));
     }
     if allwinner_de2::COMPATIBLE.contains(&identifier) {
         let mixer = Mixer::for_compatible(regs, identifier);
@@ -1463,6 +1538,9 @@ fn found(
                 scanout: Scanout {
                     pipe: qualcomm_mdp5::Pipe::Rgb0,
                     right: None,
+                    bonded: false,
+                    command_mode: false,
+                    beside: false,
                 },
                 screen: Some(screen),
             };
@@ -1508,6 +1586,230 @@ fn found(
     Err("not a display controller this module drives")
 }
 
+const BUILT_IN: (&str, bool) = ("Built-in", true);
+const HDMI_SCREENS: [(&str, bool); 2] = [("HDMI 1", false), ("HDMI 2", false)];
+const UNNAMED: (&str, bool) = ("", false);
+
+fn screen_label(engine: &Engine, identifier: &[u8]) -> (&'static str, bool) {
+    match engine {
+        Engine::Vop2 {
+            screen: Some(Vop2Screen::Rk3588(hdmi, _)),
+            ..
+        } => HDMI_SCREENS[hdmi.output.min(1)],
+        Engine::Vop2 {
+            screen: Some(Vop2Screen::Rk3568(..)),
+            ..
+        } => HDMI_SCREENS[0],
+        Engine::Vop2 {
+            screen: Some(Vop2Screen::Rk3568Panel(_)),
+            ..
+        } => BUILT_IN,
+        Engine::Vop2 { vop, .. } => (0..HDMI_SCREENS.len())
+            .find(|&output| vop.feeds_hdmi(output))
+            .map_or(BUILT_IN, |output| HDMI_SCREENS[output]),
+        Engine::Mixer { .. } => match allwinner_de2::HDMI_MIXERS.contains(&identifier) {
+            true => HDMI_SCREENS[0],
+            false => BUILT_IN,
+        },
+        _ => UNNAMED,
+    }
+}
+
+struct LateScreen {
+    output: Box<dyn LateOutput>,
+    timing: Option<Timing>,
+}
+
+fn late_screen(context: usize) -> &'static mut LateScreen {
+    // SAFETY: `context` is this module's leaked output; the kernel's hot-plug thread alone calls.
+    unsafe { &mut *(context as *mut LateScreen) }
+}
+
+type LatePipe = Box<dyn LateEngine>;
+
+fn late_pipe(pipe: usize) -> &'static mut LatePipe {
+    // SAFETY: `pipe` is what `late_light` leaked, not released yet; the display's lock serializes.
+    unsafe { &mut *(pipe as *mut LatePipe) }
+}
+
+extern "C" fn late_sink_present(context: usize) -> bool {
+    late_screen(context).output.sink_present()
+}
+
+extern "C" fn late_preferred_size(context: usize, width: *mut u32, height: *mut u32) -> bool {
+    let screen = late_screen(context);
+    screen.timing = screen
+        .output
+        .preferred_timing(&mut waiting(SINK_ANSWER_MS), &mut pause);
+    let Some(timing) = screen
+        .timing
+        .filter(|_| !width.is_null() && !height.is_null())
+    else {
+        return false;
+    };
+    // SAFETY: the kernel passes two writable `u32`s, checked not to be null.
+    unsafe {
+        width.write(timing.width);
+        height.write(timing.height);
+    }
+    true
+}
+
+extern "C" fn late_light(context: usize, address: u64, stride: u32) -> usize {
+    let screen = late_screen(context);
+    let Some(timing) = screen.timing else {
+        return 0;
+    };
+    let limit = screen.output.light_ms();
+    let lit = screen
+        .output
+        .light(&timing, (address, stride), &mut waiting(limit), &mut pause);
+    lit.map_or(0, |engine| Box::into_raw(Box::new(engine)) as usize)
+}
+
+extern "C" fn late_flip(pipe: usize, address: u64) {
+    late_pipe(pipe).flip(address);
+}
+
+extern "C" fn late_flipped(pipe: usize) -> bool {
+    late_pipe(pipe).flipped()
+}
+
+extern "C" fn late_release(pipe: usize) {
+    // SAFETY: the kernel gives back, once, what `late_light` leaked, and flips it no more.
+    drop(unsafe { Box::from_raw(pipe as *mut LatePipe) });
+}
+
+extern "C" fn late_dark(context: usize) {
+    late_screen(context).output.darken();
+}
+
+fn register_late(
+    calls: &ProbeCalls,
+    (name, built_in): (&str, bool),
+    output: Box<dyn LateOutput>,
+) -> bool {
+    let below_4_gib = output.below_4_gib();
+    let screen = Box::new(LateScreen {
+        output,
+        timing: None,
+    });
+    let context = Box::into_raw(screen) as usize;
+    let port = ConnectorPort {
+        context,
+        name: abi::name(name),
+        built_in,
+        below_4_gib,
+        sink_present: late_sink_present,
+        preferred_size: late_preferred_size,
+        light: late_light,
+        flip: late_flip,
+        flipped: late_flipped,
+        release: late_release,
+        dark: late_dark,
+    };
+    let registered = (calls.register_connector)(calls.context, &port);
+    if !registered {
+        // SAFETY: the kernel refused the port, so the output leaked above has no other user.
+        drop(unsafe { Box::from_raw(context as *mut LateScreen) });
+    }
+    registered
+}
+
+type ShownPort = (usize, PortWindows);
+
+fn late_vop2_outputs(
+    calls: &ProbeCalls,
+    device: &Device,
+    chip: Chip,
+    shown: Option<ShownPort>,
+) -> bool {
+    let (Some(tree), Some(regs)) = (device_tree(calls), registers(calls, device)) else {
+        return false;
+    };
+    let regs = Arc::new(regs);
+    let windows = shown.map_or_else(
+        || Vop2::new(regs.clone(), chip).port_windows(),
+        |(_, windows)| windows,
+    );
+    let vop = Vop2::on_port(
+        regs.clone(),
+        chip,
+        shown.map_or(0, |(port, _)| port),
+        windows,
+    );
+    let mut registered = false;
+    for (output, port) in rockchip_display::free_hdmi_outputs(&vop, chip, shown.is_some()) {
+        let hdmi = match chip {
+            Chip::Rk3588 => rk3588_hdmi(calls, tree, (output, port)).map(Vop2Hdmi::Rk3588),
+            Chip::Rk3566 | Chip::Rk3568 => rk3568_hdmi(calls, tree, port).map(Vop2Hdmi::Rk3568),
+        };
+        let Some(hdmi) = hdmi else {
+            continue;
+        };
+        let late = LateVop2Hdmi {
+            hdmi,
+            vop: regs.clone(),
+            chip,
+            windows,
+        };
+        late.prepare();
+        registered |= register_late(calls, HDMI_SCREENS[output], Box::new(late));
+    }
+    registered
+}
+
+fn late_mixer_output(calls: &ProbeCalls, device: &Device) -> bool {
+    let known = allwinner_de2::HDMI_MIXERS
+        .into_iter()
+        .enumerate()
+        .find(|(_, compatible)| *compatible == device.identifier());
+    let output = known.and_then(|(mixer_index, compatible)| {
+        let mut hdmi = allwinner_hdmi(calls)?;
+        hdmi.prepare(&mut waiting(SINK_ANSWER_MS), &mut pause)?;
+        Some(LateAllwinnerHdmi {
+            hdmi,
+            mixer: Arc::new(registers(calls, device)?),
+            compatible,
+            mixer_index,
+        })
+    });
+    output.is_some_and(|output| register_late(calls, HDMI_SCREENS[0], Box::new(output)))
+}
+
+fn late_msm8996_output(calls: &ProbeCalls, device: &Device) -> bool {
+    let output = (|| {
+        let mdp = Arc::new(registers(calls, device)?);
+        let free = Mdp5::new(&*mdp)
+            .is_some_and(|mdp| mdp.has_route_beside() && !mdp.interface_running(HDMI_INTERFACE));
+        if !free {
+            return None;
+        }
+        let regs = mapped_node(calls, device_tree(calls)?, qualcomm_mmcc::COMPATIBLE)?;
+        let hdmi = msm8996_hdmi(calls, Mmcc { regs })?;
+        Some(LateMsm8996Hdmi { hdmi, mdp })
+    })();
+    output
+        .filter(|output| output.prepare(&mut waiting(SINK_ANSWER_MS)))
+        .is_some_and(|output| register_late(calls, HDMI_SCREENS[0], Box::new(output)))
+}
+
+fn register_late_outputs(
+    calls: &ProbeCalls,
+    device: &Device,
+    shown: Option<ShownPort>,
+    lit: bool,
+) -> bool {
+    let identifier = device.identifier();
+    if let Some(chip) = Chip::of_compatible(identifier) {
+        return late_vop2_outputs(calls, device, chip, shown);
+    }
+    if identifier == qualcomm_mdp5::COMPATIBLE {
+        return late_msm8996_output(calls, device);
+    }
+    !lit && late_mixer_output(calls, device)
+}
+
 extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Outcome {
     if device.kind != DeviceKind::DeviceTree {
         return Outcome::refused("not a device-tree device");
@@ -1519,8 +1821,19 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
     let (engine, (address, width, height, stride), below_4_gib, own_buffers) =
         match found(host, calls, device.identifier(), (regs, start)) {
             Ok(found) => found,
-            Err(reason) => return Outcome::refused(reason),
+            Err(reason) => {
+                return match register_late_outputs(calls, device, None, false) {
+                    true => Outcome::bound(),
+                    false => Outcome::refused(reason),
+                };
+            }
         };
+    let shown = match &engine {
+        Engine::Vop2 { vop, .. } if own_buffers => Some((vop.home_port(), vop.port_windows())),
+        Engine::Vop2 { vop, .. } => Some((vop.output_port(), vop.port_windows())),
+        _ => None,
+    };
+    let (screen_name, built_in) = screen_label(&engine, device.identifier());
     let leaked: &'static mut Engine = Box::leak(Box::new(engine));
     let port = FlipPort {
         context: leaked as *mut Engine as usize,
@@ -1535,11 +1848,16 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
         light,
         cursor_image,
         cursor,
+        screen_name: abi::name(screen_name),
+        built_in,
     };
     let outcome = (calls.install_flipping_display)(calls.context, &port);
     if own_buffers && outcome.status != Outcome::BOUND {
         HDMI_TAKEN.store(false, Ordering::Release);
         PANEL_TAKEN.store(false, Ordering::Release);
+    }
+    if outcome.status == Outcome::BOUND {
+        register_late_outputs(calls, device, shown, true);
     }
     outcome
 }

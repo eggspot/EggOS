@@ -14,6 +14,11 @@ const ENABLED: u32 = 1 << 0;
 const HDMI_MODE: u32 = 1 << 1;
 const MICROSECOND_TIMER: usize = 0x208;
 const TIMER_AT_19_2_MHZ: u32 = 0x0001_001b;
+const HOT_PLUG_STATUS: usize = 0x250;
+const CABLE_DETECTED: u32 = 1 << 1;
+const HOT_PLUG_CONTROL: usize = 0x258;
+const HOT_PLUG_ENABLED: u32 = 1 << 28;
+const HOT_PLUG_DEBOUNCE: u32 = 0x1fff;
 const DDC_CONTROL: usize = 0x20c;
 const DDC_GO: u32 = 1 << 0;
 const DDC_SOFT_RESET: u32 = 1 << 1;
@@ -71,6 +76,24 @@ impl<R: RegisterIo> QualcommHdmi<R> {
         Self { regs }
     }
 
+    /// Starts the hot-plug line's sensing, the transmitter's clocks on.
+    pub fn enable_hot_plug(&self) {
+        self.regs.write32(MICROSECOND_TIMER, TIMER_AT_19_2_MHZ);
+        self.regs.write32(HOT_PLUG_CONTROL, HOT_PLUG_DEBOUNCE);
+        self.regs
+            .write32(HOT_PLUG_CONTROL, HOT_PLUG_DEBOUNCE | HOT_PLUG_ENABLED);
+    }
+
+    /// Whether a screen holds the hot-plug line up, its sensing on.
+    pub fn hot_plugged(&self) -> bool {
+        self.regs.read32(HOT_PLUG_STATUS) & CABLE_DETECTED != 0
+    }
+
+    /// Turns the transmitter's output off.
+    pub fn disable(&self) {
+        self.regs.write32(CONTROL, HDMI_MODE);
+    }
+
     fn queue(&self, byte: u32, first: bool) {
         let mut data = byte << DATA_SHIFT;
         if first {
@@ -88,12 +111,10 @@ impl<R: RegisterIo> QualcommHdmi<R> {
     ) -> Result<(), DdcError> {
         let control = self.regs.read32(CONTROL);
         self.regs.write32(CONTROL, control | ENABLED);
-        self.regs
-            .write32(MICROSECOND_TIMER, TIMER_AT_19_2_MHZ);
+        self.regs.write32(MICROSECOND_TIMER, TIMER_AT_19_2_MHZ);
         self.regs.write32(DDC_CONTROL, DDC_STATUS_RESET);
         self.regs.write32(DDC_CONTROL, DDC_SOFT_RESET);
-        self.regs
-            .write32(DDC_SPEED, DDC_PRESCALE_10_THRESHOLD_2);
+        self.regs.write32(DDC_SPEED, DDC_PRESCALE_10_THRESHOLD_2);
         self.regs.write32(DDC_SETUP, DDC_TIMEOUT);
         self.regs.write32(DDC_REFERENCE, REFERENCE_TIMER_27);
         self.regs

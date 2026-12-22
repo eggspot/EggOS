@@ -17,10 +17,21 @@
 //! its display subsystem (#225). An
 //! RK3399 VOP left dark with no HDMI screen lights the board's built-in panel over eDP or DSI,
 //! powered as its device tree says (#222).
+//!
+//! Outputs the first screen leaves free become further screens (#236): the RK3568's and
+//! RK3588's HDMI outputs on video ports of their own, the A64's HDMI on its second mixer beside
+//! the panel on its first, and the MSM8996's HDMI on its MDP5's second route. A screen plugged
+//! in after boot is lit then, on a machine that booted with none too.
 
 use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
-use crate::display::flipping::{Buffer, FlipEngine, install_flipping, own_buffer};
+use crate::display::ScreenKind;
+use crate::display::flipping::{
+    Buffer, FlipEngine, install_beside, install_flipping, own_buffer, take_over_beside,
+};
+use crate::display::late::LateConnector;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use eggos_drivers::desktop::CURSOR_SIDE;
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::dma::DmaMemory;
@@ -28,7 +39,7 @@ use eggos_drivers::gpio::qualcomm as tlmm;
 use eggos_drivers::gpu::adv7533;
 use eggos_drivers::gpu::allwinner_ccu::{self, Ccu, DisplayEngineClocks};
 use eggos_drivers::gpu::allwinner_de2::{self, Mixer};
-use eggos_drivers::gpu::allwinner_display::AllwinnerHdmi;
+use eggos_drivers::gpu::allwinner_display::{AllwinnerHdmi, LateAllwinnerHdmi};
 use eggos_drivers::gpu::allwinner_hdmi_phy;
 use eggos_drivers::gpu::allwinner_tcon::{self, Tcon};
 use eggos_drivers::gpu::analogix_dp;
@@ -37,10 +48,13 @@ use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::dw_mipi_dsi;
 use eggos_drivers::gpu::inno_dsi_dphy::InnoDsiDphy;
+use eggos_drivers::gpu::late_output::LateOutput;
 use eggos_drivers::gpu::mipi_dsi;
 use eggos_drivers::gpu::panel;
 use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
-use eggos_drivers::gpu::qualcomm_display::{DsiSink, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi, SecondDsi};
+use eggos_drivers::gpu::qualcomm_display::{
+    DsiSink, LateMsm8996Hdmi, Mdp5Dsi, Mdp5DsiPhy, Msm8996Hdmi, SecondDsi,
+};
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
@@ -58,7 +72,7 @@ use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::qualcomm_qmp_dp::{self, QmpDpPhy};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
 use eggos_drivers::gpu::rockchip_display::{
-    self, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi, RockchipPanel,
+    self, LateVop2Hdmi, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi, RockchipPanel, Vop2Hdmi,
 };
 use eggos_drivers::gpu::rockchip_hdptx::HdptxPhy;
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
@@ -215,6 +229,17 @@ fn registers(probe: &mut dyn Probe, id: DeviceId) -> Result<Mmio, ProbeError> {
     Ok(unsafe { Mmio::new(virt, region.len() as usize) })
 }
 
+const BUILT_IN: (&str, ScreenKind) = ("Built-in", ScreenKind::BuiltIn);
+const HDMI_SCREENS: [(&str, ScreenKind); 2] = [
+    ("HDMI 1", ScreenKind::External),
+    ("HDMI 2", ScreenKind::External),
+];
+
+fn register_late(probe: &dyn Probe, (name, kind): (&str, ScreenKind), output: Box<dyn LateOutput>) {
+    let connector = LateConnector::new(name, kind, output, probe.deadline(0));
+    crate::display::hot_plug::register(Box::new(connector), None);
+}
+
 fn first_compatible(probe: &mut dyn Probe, id: DeviceId) -> &'static [u8] {
     match probe.table().get(id).map(|node| node.identity) {
         Some(Identity::DeviceTree { compatible, .. }) => {
@@ -224,11 +249,7 @@ fn first_compatible(probe: &mut dyn Probe, id: DeviceId) -> &'static [u8] {
     }
 }
 
-fn mapped_node(
-    probe: &mut dyn Probe,
-    tree: &'static [u8],
-    compatible: &[u8],
-) -> Option<Mmio> {
+fn mapped_node(probe: &mut dyn Probe, tree: &'static [u8], compatible: &[u8]) -> Option<Mmio> {
     let node = fdt::enabled_compatible(tree, compatible)?;
     let (start, length) = node.reg_entries().next()?;
     let virt = probe
@@ -424,17 +445,16 @@ fn first_mapped(
     tree: &'static [u8],
     compatibles: &[&'static [u8]],
 ) -> Option<(Mmio, &'static [u8])> {
-    compatibles.iter().find_map(|&compatible| {
-        mapped_node(probe, tree, compatible).map(|regs| (regs, compatible))
-    })
+    compatibles
+        .iter()
+        .find_map(|&compatible| mapped_node(probe, tree, compatible).map(|regs| (regs, compatible)))
 }
 
 fn allwinner_hdmi(probe: &mut dyn Probe) -> Option<AllwinnerHdmi<Mmio>> {
     let tree = probe.device_tree()?;
     let (ccu, ccu_compatible) = first_mapped(probe, tree, &allwinner_ccu::COMPATIBLE)?;
     let chip = allwinner_ccu::Chip::of_compatible(ccu_compatible)?;
-    let engine_clocks =
-        first_mapped(probe, tree, &allwinner_ccu::DISPLAY_ENGINE_COMPATIBLE)?.0;
+    let engine_clocks = first_mapped(probe, tree, &allwinner_ccu::DISPLAY_ENGINE_COMPATIBLE)?.0;
     let (phy, _) = first_mapped(probe, tree, &allwinner_hdmi_phy::COMPATIBLE)?;
     Some(AllwinnerHdmi {
         hdmi: DwHdmi::new(mapped_node(probe, tree, dw_hdmi::ALLWINNER_COMPATIBLE)?, 1),
@@ -470,24 +490,48 @@ fn light_allwinner_hdmi(
     })?;
     let stride = timing.width * 4;
     let bytes = u64::from(stride) * u64::from(timing.height);
-    Some((|| -> Result<(u32, u32, u32, [Buffer; 2], usize), ProbeError> {
-        let buffers = [
-            own_buffer(probe, bytes, false)?,
-            own_buffer(probe, bytes, false)?,
-        ];
-        let mut deadline = probe.deadline(MODE_SET_MS);
-        let channel = hdmi
-            .light(
-                mixer,
-                mixer_index,
-                &timing,
-                (buffers[0].address, stride),
-                &mut || deadline.keep_waiting(),
-                &mut |microseconds| pause_on(&*probe, microseconds),
-            )
-            .map_err(ProbeError::Refused)?;
-        Ok((timing.width, timing.height, stride, buffers, channel))
-    })())
+    Some(
+        (|| -> Result<(u32, u32, u32, [Buffer; 2], usize), ProbeError> {
+            let buffers = [
+                own_buffer(probe, bytes, false)?,
+                own_buffer(probe, bytes, false)?,
+            ];
+            let mut deadline = probe.deadline(MODE_SET_MS);
+            let channel = hdmi
+                .light(
+                    mixer,
+                    mixer_index,
+                    &timing,
+                    (buffers[0].address, stride),
+                    &mut || deadline.keep_waiting(),
+                    &mut |microseconds| pause_on(&*probe, microseconds),
+                )
+                .map_err(ProbeError::Refused)?;
+            Ok((timing.width, timing.height, stride, buffers, channel))
+        })(),
+    )
+}
+
+fn late_allwinner_hdmi(
+    probe: &mut dyn Probe,
+    id: DeviceId,
+    compatible: &'static [u8],
+) -> Option<LateAllwinnerHdmi<Mmio>> {
+    if !allwinner_de2::HDMI_MIXERS.contains(&compatible) {
+        return None;
+    }
+    let mut hdmi = allwinner_hdmi(probe)?;
+    let mixer = Arc::new(registers(probe, id).ok()?);
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    hdmi.prepare(&mut || deadline.keep_waiting(), &mut |microseconds| {
+        pause_on(&*probe, microseconds)
+    })?;
+    Some(LateAllwinnerHdmi {
+        hdmi,
+        mixer,
+        compatible,
+        mixer_index: usize::from(compatible == allwinner_de2::HDMI_MIXERS[1]),
+    })
 }
 
 fn probe_allwinner(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
@@ -503,18 +547,25 @@ fn probe_allwinner(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError
             channel,
             cursor,
         };
-        return install_flipping(engine, (width, height, stride), buffers);
+        return install_beside(engine, (width, height, stride), buffers, HDMI_SCREENS[0]);
     }
-    let lit = mixer
-        .lit_layer()
-        .ok_or(ProbeError::Refused("the firmware lit no UI channel"))?;
+    let Some(lit) = mixer.lit_layer() else {
+        let output = late_allwinner_hdmi(probe, id, compatible)
+            .ok_or(ProbeError::Refused("the firmware lit no UI channel"))?;
+        register_late(&*probe, HDMI_SCREENS[0], Box::new(output));
+        return Ok(());
+    };
+    let screen = match allwinner_de2::HDMI_MIXERS.contains(&compatible) {
+        true => HDMI_SCREENS[0],
+        false => BUILT_IN,
+    };
     let plane = (lit.address, lit.width, lit.height, lit.stride);
     let engine = MixerEngine {
         mixer,
         channel: lit.channel,
         cursor,
     };
-    crate::display::flipping::take_over(probe, engine, plane, false)
+    take_over_beside(probe, engine, plane, false, screen)
 }
 
 fn mapped_entries<const N: usize>(
@@ -566,23 +617,25 @@ fn light_qualcomm_hdmi(
     let timing = hdmi.preferred_timing(&mut || deadline.keep_waiting())?;
     let stride = timing.width * 4;
     let bytes = u64::from(stride) * u64::from(timing.height);
-    Some((|| -> Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError> {
-        let buffers = [
-            own_buffer(probe, bytes, true)?,
-            own_buffer(probe, bytes, true)?,
-        ];
-        let mut deadline = probe.deadline(MODE_SET_MS);
-        let scanout = hdmi
-            .light(
-                mdp,
-                &timing,
-                (buffers[0].address, stride),
-                &mut || deadline.keep_waiting(),
-                &mut |microseconds| pause_on(&*probe, microseconds),
-            )
-            .map_err(ProbeError::Refused)?;
-        Ok((timing.width, timing.height, stride, buffers, scanout))
-    })())
+    Some(
+        (|| -> Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError> {
+            let buffers = [
+                own_buffer(probe, bytes, true)?,
+                own_buffer(probe, bytes, true)?,
+            ];
+            let mut deadline = probe.deadline(MODE_SET_MS);
+            let scanout = hdmi
+                .light(
+                    mdp,
+                    &timing,
+                    (buffers[0].address, stride),
+                    &mut || deadline.keep_waiting(),
+                    &mut |microseconds| pause_on(&*probe, microseconds),
+                )
+                .map_err(ProbeError::Refused)?;
+            Ok((timing.width, timing.height, stride, buffers, scanout))
+        })(),
+    )
 }
 
 const DEFAULT_BRIDGE_LANES: u8 = 4;
@@ -701,16 +754,16 @@ fn second_dsi(
     tree: &fdt::Fdt<'_>,
     first: usize,
 ) -> Option<SecondDsi<Mmio>> {
-    let (host, host_node) = tree
-        .nodes()
-        .map_while(Result::ok)
-        .enumerate()
-        .find(|(ordinal, node)| {
-            *ordinal != first
-                && node.enabled
-                && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
-                && tree.property(*ordinal, DUAL_DSI).is_some()
-        })?;
+    let (host, host_node) =
+        tree.nodes()
+            .map_while(Result::ok)
+            .enumerate()
+            .find(|(ordinal, node)| {
+                *ordinal != first
+                    && node.enabled
+                    && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+                    && tree.property(*ordinal, DUAL_DSI).is_some()
+            })?;
     let phy_ordinal = device_tree::follow(tree, host, b"phys")?;
     let phy_node = tree.nodes().map_while(Result::ok).nth(phy_ordinal)?;
     Some(SecondDsi {
@@ -737,55 +790,60 @@ fn light_mdp5_dsi(
     let (timing, hdmi) = output.preferred_timing(&mut || deadline.keep_waiting())?;
     let stride = timing.width * 4;
     let bytes = u64::from(stride) * u64::from(timing.height);
-    Some((|| -> Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError> {
-        let buffers = [
-            own_buffer(probe, bytes, true)?,
-            own_buffer(probe, bytes, true)?,
-        ];
-        let commands = DmaRegion::allocate(DSI_COMMAND_BYTES)
-            .ok()
-            .filter(|region| region.physical() + DSI_COMMAND_BYTES as u64 <= FOUR_GIGABYTES)
-            .ok_or(ProbeError::Refused("no memory below 4 GiB for DSI commands"))?;
-        // SAFETY: the region is this function's own, `DSI_COMMAND_BYTES` long and direct-mapped.
-        let memory =
-            unsafe { core::slice::from_raw_parts_mut(commands.as_mut_ptr(), DSI_COMMAND_BYTES) };
-        let mut write_back = |written: &[u8]| {
-            // SAFETY: `written` lies in the command region, which this function owns.
-            unsafe { eggos_hal::cache::write_back_for_device(written.as_ptr(), written.len()) }
-        };
-        let mut buffer = CommandBuffer {
-            bytes: memory,
-            address: commands.physical(),
-            write_back: &mut write_back,
-        };
-        let mut deadline = probe.deadline(PANEL_MS);
-        let scanout = output
-            .light(
-                mdp,
-                (&timing, hdmi),
-                (buffers[0].address, stride),
-                Some(&mut buffer),
-                &mut || deadline.keep_waiting(),
-                &mut |microseconds| pause_on(&*probe, microseconds),
-            )
-            .map_err(ProbeError::Refused)?;
-        if let Some(backlight) = &backlight {
-            backlight.light(&probe.deadline(0));
-        }
-        if hdmi
-            && !crate::sound::is_present()
-            && let Some(sound) = lpass_output(probe)
-        {
-            let mut deadline = probe.deadline(MODE_SET_MS);
-            let channels = qualcomm_lpass::FORMAT.channels;
-            let started =
-                output.start_bridge_audio(&timing, channels, &mut || deadline.keep_waiting());
-            if started.is_ok() {
-                let _ = crate::sound::install(alloc::boxed::Box::new(sound));
+    Some(
+        (|| -> Result<(u32, u32, u32, [Buffer; 2], Scanout), ProbeError> {
+            let buffers = [
+                own_buffer(probe, bytes, true)?,
+                own_buffer(probe, bytes, true)?,
+            ];
+            let commands = DmaRegion::allocate(DSI_COMMAND_BYTES)
+                .ok()
+                .filter(|region| region.physical() + DSI_COMMAND_BYTES as u64 <= FOUR_GIGABYTES)
+                .ok_or(ProbeError::Refused(
+                    "no memory below 4 GiB for DSI commands",
+                ))?;
+            // SAFETY: the region is this function's own, `DSI_COMMAND_BYTES` long and direct-mapped.
+            let memory = unsafe {
+                core::slice::from_raw_parts_mut(commands.as_mut_ptr(), DSI_COMMAND_BYTES)
+            };
+            let mut write_back = |written: &[u8]| {
+                // SAFETY: `written` lies in the command region, which this function owns.
+                unsafe { eggos_hal::cache::write_back_for_device(written.as_ptr(), written.len()) }
+            };
+            let mut buffer = CommandBuffer {
+                bytes: memory,
+                address: commands.physical(),
+                write_back: &mut write_back,
+            };
+            let mut deadline = probe.deadline(PANEL_MS);
+            let scanout = output
+                .light(
+                    mdp,
+                    (&timing, hdmi),
+                    (buffers[0].address, stride),
+                    Some(&mut buffer),
+                    &mut || deadline.keep_waiting(),
+                    &mut |microseconds| pause_on(&*probe, microseconds),
+                )
+                .map_err(ProbeError::Refused)?;
+            if let Some(backlight) = &backlight {
+                backlight.light(&probe.deadline(0));
             }
-        }
-        Ok((timing.width, timing.height, stride, buffers, scanout))
-    })())
+            if hdmi
+                && !crate::sound::is_present()
+                && let Some(sound) = lpass_output(probe)
+            {
+                let mut deadline = probe.deadline(MODE_SET_MS);
+                let channels = qualcomm_lpass::FORMAT.channels;
+                let started =
+                    output.start_bridge_audio(&timing, channels, &mut || deadline.keep_waiting());
+                if started.is_ok() {
+                    let _ = crate::sound::install(alloc::boxed::Box::new(sound));
+                }
+            }
+            Ok((timing.width, timing.height, stride, buffers, scanout))
+        })(),
+    )
 }
 
 const LPASS_RING_BYTES: usize = 16 * 1024;
@@ -822,8 +880,9 @@ impl crate::sound::SoundOutput for LpassOutput {
                 continue;
             }
             // SAFETY: `at + length` stays inside the ring, which this output alone owns.
-            let place =
-                unsafe { core::slice::from_raw_parts_mut(self.memory.as_mut_ptr().add(at), length) };
+            let place = unsafe {
+                core::slice::from_raw_parts_mut(self.memory.as_mut_ptr().add(at), length)
+            };
             place.copy_from_slice(&samples[taken..taken + length]);
             // SAFETY: `place` lies in the ring, memory the LPASS's DMA reads.
             unsafe { eggos_hal::cache::write_back_for_device(place.as_ptr(), length) };
@@ -876,14 +935,38 @@ fn lpass_output(probe: &mut dyn Probe) -> Option<LpassOutput> {
 fn mdp5_panel_power(probe: &mut dyn Probe) -> Option<super::qualcomm_pmic::Backlight> {
     let blob = probe.device_tree()?;
     let tree = fdt::Fdt::new(blob).ok()?;
-    let host = tree.nodes().map_while(Result::ok).position(|node| {
-        node.enabled && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
-    })?;
+    let host = tree
+        .nodes()
+        .map_while(Result::ok)
+        .position(|node| node.enabled && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE))?;
     let panel = panel::panel_of(&tree, host)?;
     if let Some(mut rails) = super::qualcomm_pmic::smd_rails(probe, &tree) {
         super::qualcomm_pmic::enable_smd_supplies(&mut rails, &tree, panel, &probe.deadline(0));
     }
     super::qualcomm_pmic::backlight(probe, &tree, panel)
+}
+
+fn register_msm8996_hdmi(probe: &mut dyn Probe, id: DeviceId, mdp: &Mdp5<Mmio>) -> bool {
+    if !mdp.has_route_beside() || mdp.interface_running(HDMI_INTERFACE) {
+        return false;
+    }
+    let output = (|| {
+        let tree = probe.device_tree()?;
+        let regs = mapped_node(probe, tree, qualcomm_mmcc::COMPATIBLE)?;
+        Some(LateMsm8996Hdmi {
+            hdmi: msm8996_hdmi(probe, Mmcc { regs })?,
+            mdp: Arc::new(registers(probe, id).ok()?),
+        })
+    })();
+    let Some(output) = output else {
+        return false;
+    };
+    let mut deadline = probe.deadline(SINK_ANSWER_MS);
+    if !output.prepare(&mut || deadline.keep_waiting()) {
+        return false;
+    }
+    register_late(&*probe, HDMI_SCREENS[0], Box::new(output));
+    true
 }
 
 fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
@@ -915,13 +998,21 @@ fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
         Some(lit) => Some(lit),
         None => light_mdp5_dsi(probe, &mdp),
     };
+    let late = register_msm8996_hdmi(probe, id, &mdp);
     if let Some(lit) = lighted {
         let (width, height, stride, buffers, scanout) = lit?;
-        return install_flipping(Mdp5Engine { mdp, scanout }, (width, height, stride), buffers);
+        return install_flipping(
+            Mdp5Engine { mdp, scanout },
+            (width, height, stride),
+            buffers,
+        );
     }
-    let lit = mdp
-        .lit_pipe()
-        .ok_or(ProbeError::Refused("the bootloader lit no 32-bit pipe"))?;
+    let Some(lit) = mdp.lit_pipe() else {
+        return match late {
+            true => Ok(()),
+            false => Err(ProbeError::Refused("the bootloader lit no 32-bit pipe")),
+        };
+    };
     let plane = (lit.address, lit.width, lit.height, lit.stride);
     let engine = Mdp5Engine {
         mdp,
@@ -988,7 +1079,11 @@ fn dp_controllers(blob: &'static [u8], dpu_start: u64) -> alloc::vec::Vec<DpCont
             if !node.enabled || !known || !ours {
                 return None;
             }
-            Some((ordinal, node, qualcomm_dp_output::controller_of_address(start)?))
+            Some((
+                ordinal,
+                node,
+                qualcomm_dp_output::controller_of_address(start)?,
+            ))
         })
         .collect();
     found.sort_by_key(|&(_, _, number)| number != EDP_CONTROLLER);
@@ -1387,17 +1482,16 @@ fn dsi_panel_output(
     dpu_start: u64,
 ) -> Option<DsiPanelOutput<Mmio>> {
     let tree = fdt::Fdt::new(blob).ok()?;
-    let (host_ordinal, host_node) = tree
-        .nodes()
-        .map_while(Result::ok)
-        .enumerate()
-        .find(|(_, node)| {
-            let ours = node
-                .reg_entries()
-                .next()
-                .is_some_and(|(start, _)| start & SUBSYSTEM_WINDOW == dpu_start & SUBSYSTEM_WINDOW);
-            node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
-        })?;
+    let (host_ordinal, host_node) =
+        tree.nodes()
+            .map_while(Result::ok)
+            .enumerate()
+            .find(|(_, node)| {
+                let ours = node.reg_entries().next().is_some_and(|(start, _)| {
+                    start & SUBSYSTEM_WINDOW == dpu_start & SUBSYSTEM_WINDOW
+                });
+                node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+            })?;
     let panel = panel::panel_of(&tree, host_ordinal)?;
     let known = tree
         .property(panel, b"compatible")
@@ -1649,7 +1743,7 @@ impl FlipEngine for Vop2Engine {
     }
 }
 
-fn rk3568_hdmi(probe: &mut dyn Probe) -> Option<Rk3568Hdmi<Mmio>> {
+fn rk3568_hdmi(probe: &mut dyn Probe, port: usize) -> Option<Rk3568Hdmi<Mmio>> {
     let tree = probe.device_tree()?;
     let hdmi = mapped_node(probe, tree, dw_hdmi::ROCKCHIP_COMPATIBLE[1])?;
     let cru = mapped_node(probe, tree, rockchip_cru::RK3568_COMPATIBLE)?;
@@ -1659,6 +1753,7 @@ fn rk3568_hdmi(probe: &mut dyn Probe) -> Option<Rk3568Hdmi<Mmio>> {
         hdmi: DwHdmi::new(hdmi, 4),
         clocks: Rk3568Clocks { cru, pmu_cru },
         grf,
+        port,
     })
 }
 
@@ -1670,7 +1765,7 @@ fn light_rk3568_hdmi(
     if firmware_lit && !vop.hdmi_enabled() {
         return None;
     }
-    let hdmi = rk3568_hdmi(probe)?;
+    let hdmi = rk3568_hdmi(probe, vop.home_port())?;
     let mut deadline = probe.deadline(SINK_ANSWER_MS);
     let timing = hdmi.preferred_timing(&mut || deadline.keep_waiting())?;
     let stride = timing.width * 4;
@@ -1681,12 +1776,9 @@ fn light_rk3568_hdmi(
             own_buffer(probe, bytes, true)?,
         ];
         let mut deadline = probe.deadline(MODE_SET_MS);
-        hdmi.light(
-            vop,
-            &timing,
-            (buffers[0].address, stride),
-            &mut || deadline.keep_waiting(),
-        )
+        hdmi.light(vop, &timing, (buffers[0].address, stride), &mut || {
+            deadline.keep_waiting()
+        })
         .map_err(ProbeError::Refused)?;
         Ok((timing.width, timing.height, stride, buffers))
     })())
@@ -1768,16 +1860,20 @@ fn light_rk3568_panel(
     Some(lit)
 }
 
-fn rk3588_hdmi(probe: &mut dyn Probe, output: usize) -> Option<Rk3588Hdmi<Mmio>> {
+fn rk3588_hdmi(probe: &mut dyn Probe, (output, port): (usize, usize)) -> Option<Rk3588Hdmi<Mmio>> {
     let blob = probe.device_tree()?;
     let tree = fdt::Fdt::new(blob).ok()?;
-    let (hdmi_node, _) = tree.nodes().map_while(Result::ok).enumerate().find(|(_, node)| {
-        let here = node
-            .reg_entries()
-            .next()
-            .and_then(|(start, _)| rockchip_display::rk3588_hdmi_output_of(start));
-        node.enabled && node.is_compatible(dw_hdmi_qp::COMPATIBLE) && here == Some(output)
-    })?;
+    let (hdmi_node, _) = tree
+        .nodes()
+        .map_while(Result::ok)
+        .enumerate()
+        .find(|(_, node)| {
+            let here = node
+                .reg_entries()
+                .next()
+                .and_then(|(start, _)| rockchip_display::rk3588_hdmi_output_of(start));
+            node.enabled && node.is_compatible(dw_hdmi_qp::COMPATIBLE) && here == Some(output)
+        })?;
     let phy_node = device_tree::follow(&tree, hdmi_node, b"phys")?;
     let phy_grf = device_tree::follow(&tree, phy_node, b"rockchip,grf")?;
     Some(Rk3588Hdmi {
@@ -1793,6 +1889,7 @@ fn rk3588_hdmi(probe: &mut dyn Probe, output: usize) -> Option<Rk3588Hdmi<Mmio>>
         vo1_grf: mapped_node(probe, blob, rockchip_display::RK3588_VO1_GRF_COMPATIBLE)?,
         vop_grf: mapped_node(probe, blob, rockchip_display::RK3588_VOP_GRF_COMPATIBLE)?,
         output,
+        port,
     })
 }
 
@@ -1805,7 +1902,7 @@ fn light_rk3588_hdmi(
         return None;
     }
     let (hdmi, timing) = (0..2).find_map(|output| {
-        let hdmi = rk3588_hdmi(probe, output)?;
+        let hdmi = rk3588_hdmi(probe, (output, vop.home_port()))?;
         let mut deadline = probe.deadline(SINK_ANSWER_MS);
         let timing = hdmi.preferred_timing(&mut || deadline.keep_waiting())?;
         Some((hdmi, timing))
@@ -1830,6 +1927,35 @@ fn light_rk3588_hdmi(
     })())
 }
 
+fn register_vop2_outputs(
+    probe: &mut dyn Probe,
+    id: DeviceId,
+    chip: Chip,
+    vop: &Vop2<Mmio>,
+    lit: bool,
+) -> bool {
+    let mut registered = false;
+    for (output, port) in rockchip_display::free_hdmi_outputs(vop, chip, lit) {
+        let hdmi = match chip {
+            Chip::Rk3588 => rk3588_hdmi(probe, (output, port)).map(Vop2Hdmi::Rk3588),
+            Chip::Rk3566 | Chip::Rk3568 => rk3568_hdmi(probe, port).map(Vop2Hdmi::Rk3568),
+        };
+        let (Some(hdmi), Ok(regs)) = (hdmi, registers(probe, id)) else {
+            continue;
+        };
+        let late = LateVop2Hdmi {
+            hdmi,
+            vop: Arc::new(regs),
+            chip,
+            windows: vop.port_windows(),
+        };
+        late.prepare();
+        register_late(&*probe, HDMI_SCREENS[output], Box::new(late));
+        registered = true;
+    }
+    registered
+}
+
 fn probe_rockchip_vop2(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let chip = Chip::of_compatible(first_compatible(probe, id))
         .ok_or(ProbeError::Refused("not a VOP2 this driver knows"))?;
@@ -1839,15 +1965,26 @@ fn probe_rockchip_vop2(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         .filter(|region| region.physical() + CURSOR_BYTES as u64 <= FOUR_GIGABYTES);
     let lit = vop.take_lit_window();
     let lighted = match chip {
-        Chip::Rk3568 => light_rk3568_hdmi(probe, &mut vop, lit.is_some())
+        Chip::Rk3566 | Chip::Rk3568 => light_rk3568_hdmi(probe, &mut vop, lit.is_some())
             .or_else(|| light_rk3568_panel(probe, &mut vop, lit.is_some())),
         Chip::Rk3588 => light_rk3588_hdmi(probe, &mut vop, lit.is_some()),
     };
+    let screen = (0..HDMI_SCREENS.len())
+        .find(|&output| vop.feeds_hdmi(output))
+        .map_or(BUILT_IN, |output| HDMI_SCREENS[output]);
+    let shown = lit.is_some() || matches!(lighted, Some(Ok(_)));
+    let late = register_vop2_outputs(probe, id, chip, &vop, shown);
     if let Some(lighted) = lighted {
         let (width, height, stride, buffers) = lighted?;
-        return install_flipping(Vop2Engine { vop, cursor }, (width, height, stride), buffers);
+        let engine = Vop2Engine { vop, cursor };
+        return install_beside(engine, (width, height, stride), buffers, screen);
     }
-    let lit = lit.ok_or(ProbeError::Refused("the firmware lit no 32-bit window"))?;
+    let Some(lit) = lit else {
+        return match late {
+            true => Ok(()),
+            false => Err(ProbeError::Refused("the firmware lit no 32-bit window")),
+        };
+    };
     let plane = (lit.address, lit.width, lit.height, lit.stride);
-    crate::display::flipping::take_over(probe, Vop2Engine { vop, cursor }, plane, true)
+    take_over_beside(probe, Vop2Engine { vop, cursor }, plane, true, screen)
 }

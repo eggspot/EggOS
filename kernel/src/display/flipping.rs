@@ -3,12 +3,12 @@
 //! showing, through a write-combining window, and flips the plane to it, so a frame is never
 //! shown half drawn. The first buffer is the one the firmware lit, the second the kernel's own.
 
-use super::{Mode, Rect, Scanout};
+use super::{Mode, Rect, Scanout, ScreenKind};
 use crate::devices::dma::DmaRegion;
 use crate::devices::{Deadline, Probe, ProbeError};
-use eggos_hal::PhysicalRange;
 use alloc::vec;
 use alloc::vec::Vec;
+use eggos_hal::PhysicalRange;
 
 const MAX_PENDING: usize = 16;
 const FOUR_GIGABYTES: u64 = 1 << 32;
@@ -259,6 +259,26 @@ pub fn install_flipping<E: FlipEngine + 'static>(
     super::install(scanout).map_err(|_| ProbeError::Refused("a display is already in use"))
 }
 
+/// Installs `engine`'s scanout as [`install_flipping`] does, its screen called `name`; when
+/// another display is in use already, as a further screen of the desktop (#236).
+pub fn install_beside<E: FlipEngine + 'static>(
+    engine: E,
+    (width, height, stride): (u32, u32, u32),
+    buffers: [Buffer; 2],
+    (name, kind): (&str, ScreenKind),
+) -> Result<(), ProbeError> {
+    let scanout = FlippingScanout::new(engine, Mode::new(width, height), stride as usize, buffers)
+        .ok_or(ProbeError::Refused("no memory for the frame"))?;
+    match super::install(scanout) {
+        Ok(()) => super::name_main_screen(name, kind),
+        Err(scanout) => {
+            let screen = super::late::LitScreen::new(name, kind, alloc::boxed::Box::new(scanout));
+            super::hot_plug::register(alloc::boxed::Box::new(screen), None);
+        }
+    }
+    Ok(())
+}
+
 /// Takes over the plane the firmware lit (its physical address, size and row bytes) with
 /// `engine` (D548): a second framebuffer of the kernel's, both mapped write-combining, and the
 /// kernel's display flipping between them. `below_4_gib` engines get a second framebuffer in
@@ -266,9 +286,31 @@ pub fn install_flipping<E: FlipEngine + 'static>(
 pub fn take_over<E: FlipEngine + 'static>(
     probe: &mut dyn Probe,
     engine: E,
-    (address, width, height, stride): (u64, u32, u32, u32),
+    plane: (u64, u32, u32, u32),
     below_4_gib: bool,
 ) -> Result<(), ProbeError> {
+    let buffers = plane_buffers(probe, plane, below_4_gib)?;
+    install_flipping(engine, (plane.1, plane.2, plane.3), buffers)
+}
+
+/// Takes over the plane the firmware lit as [`take_over`] does, its screen called and joining a
+/// display already in use as [`install_beside`]'s.
+pub fn take_over_beside<E: FlipEngine + 'static>(
+    probe: &mut dyn Probe,
+    engine: E,
+    plane: (u64, u32, u32, u32),
+    below_4_gib: bool,
+    screen: (&str, ScreenKind),
+) -> Result<(), ProbeError> {
+    let buffers = plane_buffers(probe, plane, below_4_gib)?;
+    install_beside(engine, (plane.1, plane.2, plane.3), buffers, screen)
+}
+
+fn plane_buffers(
+    probe: &mut dyn Probe,
+    (address, width, height, stride): (u64, u32, u32, u32),
+    below_4_gib: bool,
+) -> Result<[Buffer; 2], ProbeError> {
     let bytes = u64::from(stride) * u64::from(height);
     if stride < width * 4 || bytes == 0 {
         return Err(ProbeError::Refused(
@@ -277,13 +319,12 @@ pub fn take_over<E: FlipEngine + 'static>(
     }
     let firmware = probe.map_write_combining(PhysicalRange::from_start_length(address, bytes))?;
     let own = own_buffer(probe, bytes, below_4_gib)?;
-    let buffers = [
+    Ok([
         Buffer {
             address,
             window: firmware,
             cached: false,
         },
         own,
-    ];
-    install_flipping(engine, (width, height, stride), buffers)
+    ])
 }

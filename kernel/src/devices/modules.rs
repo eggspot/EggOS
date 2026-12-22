@@ -11,7 +11,7 @@
 //! so in `/proc/driver/devices`.
 
 use super::interrupts::DeviceEvents;
-use super::{Binding, DeviceId, DeviceNode, DmaCoherence, Identity, Match, DEVICES};
+use super::{Binding, DEVICES, DeviceId, DeviceNode, DmaCoherence, Identity, Match};
 use crate::display::Mode;
 use crate::memory::{FRAMES, Memory};
 use crate::sync::SpinLock;
@@ -160,7 +160,9 @@ fn reserve_pages<P: Platform>(
     entry: &ModuleEntry<'static>,
 ) -> Option<Pages> {
     let bytes = u64::from(entry.layout_bytes).next_multiple_of(FRAME_BYTES);
-    let executed = u64::from(entry.executed_bytes).next_multiple_of(FRAME_BYTES).min(bytes);
+    let executed = u64::from(entry.executed_bytes)
+        .next_multiple_of(FRAME_BYTES)
+        .min(bytes);
     let frames = bytes / FRAME_BYTES;
     let order = frames.next_power_of_two().trailing_zeros();
     let physical = FRAMES.lock().as_mut()?.allocate_contiguous(order)?;
@@ -168,7 +170,11 @@ fn reserve_pages<P: Platform>(
         memory,
         &[
             (physical, executed, Attributes::TEXT),
-            (physical + executed, bytes - executed, Attributes::READ_WRITE),
+            (
+                physical + executed,
+                bytes - executed,
+                Attributes::READ_WRITE,
+            ),
         ],
     )
     .ok()?;
@@ -253,7 +259,10 @@ static MODULE_DMA: SpinLock<Vec<super::dma::DmaRegion>> = SpinLock::new(Vec::new
 extern "C" fn host_dma_release(physical: u64) -> bool {
     let region = {
         let mut given = MODULE_DMA.lock();
-        let Some(index) = given.iter().position(|region| region.physical() == physical) else {
+        let Some(index) = given
+            .iter()
+            .position(|region| region.physical() == physical)
+        else {
             return false;
         };
         given.swap_remove(index)
@@ -498,7 +507,11 @@ extern "C" fn host_install_wireless(port: *const abi::NetworkPort) -> bool {
     }
     // SAFETY: the module passes a port valid for the call; it is copied.
     let port = unsafe { *port };
-    let Some(attach) = SERVICES.lock().as_ref().map(|services| services.attach_wireless) else {
+    let Some(attach) = SERVICES
+        .lock()
+        .as_ref()
+        .map(|services| services.attach_wireless)
+    else {
         return false;
     };
     attach(network_adapter(port))
@@ -579,12 +592,18 @@ extern "C" fn host_random(out: *mut u8, bytes: usize) {
 }
 
 extern "C" fn host_wall_seconds() -> i64 {
-    let seconds = SERVICES.lock().as_ref().map(|services| services.wall_seconds);
+    let seconds = SERVICES
+        .lock()
+        .as_ref()
+        .map(|services| services.wall_seconds);
     seconds.map_or(0, |seconds| seconds())
 }
 
 extern "C" fn host_network_received() {
-    let received = SERVICES.lock().as_ref().map(|services| services.network_received);
+    let received = SERVICES
+        .lock()
+        .as_ref()
+        .map(|services| services.network_received);
     if let Some(received) = received {
         received();
     }
@@ -978,7 +997,16 @@ extern "C" fn probe_install_flipping_display(
     let engine = ModuleFlipEngine { port };
     let taken = match port.own_buffers {
         true => light_own_buffers(probe, engine),
-        false => crate::display::flipping::take_over(probe, engine, plane, port.below_4_gib),
+        false => match screen_label(&port.screen_name, port.built_in) {
+            Some(screen) => crate::display::flipping::take_over_beside(
+                probe,
+                engine,
+                plane,
+                port.below_4_gib,
+                screen,
+            ),
+            None => crate::display::flipping::take_over(probe, engine, plane, port.below_4_gib),
+        },
     };
     match taken {
         Ok(()) => abi::Outcome::bound(),
@@ -991,20 +1019,133 @@ fn light_own_buffers(
     probe: &mut dyn super::Probe,
     engine: ModuleFlipEngine,
 ) -> Result<(), super::ProbeError> {
-    use crate::display::flipping::{install_flipping, own_buffer};
+    use crate::display::flipping::{install_beside, install_flipping, own_buffer};
     let port = engine.port;
     let bytes = u64::from(port.stride) * u64::from(port.height);
     if port.stride < port.width * 4 || bytes == 0 {
-        return Err(super::ProbeError::Refused("the frame's rows are shorter than its width"));
+        return Err(super::ProbeError::Refused(
+            "the frame's rows are shorter than its width",
+        ));
     }
     let buffers = [
         own_buffer(probe, bytes, port.below_4_gib)?,
         own_buffer(probe, bytes, port.below_4_gib)?,
     ];
     if !(port.light)(port.context, buffers[0].address) {
-        return Err(super::ProbeError::Refused("the module could not light its display"));
+        return Err(super::ProbeError::Refused(
+            "the module could not light its display",
+        ));
     }
-    install_flipping(engine, (port.width, port.height, port.stride), buffers)
+    let size = (port.width, port.height, port.stride);
+    match screen_label(&port.screen_name, port.built_in) {
+        Some(screen) => install_beside(engine, size, buffers, screen),
+        None => install_flipping(engine, size, buffers),
+    }
+}
+
+fn screen_label(name: &[u8], built_in: bool) -> Option<(&str, crate::display::ScreenKind)> {
+    use crate::display::ScreenKind;
+    let kind = match built_in {
+        true => ScreenKind::BuiltIn,
+        false => ScreenKind::External,
+    };
+    Some((abi::text(name), kind)).filter(|(name, _)| !name.is_empty())
+}
+
+struct ModulePipe {
+    port: abi::ConnectorPort,
+    pipe: usize,
+}
+
+impl eggos_drivers::gpu::late_output::LateEngine for ModulePipe {
+    fn flip(&mut self, address: u64) {
+        (self.port.flip)(self.pipe, address);
+    }
+
+    fn flipped(&mut self) -> bool {
+        (self.port.flipped)(self.pipe)
+    }
+}
+
+impl Drop for ModulePipe {
+    fn drop(&mut self) {
+        (self.port.release)(self.pipe);
+    }
+}
+
+struct ModuleOutput {
+    port: abi::ConnectorPort,
+}
+
+impl eggos_drivers::gpu::late_output::LateOutput for ModuleOutput {
+    fn sink_present(&mut self) -> bool {
+        (self.port.sink_present)(self.port.context)
+    }
+
+    fn preferred_timing(
+        &mut self,
+        _keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> Option<eggos_drivers::edid::Timing> {
+        let (mut width, mut height) = (0u32, 0u32);
+        let answered = (self.port.preferred_size)(self.port.context, &mut width, &mut height);
+        (answered && width != 0 && height != 0).then_some(eggos_drivers::edid::Timing {
+            clock_khz: 0,
+            width,
+            height,
+            horizontal_blank: 0,
+            vertical_blank: 0,
+            horizontal_sync_offset: 0,
+            horizontal_sync_width: 0,
+            vertical_sync_offset: 0,
+            vertical_sync_width: 0,
+            horizontal_sync_positive: false,
+            vertical_sync_positive: false,
+        })
+    }
+
+    fn light(
+        &mut self,
+        _timing: &eggos_drivers::edid::Timing,
+        (address, stride): (u64, u32),
+        _keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> Result<Box<dyn eggos_drivers::gpu::late_output::LateEngine>, &'static str> {
+        match (self.port.light)(self.port.context, address, stride) {
+            0 => Err("the module could not light its output"),
+            pipe => Ok(Box::new(ModulePipe {
+                port: self.port,
+                pipe,
+            })),
+        }
+    }
+
+    fn darken(&mut self) {
+        (self.port.dark)(self.port.context);
+    }
+
+    fn below_4_gib(&self) -> bool {
+        self.port.below_4_gib
+    }
+}
+
+extern "C" fn probe_register_connector(context: usize, port: *const abi::ConnectorPort) -> bool {
+    let context = context_of(context);
+    let Some(probe) = context.probe.as_deref() else {
+        return false;
+    };
+    if port.is_null() {
+        return false;
+    }
+    // SAFETY: the module passes a port valid for the call; it is copied.
+    let port = unsafe { *port };
+    let Some((name, kind)) = screen_label(&port.name, port.built_in) else {
+        return false;
+    };
+    let output = Box::new(ModuleOutput { port });
+    let connector = crate::display::late::LateConnector::new(name, kind, output, probe.deadline(0));
+    crate::display::hot_plug::register(Box::new(connector), None);
+    true
 }
 
 extern "C" fn probe_map_write_combining(context: usize, physical: u64, bytes: u64) -> usize {
@@ -1025,7 +1166,10 @@ extern "C" fn probe_map_write_combining(context: usize, physical: u64, bytes: u6
 
 extern "C" fn probe_device_tree(context: usize, bytes: *mut usize) -> *const u8 {
     let context = context_of(context);
-    let tree = context.probe.as_deref().and_then(|probe| probe.device_tree());
+    let tree = context
+        .probe
+        .as_deref()
+        .and_then(|probe| probe.device_tree());
     let Some(tree) = tree else {
         return core::ptr::null();
     };
@@ -1481,7 +1625,12 @@ pub(super) fn load_at_boot<P: Platform>(probe: &mut super::BootProbe<'_, P>) {
                 return Some(module);
             }
             let pages = reserve_pages::<P>(probe.memory, &entry)?;
-            let linked = link(entry.name, object, host, (pages.run, pages.load, pages.bytes));
+            let linked = link(
+                entry.name,
+                object,
+                host,
+                (pages.run, pages.load, pages.bytes),
+            );
             linked
                 .map_err(|reason| FAILED.lock().push((entry.name, reason)))
                 .ok()
@@ -1702,7 +1851,14 @@ fn offer_node(
                 *slot = probe.map_window(region).unwrap_or(0);
             }
         }
-        return offer_with(module, host, (id, node), mapped, ticks_per_second, Some(probe));
+        return offer_with(
+            module,
+            host,
+            (id, node),
+            mapped,
+            ticks_per_second,
+            Some(probe),
+        );
     }
     offer_with(module, host, (id, node), mapped, ticks_per_second, None)
 }
@@ -1745,6 +1901,7 @@ fn offer_with(
         i2c_bus: probe_i2c_bus,
         bind_pin_interrupt: probe_bind_pin_interrupt,
         type_c_plug: probe_type_c_plug,
+        register_connector: probe_register_connector,
     };
     let mut binding = Binding::Unbound;
     *PROBING.lock() = address;
@@ -1789,11 +1946,7 @@ fn offer(
     if matches!(binding, Binding::Bound(_)) {
         SERVED.lock().push((id, name));
     }
-    if let Some(node) = DEVICES
-        .lock()
-        .as_mut()
-        .and_then(|table| table.get_mut(id))
-    {
+    if let Some(node) = DEVICES.lock().as_mut().and_then(|table| table.get_mut(id)) {
         node.binding = binding;
     }
 }
@@ -1836,7 +1989,10 @@ pub fn modules_text() -> Vec<u8> {
         let state = match (
             served.iter().any(|&(_, module)| module == entry.name),
             failed.iter().find(|&&(module, _)| module == entry.name),
-            noted.wanted.iter().any(|wanted| wanted.module == entry.name),
+            noted
+                .wanted
+                .iter()
+                .any(|wanted| wanted.module == entry.name),
         ) {
             (true, _, _) => String::from("loaded\t-"),
             (_, Some(&(_, reason)), _) => alloc::format!("failed\t{reason}"),
@@ -1845,7 +2001,8 @@ pub fn modules_text() -> Vec<u8> {
         };
         text.push_str(&alloc::format!(
             "{}\t{state}\t{}\n",
-            entry.name, entry.layout_bytes
+            entry.name,
+            entry.layout_bytes
         ));
     }
     text.into_bytes()

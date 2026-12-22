@@ -17,6 +17,10 @@
 //! ping-pong's tear check pacing them from the 19.2 MHz vsync clock. A panel bonded to both DSI
 //! hosts takes its left half from interface 1 through control path 0 and its right half from
 //! interface 2 through control path 1, the split display registers keeping the two in step.
+//!
+//! A chip with three display mixers and no shared memory pool to split (the MSM8996) shows a
+//! second screen beside all that (#236): RGB pipe 2 through layer mixer 2 and control path 2,
+//! which the first screen never uses.
 
 use crate::io::RegisterIo;
 
@@ -125,10 +129,13 @@ const READ_POINTER_INTERRUPT: usize = 0x020;
 const AUTOREFRESH: usize = 0x030;
 const VSYNC_CLOCK_HZ: u32 = 19_200_000;
 
-const PIPES: [(Pipe, u32); 4] = [
+const BESIDE_ROUTE: usize = 2;
+
+const PIPES: [(Pipe, u32); 5] = [
     (Pipe::Vig0, 1 << 0),
     (Pipe::Rgb0, 1 << 3),
     (Pipe::Rgb1, 1 << 4),
+    (Pipe::Rgb2, 1 << 5),
     (Pipe::Dma0, 1 << 11),
 ];
 
@@ -138,6 +145,7 @@ pub enum Pipe {
     Vig0,
     Rgb0,
     Rgb1,
+    Rgb2,
     Dma0,
 }
 
@@ -153,6 +161,7 @@ impl Pipe {
         match self {
             Pipe::Rgb0 => Some(9),
             Pipe::Rgb1 => Some(12),
+            Pipe::Rgb2 => Some(15),
             _ => None,
         }
     }
@@ -168,6 +177,8 @@ pub struct Scanout {
     pub bonded: bool,
     /// Whether each frame is sent by starting control path 0.
     pub command_mode: bool,
+    /// Whether it is the second screen's, through layer mixer 2 and control path 2.
+    pub beside: bool,
 }
 
 /// One of the processor's interfaces: its number and the kind of output it drives.
@@ -284,6 +295,10 @@ const SMALL_POOL: SharedMemory = SharedMemory {
 
 fn layout_of(minor: u32) -> Layout {
     match minor {
+        7 => Layout {
+            display_mixers: 3,
+            ..WIDE
+        },
         0 => Layout {
             ping_pong: 0x21a00,
             interface: 0x21000,
@@ -369,6 +384,7 @@ impl LitPipe {
             right: None,
             bonded: false,
             command_mode: false,
+            beside: false,
         }
     }
 }
@@ -416,13 +432,17 @@ impl<R: RegisterIo> Mdp5<R> {
             Pipe::Vig0 => self.layout.vig,
             Pipe::Rgb0 => self.layout.rgb,
             Pipe::Rgb1 => self.layout.rgb + self.layout.rgb_stride,
+            Pipe::Rgb2 => self.layout.rgb + 2 * self.layout.rgb_stride,
             Pipe::Dma0 => self.layout.dma,
         }
     }
 
-    /// The first of VIG0, RGB0, RGB1 and DMA0 with a frame address and four bytes a pixel.
+    /// The first of VIG0, RGB0, RGB1, RGB2 and DMA0 with a frame address and four bytes a pixel.
     pub fn lit_pipe(&self) -> Option<LitPipe> {
         PIPES.iter().find_map(|&(pipe, _)| {
+            if pipe == Pipe::Rgb2 && self.layout.display_mixers <= BESIDE_ROUTE {
+                return None;
+            }
             let base = self.pipe_base(pipe);
             let address = self.regs.read32(base + SOURCE_ADDRESS);
             let format = self.regs.read32(base + SOURCE_FORMAT);
@@ -461,6 +481,13 @@ impl<R: RegisterIo> Mdp5<R> {
     }
 
     fn flushes(&self, scanout: Scanout, timing: [u32; 2]) -> [(usize, u32); 2] {
+        if scanout.beside {
+            let bits = scanout.pipe.flush_bit()
+                | mixer_flush_bit(BESIDE_ROUTE)
+                | FLUSH_CONTROL
+                | timing[0];
+            return [(self.control(BESIDE_ROUTE) + CONTROL_FLUSH, bits), (0, 0)];
+        }
         let left = scanout.pipe.flush_bit() | mixer_flush_bit(0) | FLUSH_CONTROL | timing[0];
         let right = scanout
             .right
@@ -676,6 +703,73 @@ impl<R: RegisterIo> Mdp5<R> {
         self.light(output, timing, address, stride)
     }
 
+    /// Whether a second screen can be lit beside the first ([`Self::light_beside`]).
+    pub fn has_route_beside(&self) -> bool {
+        self.layout.display_mixers > BESIDE_ROUTE && self.layout.shared_memory.is_none()
+    }
+
+    /// Lights `interface` at `timing` beside the screen already shown, from the frame at
+    /// `address` (below 4 GiB, rows `stride` bytes apart), through a pipe, a layer mixer and a
+    /// control path of its own: the scanout to flip, or `None` on a chip without them or for a
+    /// mode one layer mixer does not reach.
+    pub fn light_beside(
+        &self,
+        interface: Interface,
+        timing: &crate::edid::Timing,
+        (address, stride): (u64, u32),
+    ) -> Option<Scanout> {
+        if !self.has_route_beside() || timing.width > self.mixer_width() {
+            return None;
+        }
+        let scanout = Scanout {
+            pipe: Pipe::Rgb2,
+            right: None,
+            bonded: false,
+            command_mode: false,
+            beside: true,
+        };
+        self.set_pipe(scanout.pipe, timing, (0, timing.width), stride);
+        self.set_mixer(BESIDE_ROUTE, timing.width, timing.height, false);
+        let control = self.control(BESIDE_ROUTE);
+        for (mixer, register) in CONTROL_LAYERS.into_iter().enumerate() {
+            let layer = match mixer == BESIDE_ROUTE {
+                true => BASE_STAGE << scanout.pipe.stage_shift().unwrap_or(0),
+                false => 0,
+            };
+            self.regs.write32(control + register, layer);
+            self.regs
+                .write32(control + CONTROL_LAYERS_HIGH + 4 * mixer, 0);
+        }
+        self.regs.write32(
+            control + CONTROL_OPERATION,
+            (interface.number as u32 + 1) << INTERFACE_NUMBER_SHIFT,
+        );
+        self.select_interface(interface);
+        self.set_interface_timing(interface, timing);
+        self.regs.write32(
+            self.pipe_base(scanout.pipe) + SOURCE_ADDRESS,
+            address as u32,
+        );
+        let [(register, bits), _] = self.flushes(scanout, [timing_flush_bit(interface.number), 0]);
+        self.regs.write32(register, bits);
+        self.regs
+            .write32(self.interface_base(interface.number) + TIMING_ENGINE, 1);
+        Some(scanout)
+    }
+
+    /// Whether `interface`'s timing generator runs.
+    pub fn interface_running(&self, interface: Interface) -> bool {
+        self.regs
+            .read32(self.interface_base(interface.number) + TIMING_ENGINE)
+            != 0
+    }
+
+    /// Stops `interface`'s timing generator.
+    pub fn stop_interface(&self, interface: Interface) {
+        self.regs
+            .write32(self.interface_base(interface.number) + TIMING_ENGINE, 0);
+    }
+
     fn select_interface(&self, interface: Interface) {
         let shift = interface.number as u32 * INTERFACE_FIELD_BITS;
         let selected = self.regs.read32(INTERFACE_SELECT) & !(INTERFACE_FIELD_MASK << shift);
@@ -729,6 +823,7 @@ impl<R: RegisterIo> Mdp5<R> {
             right: split.then_some(Pipe::Rgb1),
             bonded,
             command_mode: output.command_mode,
+            beside: false,
         };
         let half = match split {
             true => timing.width / 2,
@@ -899,6 +994,7 @@ mod tests {
                 right: None,
                 bonded: false,
                 command_mode: false,
+                beside: false,
             }
         );
         let writes = mdp.regs.writes();
@@ -938,6 +1034,29 @@ mod tests {
         assert_eq!(writes.last(), Some(&(0x1018, flush)));
         assert!(
             mdp.set_mode(HDMI_INTERFACE, &timing(5200, 600_000), 0, 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_second_screen_takes_the_third_pipe_mixer_and_control_path() {
+        let mdp = msm8996();
+        let mode = timing(1920, 148_500);
+        let scanout = mdp
+            .light_beside(HDMI_INTERFACE, &mode, (0x9000_0000, 7680))
+            .unwrap();
+        let writes = mdp.regs.writes();
+        assert!(writes.contains(&(0x18014, 0x9000_0000)));
+        assert!(writes.contains(&(0x1408, 1 << 15)));
+        assert!(writes.contains(&(0x1414, 4 << 4)));
+        assert!(writes.contains(&(0x46004, 2160 << 16 | 1920)));
+        assert!(writes.contains(&(0x1418, 1 << 5 | 1 << 8 | 1 << 17 | 1 << 28)));
+        assert!(!writes.iter().any(|&(at, _)| (0x1000..0x1400).contains(&at)));
+        mdp.flip(scanout, 0x9100_0000);
+        let flush = 1 << 5 | 1 << 8 | 1 << 17;
+        assert_eq!(mdp.regs.writes().last(), Some(&(0x1418, flush)));
+        assert!(
+            mdp.light_beside(HDMI_INTERFACE, &timing(3840, 297_000), (0, 0))
                 .is_none()
         );
     }
