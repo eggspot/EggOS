@@ -126,6 +126,7 @@ fn poll<P: Platform>() -> Polled {
     let mut entries = core::mem::take(&mut *CONNECTORS.lock());
     let mut said = None;
     let mut soon = false;
+    let mut made_room = false;
     for entry in &mut entries {
         let present = entry.connector.sink_present();
         match (present, entry.screen) {
@@ -157,6 +158,7 @@ fn poll<P: Platform>() -> Polled {
                     entry.failed_tries = 0;
                 }
                 if let Some(scanout) = removed {
+                    made_room = true;
                     let name = entry.connector.name();
                     crate::devices::screen_changed::<P>(&name);
                     entry.connector.dark(scanout);
@@ -168,6 +170,11 @@ fn poll<P: Platform>() -> Polled {
         }
         if entry.screen.is_some() {
             soon |= entry.connector.keep_link();
+        }
+    }
+    if made_room {
+        for entry in entries.iter_mut().filter(|entry| entry.screen.is_none()) {
+            entry.failed_tries = 0;
         }
     }
     let mut connectors = CONNECTORS.lock();

@@ -7,10 +7,13 @@
 
 use super::amd_atom::{Connector, DisplayPath, MOST_PATHS};
 use super::amd_clock::SharedClock;
-use super::amd_dcn::{DisplayEngine, PITCH_ALIGNMENT_PIXELS, Refusal, SURFACE_ALIGNMENT};
+use super::amd_dcn::{
+    DisplayEngine, LitOutput, PITCH_ALIGNMENT_PIXELS, Refusal, SURFACE_ALIGNMENT,
+};
 use super::amd_dmcub::{Command, Dmcub, DmcubError, Mailbox};
 use super::amd_dmub_command::{
-    PixelClock, Transmitter, TransmitterAction, set_pixel_clock, stream_setup, transmitter_control,
+    CONNECTOR_DISPLAY_PORT, PixelClock, Transmitter, TransmitterAction, set_pixel_clock,
+    stream_setup, transmitter_control,
 };
 use super::amd_dp::{self, AuxChannel, Wait};
 use super::amd_i2c::DdcLine;
@@ -19,7 +22,9 @@ use super::hdmi_sink::{
     HD_60, HdmiSink, SCDC_ADDRESS, needs_scrambling, scdc_tmds_config, sink_behind, sink_takes,
     start_sink_scrambling, vic_timing,
 };
-use super::late_output::{FULL_HD_60, FrameMemory, LateEngine, LateOutput, OwnFrame, RetryPause};
+use super::late_output::{
+    FULL_HD_60, FrameMemory, LateEngine, LateOutput, LitLink, OwnFrame, RetryPause,
+};
 use super::shared::Shared;
 use crate::display_port::{LANE_STATUS, link_holds};
 use crate::edid::{BLOCK_BYTES, Edid, Timing};
@@ -46,6 +51,7 @@ const RECEIVER_RATE: usize = 1;
 const RECEIVER_LANES: usize = 2;
 const RECEIVER_BYTES: usize = 16;
 const LANES_MASK: u8 = 0x1f;
+const LINK_SHAPE: u32 = 0x100;
 const SINK_POWER: u32 = 0x600;
 const SINK_AWAKE: u8 = 1;
 const SINK_ASLEEP: u8 = 2;
@@ -186,6 +192,87 @@ fn with_aux<R: RegisterIo, M: Mailbox, T>(
         };
         Some(use_it(&mut aux))
     })
+}
+
+/// The DisplayPort link of the screen the firmware lit: trained again, in the shape it had, when
+/// the screen lost it.
+#[derive(Debug)]
+pub struct FirstScreenLink<R: RegisterIo, M> {
+    engine: DisplayEngine<R>,
+    firmware: Arc<SharedFirmware<R, M>>,
+    output: LitOutput,
+    trained: Option<(u8, usize)>,
+    retry: RetryPause,
+}
+
+impl<R: RegisterIo + Clone, M: Mailbox> FirstScreenLink<R, M> {
+    /// The link `engine` lit through the microcontroller behind `firmware`; `None` for a
+    /// built-in panel, another kind of output or an engine whose microcontroller stays off.
+    pub fn of(engine: &DisplayEngine<R>, firmware: &Arc<SharedFirmware<R, M>>) -> Option<Self> {
+        let output = engine.output().filter(|output| !output.embedded)?;
+        engine.generation.runs_firmware().then(|| Self {
+            engine: engine.clone(),
+            firmware: Arc::clone(firmware),
+            output,
+            trained: None,
+            retry: RetryPause::default(),
+        })
+    }
+}
+
+fn trained_shape(status: &[u8; 3], [rate, lanes]: [u8; 2]) -> Option<(u8, usize)> {
+    let lanes = usize::from(lanes & LANES_MASK);
+    let is_known = LINK_RATES.contains(&rate) && matches!(lanes, 1 | 2 | 4);
+    (is_known && link_holds(status, lanes, false)).then_some((rate, lanes))
+}
+
+impl<R, M> LitLink for FirstScreenLink<R, M>
+where
+    R: RegisterIo + Clone + Send + Sync,
+    M: Mailbox + Send,
+{
+    fn keep(&mut self, keep_waiting: &mut dyn FnMut() -> bool, pause: &mut dyn FnMut(u32)) -> bool {
+        let mut clock = Clocked {
+            keep_waiting,
+            pause,
+        };
+        let channel = self.output.back_end as u8;
+        let read = with_aux(&self.firmware, channel, &mut clock, |aux| {
+            let (mut status, mut shape) = ([0u8; 3], [0u8; 2]);
+            aux.read_dpcd(LANE_STATUS, &mut status).ok()?;
+            aux.read_dpcd(LINK_SHAPE, &mut shape).ok()?;
+            Some((status, shape))
+        })
+        .flatten();
+        let Some((status, shape)) = read else {
+            return false;
+        };
+        if let Some(trained) = trained_shape(&status, shape) {
+            self.trained = Some(trained);
+            self.retry = RetryPause::default();
+            return false;
+        }
+        let Some((rate, lanes)) = self.trained.filter(|_| self.retry.is_over()) else {
+            return false;
+        };
+        let transmitter = Transmitter {
+            phy: self.output.back_end as u8,
+            hot_plug: self.output.hot_plug + 1,
+            front_end: self.output.stream as u8,
+            connector: CONNECTOR_DISPLAY_PORT,
+            lanes: lanes as u8,
+        };
+        let engine = &mut self.engine;
+        let _ = with_aux(&self.firmware, channel, &mut clock, |aux| {
+            let _ = aux.write_dpcd(SINK_POWER, &[SINK_AWAKE]);
+            amd_dp::retrain(engine, aux, transmitter, rate, lanes)
+        });
+        false
+    }
+
+    fn keep_ms(&self) -> u64 {
+        LIGHT_MS
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +425,8 @@ pub struct PortOutput<R: RegisterIo, M> {
     plan: Option<Plan>,
     place: Option<Place>,
     rate: u8,
+    lit_khz: u32,
+    descrambled: bool,
     retry: RetryPause,
 }
 
@@ -619,6 +708,27 @@ impl<R: RegisterIo + Clone, M: Mailbox> PortOutput<R, M> {
         }
     }
 
+    fn keep_descrambled(&mut self, sink: HdmiSink, pause: &mut dyn FnMut(u32)) {
+        let (register, wanted) = scdc_tmds_config(true);
+        let held = self
+            .with_ddc(pause, |line| {
+                let mut held = [0u8];
+                line.read(SCDC_ADDRESS, register, &mut held)
+                    .then_some(held[0])
+            })
+            .flatten();
+        match held.map(|held| held & wanted == wanted) {
+            Some(true) => {
+                self.descrambled = true;
+                self.retry = RetryPause::default();
+            }
+            Some(false) if self.descrambled && self.retry.is_over() => {
+                self.tell_sink_scrambling(sink, self.lit_khz, pause);
+            }
+            _ => {}
+        }
+    }
+
     fn stop_link(&self, place: Place) {
         let mut polls = Polls(DARKEN_POLLS);
         let signal = self.engine.signal;
@@ -695,6 +805,7 @@ where
             keep_waiting,
         )?;
         self.place = Some(place);
+        self.lit_khz = timing.clock_khz;
         let mut clock = Clocked {
             keep_waiting,
             pause,
@@ -717,6 +828,7 @@ where
         if let Some(slot) = self.slot.take() {
             self.frames.give_back(slot);
         }
+        self.descrambled = false;
         self.retry = RetryPause::default();
     }
 
@@ -725,17 +837,21 @@ where
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> bool {
-        if let Some(place) = self
-            .place
-            .filter(|_| self.engine.signal == Signal::DisplayPort)
-        {
-            self.keep_trained(
+        let (Some(place), Some(plan)) = (self.place, self.plan) else {
+            return false;
+        };
+        match plan.link {
+            Link::DisplayPort(_) => self.keep_trained(
                 place,
                 &mut Clocked {
                     keep_waiting,
                     pause,
                 },
-            );
+            ),
+            Link::Tmds(sink) if sink.signal == Signal::Hdmi && needs_scrambling(self.lit_khz) => {
+                self.keep_descrambled(sink.sink, pause);
+            }
+            Link::Tmds(_) => {}
         }
         false
     }
@@ -875,6 +991,8 @@ impl<R: RegisterIo + Clone, M: Mailbox> Board<'_, R, M> {
                 plan: None,
                 place: None,
                 rate: 0,
+                lit_khz: 0,
+                descrambled: false,
                 retry: RetryPause::default(),
             };
             outputs.push((name, output));
@@ -946,6 +1064,19 @@ mod tests {
         );
         let one_lane = Sink { lanes: 1, ..sink };
         assert_eq!(one_lane.rates_for(FULL_HD_60).collect::<Vec<_>>(), [0x14]);
+    }
+
+    #[test]
+    fn the_first_screen_s_link_is_known_only_while_it_holds_in_a_shape_we_train() {
+        let held = [0x77, 0x77, 0x01];
+        assert_eq!(trained_shape(&held, [0x14, 0x84]), Some((0x14, 4)));
+        assert_eq!(
+            trained_shape(&[0x77, 0, 0x01], [0x14, 0x82]),
+            Some((0x14, 2))
+        );
+        assert_eq!(trained_shape(&[0x77, 0, 0x01], [0x14, 0x84]), None);
+        assert_eq!(trained_shape(&held, [0, 0]), None);
+        assert_eq!(trained_shape(&held, [0x09, 0x84]), None);
     }
 
     #[test]

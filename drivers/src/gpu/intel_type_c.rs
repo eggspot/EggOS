@@ -8,8 +8,7 @@
 //! leave TC-cold while the port's AUX power well is on. Meteor Lake (display 14, D528) says what
 //! is live in its PICA interrupt status, powers the TCSS and takes ownership in the port's
 //! `PORT_BUF_CTL1`, and leaves TC-cold while the AUX channel's own power request is set.
-//! Register places are from Intel's
-//! MIT-licensed i915 driver (`INTEL-NOTICE.md`).
+//! Register places are from Intel's MIT-licensed i915 driver (`INTEL-NOTICE.md`).
 
 use crate::io::RegisterIo;
 

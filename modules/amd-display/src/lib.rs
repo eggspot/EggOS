@@ -33,7 +33,9 @@ use eggos_drivers::gpu::amd_discovery::{
 use eggos_drivers::gpu::amd_dmcub::{self, Dmcub, Mailbox};
 use eggos_drivers::gpu::amd_dmub_command::{self, Transmitter};
 use eggos_drivers::gpu::amd_dp::{self, AuxChannel, Wait};
-use eggos_drivers::gpu::amd_outputs::{Board, FirmwareLink, FramePool, SharedFirmware};
+use eggos_drivers::gpu::amd_outputs::{
+    Board, FirmwareLink, FirstScreenLink, FramePool, SharedFirmware,
+};
 use eggos_drivers::gpu::amd_pipe::Segments;
 use eggos_drivers::gpu::shared::Shared;
 use eggos_drivers::io::Mmio;
@@ -702,6 +704,7 @@ fn take(
     for (free, _) in &outputs {
         let _ = writeln!(sinks, "{free}: lit when a screen is plugged in");
     }
+    let first_link = FirstScreenLink::of(&engine, &firmware);
     let display = AmdDisplay {
         engine,
         firmware,
@@ -748,6 +751,9 @@ fn take(
     let outcome = (calls.install_scanout)(calls.context, &port);
     if outcome.status == Outcome::BOUND {
         (calls.name_screen)(calls.context, &abi::name(&name), built_in);
+        if let Some(link) = first_link {
+            connector::look_after(host, calls, Box::new(link));
+        }
         for (name, output) in outputs {
             connector::register(host, calls, (&name, false), Box::new(output));
         }

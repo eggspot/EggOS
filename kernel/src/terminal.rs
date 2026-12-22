@@ -355,7 +355,7 @@ pub fn set_screens_setting<P: Platform>(key: u32, value: u32) -> Result<(), &'st
 pub fn set_screen_placement<P: Platform>(
     placement: eggos_settings_file::placement::Placement,
 ) -> Result<(), &'static str> {
-    crate::display::set_placement::<P>(placement)?;
+    crate::display::set_placement(placement)?;
     screens_changed::<P>(None);
     Ok(())
 }
@@ -657,7 +657,7 @@ pub fn load_saved_settings<P: Platform>() {
         }
     }
     let placement = eggos_settings_file::placement::Placement::of_file(&file[..length]);
-    let _ = crate::display::set_placement::<P>(placement);
+    let _ = crate::display::set_placement(placement);
     if let Some(mode) =
         eggos_settings_file::value(&file[..length], eggos_settings_file::KEYBOARD_ON_SCREEN)
             .and_then(|chosen| {

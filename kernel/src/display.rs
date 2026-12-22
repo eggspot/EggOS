@@ -68,6 +68,9 @@ pub const PIXEL_HASH_START: u64 = 0xcbf2_9ce4_8422_2325;
 /// How long a flush polls the device before giving up.
 pub const FLUSH_TIMEOUT_MS: u64 = 1000;
 
+const OTHER_SCREEN_TIMEOUT_MS: u64 = 250;
+const MOST_SKIPS_LOG2: u8 = 6;
+
 const RENDER_TIMEOUT_MS: u64 = 5000;
 
 /// What a display driver lends the kernel: a framebuffer shown on a display output.
@@ -123,13 +126,13 @@ pub trait Scanout: Send {
     fn change_mode(&mut self, _mode: Mode, _deadline: &mut Deadline) -> Result<(), &'static str> {
         Err("this display keeps the size the firmware set")
     }
-    /// The events the device's interrupt raises, when it has one connected (D414); a display
-    /// without them flushes by polling.
     /// The device's scanouts showing the picture, a bit each (D584): the first only by
     /// default; a device that mirrors it on others says so.
     fn shown_scanouts(&self) -> u16 {
         1
     }
+    /// The events the device's interrupt raises, when it has one connected (D414); a display
+    /// without them flushes by polling.
     fn flush_events(&self) -> Option<&'static DeviceEvents> {
         None
     }
@@ -183,6 +186,8 @@ struct Screen {
     scale: u32,
     rotation: Rotation,
     blank: bool,
+    failed_flushes: u8,
+    flushes_to_skip: u8,
 }
 
 impl Screen {
@@ -195,6 +200,33 @@ impl Screen {
             scale: 1,
             rotation: Rotation::Upright,
             blank: true,
+            failed_flushes: 0,
+            flushes_to_skip: 0,
+        }
+    }
+
+    fn is_behind(&self) -> bool {
+        self.failed_flushes > 0
+    }
+
+    fn sits_out(&mut self) -> bool {
+        let is_waiting = self.flushes_to_skip > 0;
+        self.flushes_to_skip = self.flushes_to_skip.saturating_sub(1);
+        is_waiting
+    }
+
+    fn record(&mut self, flushed: Result<usize, &'static str>) -> usize {
+        match flushed {
+            Ok(shown) => {
+                self.failed_flushes = 0;
+                shown
+            }
+            Err(_) => {
+                self.blank = true;
+                self.flushes_to_skip = (1 << self.failed_flushes.min(MOST_SKIPS_LOG2)) - 1;
+                self.failed_flushes = self.failed_flushes.saturating_add(1);
+                0
+            }
         }
     }
 }
@@ -489,18 +521,33 @@ impl Display {
         }
     }
 
-    fn choose_main(&mut self) {
+    fn keep_picture(&mut self) {
+        self.lay_out();
+        if !self.others.is_empty() {
+            let rows = self.logical.len() / self.canvas.width.max(1) as usize;
+            let height = u32::try_from(rows).unwrap_or(u32::MAX);
+            self.canvas = Mode::new(self.canvas.width, self.canvas.height.min(height));
+        }
+        let whole = self.mode().rect();
+        if !whole.is_empty() {
+            self.damage.add(whole);
+        }
+    }
+
+    fn choose_main(&mut self) -> Option<usize> {
         let kinds: Vec<ScreenKind> = core::iter::once(self.identity.kind)
             .chain(self.others.iter().map(|screen| screen.identity.kind))
             .collect();
-        let wanted = screens::main_index(&kinds, main_choice());
-        if wanted == 0 {
-            return;
-        }
-        let other = &mut self.others[wanted - 1];
+        let index = screens::main_index(&kinds, main_choice()).checked_sub(1)?;
+        self.swap_main_with(index);
+        self.rotation = Rotation::Upright;
+        Some(index)
+    }
+
+    fn swap_main_with(&mut self, index: usize) {
+        let other = &mut self.others[index];
         core::mem::swap(&mut self.scanout, &mut other.scanout);
         core::mem::swap(&mut self.identity, &mut other.identity);
-        self.rotation = Rotation::Upright;
     }
 
     fn screens_changed(&mut self, deadline: &mut Deadline) -> bool {
@@ -509,13 +556,22 @@ impl Display {
             let _ = self.scanout.hide_pointer(deadline);
         }
         self.pointer = None;
-        self.choose_main();
+        let (scale, rotation) = (self.scale, self.rotation);
+        let swapped = self.choose_main();
         if self.reallocate_logical() {
             return true;
         }
-        self.scale = 1;
-        self.rotation = Rotation::Upright;
-        self.reallocate_logical()
+        if self.others.is_empty() {
+            self.scale = 1;
+            self.rotation = Rotation::Upright;
+            return self.reallocate_logical();
+        }
+        if let Some(index) = swapped {
+            self.swap_main_with(index);
+        }
+        (self.scale, self.rotation) = (scale, rotation);
+        self.keep_picture();
+        false
     }
 
     /// Adds the screen `scanout` shows, named `name` (#231): beside the main one or showing its
@@ -554,9 +610,9 @@ impl Display {
         if self.screens_changed(deadline) {
             return Ok(id);
         }
-        let refused = self.take_out(id);
-        self.screens_changed(deadline);
-        refused.map_or(Ok(id), Err)
+        let refused = self.others.pop();
+        self.keep_picture();
+        refused.map_or(Ok(id), |screen| Err(screen.scanout))
     }
 
     /// Takes screen `id` away, its connector's sink gone (#231): the scanout that showed it,
@@ -615,13 +671,13 @@ impl Display {
 
     /// Gives the screens the places, scales and rotations `placement` says (#236) and lays them
     /// out again: `false`, the old ones kept, without memory for the desktop's new size.
-    pub fn set_placement(&mut self, placement: Placement, deadline: &mut Deadline) -> bool {
+    pub fn set_placement(&mut self, placement: Placement) -> bool {
         let previous = core::mem::replace(&mut self.placement, placement);
         if self.others.is_empty() || self.reallocate_logical() {
             return true;
         }
         self.placement = previous;
-        self.screens_changed(deadline);
+        self.keep_picture();
         false
     }
 
@@ -691,6 +747,7 @@ impl Display {
         self.rotation = rotation;
         if !self.reallocate_logical() {
             self.rotation = previous;
+            self.keep_picture();
             return false;
         }
         true
@@ -718,6 +775,7 @@ impl Display {
         self.scale = scale;
         if !self.reallocate_logical() {
             self.scale = previous;
+            self.keep_picture();
             return false;
         }
         true
@@ -752,9 +810,12 @@ impl Display {
             self.scale = scale;
         }
         if !self.reallocate_logical() {
-            self.scale = 1;
-            self.rotation = Rotation::Upright;
-            self.logical = Vec::new();
+            if self.others.is_empty() {
+                self.scale = 1;
+                self.rotation = Rotation::Upright;
+                self.logical = Vec::new();
+            }
+            self.keep_picture();
         }
         self.damage.add(self.mode().rect());
         if booting {
@@ -905,6 +966,23 @@ impl Display {
 }
 
 impl Display {
+    fn renderer(&mut self) -> Option<&mut dyn crate::rendering::Renderer> {
+        core::iter::once(&mut self.scanout)
+            .chain(self.others.iter_mut().map(|screen| &mut screen.scanout))
+            .find_map(|scanout| scanout.renderer())
+    }
+
+    fn load_firmware(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let main = self.scanout.load_firmware(bytes);
+        if main.is_ok() {
+            return main;
+        }
+        self.others
+            .iter_mut()
+            .find_map(|screen| screen.scanout.load_firmware(bytes).ok())
+            .map_or(main, Ok)
+    }
+
     fn flush_screens(&mut self, deadline: &mut Deadline) -> Result<usize, &'static str> {
         let canvas_width = self.canvas.width as usize;
         let damage = self.damage.rects().to_vec();
@@ -933,8 +1011,11 @@ impl Display {
             shown += self.scanout.flush(device_damage.rects(), deadline)?;
         }
         for screen in &mut self.others {
-            let local = screens::local_damage(&damage, screen.place);
-            if local.is_empty() {
+            let local = match screen.is_behind() {
+                true => Vec::from([Rect::new(0, 0, screen.place.width, screen.place.height)]),
+                false => screens::local_damage(&damage, screen.place),
+            };
+            if local.is_empty() || screen.sits_out() {
                 continue;
             }
             let mut device_damage = Damage::new();
@@ -968,10 +1049,11 @@ impl Display {
                 };
                 device_damage.add(changed);
             }
-            shown += screen
+            let mut own_deadline = deadline.again_after(OTHER_SCREEN_TIMEOUT_MS);
+            let flushed = screen
                 .scanout
-                .flush(device_damage.rects(), deadline)
-                .unwrap_or(0);
+                .flush(device_damage.rects(), &mut own_deadline);
+            shown += screen.record(flushed);
         }
         self.damage.clear();
         self.flushes += 1;
@@ -1146,8 +1228,8 @@ pub fn hand_over<S: Scanout + 'static>(scanout: S) {
     current.is_vacant = false;
     current.in_flight = Damage::new();
     current.posted = false;
-    if !current.others.is_empty() {
-        current.reallocate_logical();
+    if !current.others.is_empty() && !current.reallocate_logical() {
+        current.keep_picture();
     }
     let whole = current.mode().rect();
     current.damage.add(whole);
@@ -1161,14 +1243,13 @@ fn chosen_placement() -> Placement {
 
 /// Gives the screens the places, scales and rotations `placement` says (`display.placement`,
 /// #236), those plugged in later too; an error without memory for the desktop's new size.
-pub fn set_placement<P: Platform>(placement: Placement) -> Result<(), &'static str> {
+pub fn set_placement(placement: Placement) -> Result<(), &'static str> {
     let previous = core::mem::replace(&mut *PLACEMENT.lock(), placement);
     let mut display = DISPLAY.lock();
     let Some(display) = display.as_mut() else {
         return Ok(());
     };
-    let mut deadline = Deadline::after::<P>(FLUSH_TIMEOUT_MS);
-    match display.set_placement(placement, &mut deadline) {
+    match display.set_placement(placement) {
         true => Ok(()),
         false => {
             *PLACEMENT.lock() = previous;
@@ -1253,7 +1334,7 @@ pub fn set_screens_setting<P: Platform>(
         setting.store(previous, core::sync::atomic::Ordering::Relaxed);
         *PLACEMENT.lock() = placed;
         display.placement = placed;
-        display.rearrange(&mut deadline);
+        display.keep_picture();
         return Err("no memory for the screens' new size");
     }
     Ok(((display.mode(), display.main_place()) != before).then(|| display.mode()))
@@ -1484,7 +1565,6 @@ pub fn with_renderer<P: Platform, R>(
     let mut deadline = Deadline::after::<P>(RENDER_TIMEOUT_MS);
     display.settle(&mut deadline)?;
     let renderer = display
-        .scanout
         .renderer()
         .ok_or("the display's device takes no 3D commands")?;
     Ok(work(renderer, &mut deadline))
@@ -1499,7 +1579,6 @@ pub fn with_renderer_now<R>(
     let mut display = DISPLAY.lock();
     let display = display.as_mut().ok_or("no display")?;
     let renderer = display
-        .scanout
         .renderer()
         .ok_or("the display's device takes no 3D commands")?;
     Ok(work(renderer))
@@ -1509,7 +1588,7 @@ pub fn with_renderer_now<R>(
 pub fn load_firmware(bytes: &[u8]) -> Result<(), &'static str> {
     let mut display = DISPLAY.lock();
     let display = display.as_mut().ok_or("no display")?;
-    display.scanout.load_firmware(bytes)
+    display.load_firmware(bytes)
 }
 
 /// The panic band's colours.
@@ -1671,8 +1750,6 @@ impl Framebuffer<'_> {
         self.damage.add(rect);
     }
 
-    /// Makes the boot screen of the framebuffer's size, its first stage lit, what it shows, and
-    /// draws it all; fills it with [`FIRST_FRAME_COLOUR`] when it is too small for one.
     /// Draws a kernel panic's `text` on a band across the top of the screen (D583): white on
     /// red in the Egg Mono font, a line per `\n`, cut at the screen's width, as many lines as
     /// fit in a quarter of its height.
@@ -1703,6 +1780,8 @@ impl Framebuffer<'_> {
         self.damage(band);
     }
 
+    /// Makes the boot screen of the framebuffer's size, its first stage lit, what it shows, and
+    /// draws it all; fills it with [`FIRST_FRAME_COLOUR`] when it is too small for one.
     pub fn show_boot_screen(&mut self) {
         *self.boot = BootScreen::new(self.mode.width, self.mode.height);
         self.redraw_boot_screen(self.mode.rect());

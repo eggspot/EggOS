@@ -50,7 +50,12 @@ pub mod pci_hotplug;
 pub mod qualcomm_adsp;
 #[cfg(any(test, feature = "qualcomm-adsp"))]
 mod qualcomm_adsp_audio;
-#[cfg(any(test, feature = "qualcomm-adsp", feature = "soc-display"))]
+#[cfg(any(
+    test,
+    target_arch = "aarch64",
+    feature = "qualcomm-adsp",
+    feature = "soc-display"
+))]
 pub mod qualcomm_pmic;
 #[cfg(any(test, feature = "qualcomm-usb"))]
 pub mod qualcomm_usb;

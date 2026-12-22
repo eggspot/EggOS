@@ -286,6 +286,82 @@ fn a_screen_added_and_taken_away_leaves_the_first_as_it_was() {
 }
 
 #[test]
+fn a_further_screen_that_missed_a_flush_gets_its_whole_place_with_the_next() {
+    let (mut display, _) = display(1280, 800);
+    let (beside, shown) = self::display(1920, 1080);
+    display
+        .add_screen(
+            "HDMI 1",
+            ScreenKind::External,
+            beside.scanout,
+            &mut deadline(),
+        )
+        .ok()
+        .unwrap();
+    display.flush(&mut deadline()).unwrap();
+    let place = display.screens()[1].place;
+    let corner = Rect::new(place.x, place.y, 4, 4);
+    shown.lock().unwrap().failing = true;
+    display.draw(|framebuffer| framebuffer.fill(corner, 0x00ff_0000));
+    assert!(display.flush(&mut deadline()).is_ok());
+    shown.lock().unwrap().failing = false;
+    shown.lock().unwrap().flushed.clear();
+    display.draw(|framebuffer| framebuffer.fill(corner, 0x0000_ff00));
+    display.flush(&mut deadline()).unwrap();
+    let whole = vec![vec![Rect::new(0, 0, 1920, 1080)]];
+    assert_eq!(shown.lock().unwrap().flushed, whole);
+}
+
+#[test]
+fn a_dead_further_screen_is_tried_less_and_less_often() {
+    let (mut display, _) = display(1280, 800);
+    display
+        .add_screen(
+            "HDMI 1",
+            ScreenKind::External,
+            screen(1920, 1080),
+            &mut deadline(),
+        )
+        .ok()
+        .unwrap();
+    let beside = &mut display.others[0];
+    let skipped: Vec<usize> = (0..4)
+        .map(|_| {
+            beside.record(Err("the fake device failed"));
+            core::iter::from_fn(|| beside.sits_out().then_some(())).count()
+        })
+        .collect();
+    assert_eq!(skipped, [0, 1, 3, 7]);
+    assert_eq!(beside.record(Ok(1)), 1);
+    assert!(!beside.is_behind() && !beside.sits_out());
+}
+
+#[test]
+fn a_screen_there_is_no_memory_for_leaves_the_others_as_they_were() {
+    let (mut display, _) = display(1280, 800);
+    assert!(display.set_rotation(Rotation::Quarter));
+    display.draw(|framebuffer| framebuffer.fill(Rect::new(0, 0, 4, 4), 0x00ff_0000));
+    let before = display.screens();
+    let vast = FakeScanout {
+        mode: Mode::new(1 << 30, 1 << 30),
+        pixels: Vec::new(),
+        shown: Arc::default(),
+        pointer_image: None,
+    };
+    let added = display.add_screen(
+        "Built-in",
+        ScreenKind::BuiltIn,
+        Box::new(vast),
+        &mut deadline(),
+    );
+    assert_eq!(added.err().unwrap().mode(), Mode::new(1 << 30, 1 << 30));
+    assert_eq!(display.screens(), before);
+    assert_eq!(display.mode(), Mode::new(800, 1280));
+    let corner = display.draw(|framebuffer| framebuffer.pixels()[0]);
+    assert_eq!(corner, 0x00ff_0000);
+}
+
+#[test]
 fn the_desktop_waits_in_memory_after_its_last_screen_left() {
     let (mut display, _) = display(1280, 800);
     let removed = display.remove_screen(0, &mut deadline()).unwrap();

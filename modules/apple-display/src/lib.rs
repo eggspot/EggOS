@@ -350,6 +350,7 @@ static PUMPING: AtomicBool = AtomicBool::new(false);
 
 /// Which of [`DCPS`] the first screen is on.
 static FIRST: AtomicUsize = AtomicUsize::new(NO_DCP);
+static EXTERNAL_SCREENS: AtomicUsize = AtomicUsize::new(0);
 
 fn with_service<T>(
     dcp: &mut Dcp,
@@ -1061,7 +1062,10 @@ fn light(
     let index = DCPS.lock().len();
     let name = match built_in {
         true => alloc::string::String::from("Built-in"),
-        false => alloc::format!("External {}", index.max(1)),
+        false => alloc::format!(
+            "External {}",
+            EXTERNAL_SCREENS.fetch_add(1, Ordering::AcqRel) + 1
+        ),
     };
     if !PUMPING.swap(true, Ordering::AcqRel) {
         let _ = (host.spawn)(pump_thread, 0);

@@ -11,8 +11,8 @@
 //! (#236): ports 0 and 1 a window and a cursor window each, port 2 a cluster window. A line wider
 //! than one window reads takes ports 0 and 1 of the RK3588 together (#237): port 0 scans it out
 //! at its full width, a window on each port reading half of it. Places and fields are from the
-//! RK3568 and RK3588 TRMs' VOP2 chapters, read alongside Linux's `drivers/gpu/drm/rockchip/rockchip_drm_vop2.c`, `rockchip_drm_vop2.h` and
-//! `rockchip_vop2_reg.c`.
+//! RK3568 and RK3588 TRMs' VOP2 chapters, read alongside `rockchip_drm_vop2.c`,
+//! `rockchip_drm_vop2.h` and `rockchip_vop2_reg.c` in Linux's `drivers/gpu/drm/rockchip`.
 
 use super::dsc::Dsc;
 use super::rockchip_vop2_dsc as compressor;

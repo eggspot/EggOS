@@ -823,8 +823,16 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         failures: u32,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> usize {
-        let Ok(speed) = self.reset_port(port, failures > 0, keep_waiting) else {
-            return 0;
+        let place = Waiting {
+            port: WaitingPort::Root(port),
+            failures,
+        };
+        let speed = match self.reset_port(port, failures > 0, keep_waiting) {
+            Ok(speed) => speed,
+            Err(error) => {
+                self.try_later(place, error);
+                return 0;
+            }
         };
         let location = Location {
             root_port: port,
@@ -832,10 +840,6 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
             speed,
             translator: None,
             depth: 0,
-        };
-        let place = Waiting {
-            port: WaitingPort::Root(port),
-            failures,
         };
         self.attach_at(location, place, keep_waiting)
     }
@@ -1013,6 +1017,15 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         }
     }
 
+    fn try_later(&mut self, place: Waiting, error: Error) {
+        if place.failures < error.worthwhile_retries() {
+            self.waiting.push(Waiting {
+                failures: place.failures + 1,
+                ..place
+            });
+        }
+    }
+
     fn attach_at(
         &mut self,
         location: Location,
@@ -1025,12 +1038,7 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         let device = match self.attach(location, index, keep_waiting) {
             Ok(device) => device,
             Err(error) => {
-                if place.failures < error.worthwhile_retries() {
-                    self.waiting.push(Waiting {
-                        failures: place.failures + 1,
-                        ..place
-                    });
-                }
+                self.try_later(place, error);
                 return 0;
             }
         };

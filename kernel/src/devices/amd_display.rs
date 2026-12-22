@@ -49,7 +49,9 @@ use eggos_drivers::gpu::amd_discovery::{dmcub_file_name, dmcub_firmware};
 use eggos_drivers::gpu::amd_dmcub::{self, Dmcub, Mailbox};
 use eggos_drivers::gpu::amd_dmub_command::{self, Transmitter};
 use eggos_drivers::gpu::amd_dp::{self, AuxChannel, Wait};
-use eggos_drivers::gpu::amd_outputs::{Board, FirmwareLink, FramePool, SharedFirmware};
+use eggos_drivers::gpu::amd_outputs::{
+    Board, FirmwareLink, FirstScreenLink, FramePool, SharedFirmware,
+};
 use eggos_drivers::gpu::amd_pipe::Segments;
 use eggos_drivers::gpu::shared::Shared;
 use eggos_drivers::io::Mmio;
@@ -466,9 +468,10 @@ pub fn start_firmware<P: eggos_hal::Platform>() -> bool {
 }
 
 /// Takes the pipe the firmware lit on the AMD GPU whose display block (DCN `version`, its
-/// register segments at `segments`, its connectors `paths`) is behind the register BAR `registers`, when the firmware's
-/// framebuffer lies in its video memory aperture `aperture` with room after it for a second
-/// surface and the cursor; installs it as the display. Why not, otherwise.
+/// register segments at `segments`, its connectors `paths`) is behind the register BAR
+/// `registers`, when the firmware's framebuffer lies in its video memory aperture `aperture`
+/// with room after it for a second surface and the cursor; installs it as the display. Why not,
+/// otherwise.
 pub fn take(
     probe: &mut dyn Probe,
     version: (u8, u8, u8),
@@ -580,6 +583,7 @@ pub fn take(
         sinks.push_str(free);
         sinks.push_str(": lit when a screen is plugged in\n");
     }
+    let first_link = FirstScreenLink::of(&engine, &firmware);
     let scanout = AmdDisplay {
         engine,
         firmware,
@@ -603,6 +607,10 @@ pub fn take(
         false => ScreenKind::External,
     };
     crate::display::name_main_screen(&name, kind);
+    if let Some(link) = first_link {
+        let link = crate::display::late::BootLink::new(Box::new(link), probe.deadline(0));
+        crate::display::hot_plug::look_after(Box::new(link));
+    }
     for (name, output) in outputs {
         let connector = crate::display::late::LateConnector::new(
             &name,

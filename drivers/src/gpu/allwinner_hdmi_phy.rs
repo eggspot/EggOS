@@ -60,7 +60,6 @@ const PLL_1_BASE: u32 =
     1 << 29 | 1 << 28 | 7 << 22 | 1 << 20 | 1 << 19 | 1 << 18 | 2 << 13 | 63 << 7 | 1 << 6;
 const CLOCK_FROM_SECOND_PLL: u32 = 1 << 26;
 const HIGH_VOLTAGE_3V3: u32 = 1 << 27;
-const CLOCK_FROM_SECOND_PLL: u32 = 1 << 26;
 const PLL_ENABLED: u32 = 1 << 25;
 const BAND_MASK: u32 = 0x3f;
 

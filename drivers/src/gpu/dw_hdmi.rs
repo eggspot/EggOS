@@ -93,6 +93,7 @@ const PHY_LOCKED: u8 = 0x01;
 const PHY_GEN2_ADDRESS: u8 = 0x69;
 const PHY_I2C_WRITE: u8 = 0x10;
 const I2C_DONE: u8 = 0x02;
+const SCDC_CLEAR_POLLS: u32 = 100_000;
 const I2C_ERROR: u8 = 0x01;
 const I2CM_READ: u8 = 0x01;
 const I2CM_READ_SEGMENT: u8 = 0x02;
@@ -392,6 +393,12 @@ impl<R: RegisterIo> DwHdmi<R> {
             self.write(MC_SOFTWARE_RESETS, !TMDS_RESET_REQUEST);
             self.write(FC_SCRAMBLER, 1);
         } else {
+            let (register, value) = super::hdmi_sink::scdc_tmds_config(false);
+            let mut polls = SCDC_CLEAR_POLLS;
+            let _ = self.write_scdc(register, value, &mut || {
+                polls -= 1;
+                polls > 0 && keep_waiting()
+            });
             self.write(FC_SCRAMBLER, 0);
         }
         let pairs = [

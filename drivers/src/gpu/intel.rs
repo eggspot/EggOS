@@ -29,6 +29,13 @@ pub fn is_display_14(device: u16) -> bool {
     (device >> 8) as u8 == DISPLAY_14
 }
 
+/// How the pipe the firmware lit reaches a screen whose link can be lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LitSignal {
+    DisplayPort,
+    ScrambledHdmi,
+}
+
 /// Whether [`DisplayEngine::set_mode`] lights a port on device `device`: display 9's, 11's,
 /// 12's, 13's and 14's (D447, D465, D498, D527).
 pub fn sets_modes(device: u16) -> bool {
@@ -158,7 +165,11 @@ const TU_SHIFT: u32 = 25;
 const DDI_FUNC_CTL: usize = 0x60400;
 const DDI_FUNC_ENABLE: u32 = 1 << 31;
 const DDI_PORT_SHIFT: u32 = 28;
+const DDI_MODE_MASK: u32 = 7 << 24;
 const DDI_MODE_DP_SST: u32 = 2 << 24;
+const DDI_BUF_IDLE: u32 = 1 << 7;
+const LINK_SHAPE: u32 = 0x100;
+const LANES_MASK: u8 = 0x1f;
 const DDI_MODE_128B132B: u32 = 4 << 24;
 const TRANS_DP2_CTL: usize = 0x600a0;
 const DP2_128B132B_CODING: u32 = 1 << 31;
@@ -1074,19 +1085,14 @@ impl<R: RegisterIo> DisplayEngine<R> {
         port: usize,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Option<(crate::edid::Edid, super::intel_hdmi::HdmiSink)> {
-        use super::intel_hdmi::{HdmiSink, hdmi_sink, read_at, read_edid};
+        use super::intel_hdmi::{read_at, read_edid};
         let pins = super::intel_hdmi::gmbus_pins(port)?;
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         read_edid(&self.regs, pins, &mut block, keep_waiting).ok()?;
         let edid = crate::edid::Edid::parse(&block)?;
-        let mut extension = [0u8; crate::edid::BLOCK_BYTES];
-        let extensions = block[crate::edid::BLOCK_BYTES - 2];
-        let sink = match extensions > 0
-            && read_at(&self.regs, pins, 128, &mut extension, keep_waiting).is_ok()
-        {
-            true => hdmi_sink(&extension),
-            false => HdmiSink::default(),
-        };
+        let sink = super::hdmi_sink::sink_behind(&block, |extension| {
+            read_at(&self.regs, pins, 128, extension, keep_waiting).is_ok()
+        });
         Some((edid, sink))
     }
 
@@ -1140,11 +1146,14 @@ impl<R: RegisterIo> DisplayEngine<R> {
             }
             _ => return Err(ModeError::Unsupported),
         }
-        if scrambling {
-            let pins = gmbus_pins(port).ok_or(ModeError::Unsupported)?;
-            let (register, value) = scdc_tmds_config(true);
-            write_scdc(&self.regs, pins, register, value, keep_waiting)
-                .map_err(|_| ModeError::Unsupported)?;
+        if scrambling || sink.scdc {
+            let (register, value) = scdc_tmds_config(scrambling);
+            let is_told = gmbus_pins(port).is_some_and(|pins| {
+                write_scdc(&self.regs, pins, register, value, keep_waiting).is_ok()
+            });
+            if scrambling && !is_told {
+                return Err(ModeError::Unsupported);
+            }
         }
         let transcoder = TRANSCODER + pipe * TRANSCODER_STRIDE;
         for (index, value) in super::intel_modeset::timing_registers(timing)
@@ -1546,6 +1555,71 @@ impl<R: RegisterIo> DisplayEngine<R> {
         super::intel_hdmi::read_scdc(&self.regs, pins, register, keep_waiting)
             .ok()
             .map(|held| held & value == value)
+    }
+
+    /// Has the HDMI sink on digital port `port` descramble again; whether it took it.
+    pub fn start_descrambling(&self, port: usize, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        let Some(pins) = super::intel_hdmi::gmbus_pins(port) else {
+            return false;
+        };
+        super::hdmi_sink::start_sink_scrambling(&mut |register, value| {
+            super::intel_hdmi::write_scdc(&self.regs, pins, register, value, &mut *keep_waiting)
+                .is_ok()
+        })
+    }
+
+    /// What the engine's pipe sends, when it is a signal whose link a screen can lose.
+    pub fn lit_signal(&self) -> Option<LitSignal> {
+        let function = self
+            .regs
+            .read32(DDI_FUNC_CTL + self.pipe * TRANSCODER_STRIDE);
+        match function & DDI_MODE_MASK {
+            DDI_MODE_DP_SST => Some(LitSignal::DisplayPort),
+            DDI_MODE_HDMI if function & DDI_HDMI_SCRAMBLING != 0 => Some(LitSignal::ScrambledHdmi),
+            _ => None,
+        }
+    }
+
+    /// The lanes and link rate code the DisplayPort sink on digital port `port` was trained with,
+    /// when it answers and they are ones [`Self::train_port`] takes.
+    pub fn trained_shape(
+        &self,
+        port: usize,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<(usize, u8)> {
+        let mut shape = [0u8; 2];
+        let channel = self.aux_channel(port);
+        super::intel_aux::read_dpcd(&self.regs, channel, LINK_SHAPE, &mut shape, keep_waiting)
+            .ok()?;
+        let (rate, lanes) = (shape[0], usize::from(shape[1] & LANES_MASK));
+        let is_known = super::intel_modeset::port_clock_khz(rate).is_some();
+        (is_known && matches!(lanes, 1 | 2 | 4)).then_some((lanes, rate))
+    }
+
+    /// Trains the lit pipe's DisplayPort link on digital port `port` again with `lanes` lanes at
+    /// rate code `rate`, the pipe left running: the port's buffer is stopped first where the
+    /// display engine and not a PHY of its own drives it.
+    pub fn retrain_port(
+        &self,
+        port: usize,
+        (lanes, rate): (usize, u8),
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        if self.generation != Generation::Display14 {
+            let buffer = DDI_BUF_CTL + port * PORT_REGISTER_STRIDE;
+            let value = self.regs.read32(buffer);
+            self.regs.write32(buffer, value & !DDI_BUF_ENABLE);
+            for _ in 0..STOP_POLLS {
+                if self.regs.read32(buffer) & DDI_BUF_IDLE != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            self.regs
+                .write32(self.generation.pattern_register(port, self.pipe), 0);
+        }
+        self.train_port(port, self.pipe, lanes, rate, keep_waiting)
+            .is_ok()
     }
 
     /// Whether the plane scans out `surface` now.

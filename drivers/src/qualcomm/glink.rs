@@ -226,15 +226,16 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 
 impl<R: RegisterIo, D: Doorbell> Glink<R, D> {
     /// The edge to the coprocessor that shares `partition` of `smem`, ringing `doorbell`:
-    /// allocates the descriptor and our ring when the coprocessor has not. The caller holds
-    /// SMEM's hardware mutex.
+    /// allocates the descriptor and our ring when the coprocessor has not, and starts both rings
+    /// from their beginning, whatever an earlier user left in them. The caller holds SMEM's
+    /// hardware mutex.
     pub fn new(smem: Smem<R>, partition: Partition, doorbell: D) -> Result<Self, GlinkError> {
         let descriptor = smem.allocate(&partition, DESCRIPTOR_ITEM, DESCRIPTOR_BYTES)?;
         if descriptor.bytes != DESCRIPTOR_BYTES {
             return Err(GlinkError::Smem(SmemError::Damaged));
         }
         let tx = smem.allocate(&partition, TX_RING_ITEM, TX_RING_BYTES)?;
-        Ok(Self {
+        let edge = Self {
             smem,
             partition,
             descriptor: descriptor.at,
@@ -243,7 +244,10 @@ impl<R: RegisterIo, D: Doorbell> Glink<R, D> {
             doorbell,
             features: INTENT_REUSE,
             channels: Vec::new(),
-        })
+        };
+        edge.set_descriptor_word(TX_HEAD, 0);
+        edge.set_descriptor_word(RX_TAIL, 0);
+        Ok(edge)
     }
 
     fn memory(&self) -> &R {
@@ -646,6 +650,26 @@ mod tests {
     fn tx_bytes(memory: &Memory, glink: &Glink<&Memory, &mut Rings>) -> Vec<u8> {
         let head = glink.descriptor_word(TX_HEAD);
         memory.0.borrow()[glink.tx.at..glink.tx.at + head].to_vec()
+    }
+
+    #[test]
+    fn a_new_edge_starts_its_rings_from_their_beginning_again() {
+        let memory = region(2);
+        let smem = Smem {
+            memory: &memory,
+            bytes: REGION_BYTES,
+        };
+        let partition = smem.partition(2).unwrap();
+        let used = smem
+            .allocate(&partition, DESCRIPTOR_ITEM, DESCRIPTOR_BYTES)
+            .unwrap();
+        let io = &memory;
+        io.write32(used.at + TX_HEAD, 72);
+        io.write32(used.at + RX_TAIL, 40);
+        let mut rings = Rings::default();
+        let glink = Glink::new(smem, partition, &mut rings).unwrap();
+        assert_eq!(glink.descriptor_word(TX_HEAD), 0);
+        assert_eq!(glink.descriptor_word(RX_TAIL), 0);
     }
 
     #[test]

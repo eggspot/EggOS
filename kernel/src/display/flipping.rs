@@ -42,6 +42,18 @@ pub struct Buffer {
     pub cached: bool,
 }
 
+impl Buffer {
+    /// Blanks the buffer's first `bytes` bytes, before the engine shows it.
+    pub fn clear(&self, bytes: usize) {
+        // SAFETY: the window maps a frame of at least `bytes` bytes for good, no engine reading it.
+        unsafe { core::ptr::write_bytes(self.window as *mut u8, 0, bytes) };
+        if self.cached {
+            // SAFETY: the bytes just written are mapped.
+            unsafe { eggos_hal::cache::write_back_for_device(self.window as *const u8, bytes) };
+        }
+    }
+}
+
 /// The scanout over a [`FlipEngine`].
 pub struct FlippingScanout<E: FlipEngine> {
     engine: E,

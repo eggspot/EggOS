@@ -16,6 +16,8 @@ use crate::io::RegisterIo;
 const EDID_TARGET: u32 = 0x50;
 const DEFER_TRIES: usize = 7;
 const DEFER_PAUSE_MICROSECONDS: u32 = 400;
+const HOT_PLUG_LOST: u8 = 4;
+const MOST_NOTIFICATIONS: usize = 128;
 
 /// Why an AUX transaction failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,14 @@ impl<R: RegisterIo> AuxChannel<'_, R> {
             .send(&mut *self.mailbox, command, &mut || wait.keep_waiting())
     }
 
+    fn drop_late_replies(&self) {
+        for _ in 0..MOST_NOTIFICATIONS {
+            if self.dmcub.receive(&*self.mailbox).is_none() {
+                return;
+            }
+        }
+    }
+
     fn transact(
         &mut self,
         action: AuxAction,
@@ -65,7 +75,9 @@ impl<R: RegisterIo> AuxChannel<'_, R> {
     ) -> Result<amd_dmub_command::AuxReply, AuxError> {
         let request = amd_dmub_command::aux_access(self.instance, action, address, length, data)
             .ok_or(AuxError::Short)?;
+        let mut failure = AuxError::Deferred;
         for _ in 0..DEFER_TRIES {
+            self.drop_late_replies();
             self.send(&request).map_err(AuxError::Mailbox)?;
             let reply = loop {
                 if let Some(reply) = self
@@ -80,16 +92,16 @@ impl<R: RegisterIo> AuxChannel<'_, R> {
                 }
                 core::hint::spin_loop();
             };
-            if reply.result != 0 {
-                return Err(AuxError::Failed(reply.result));
-            }
-            match reply.answer {
-                AuxAnswer::Ack => return Ok(reply),
-                AuxAnswer::Nack => return Err(AuxError::Refused),
-                AuxAnswer::Defer => self.wait.pause(DEFER_PAUSE_MICROSECONDS),
-            }
+            failure = match (reply.result, reply.answer) {
+                (0, AuxAnswer::Ack) => return Ok(reply),
+                (0, AuxAnswer::Nack) => return Err(AuxError::Refused),
+                (0, AuxAnswer::Defer) => AuxError::Deferred,
+                (HOT_PLUG_LOST, _) => return Err(AuxError::Failed(HOT_PLUG_LOST)),
+                (result, _) => AuxError::Failed(result),
+            };
+            self.wait.pause(DEFER_PAUSE_MICROSECONDS);
         }
-        Err(AuxError::Deferred)
+        Err(failure)
     }
 
     /// Reads the sink's DPCD from `address` into `out`.

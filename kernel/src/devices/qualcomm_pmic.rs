@@ -7,8 +7,10 @@
 //! (#238).
 
 use super::{Deadline, Probe};
-use crate::sync::SpinLock;
+use crate::sync::{SleepLock, SleepLockGuard, Sleeping, SpinLock};
 use eggos_drivers::device_tree::{self, Tree};
+use eggos_drivers::gpu::qualcomm_dpu::Generation;
+use eggos_drivers::gpu::{panel, qualcomm_dsi, qualcomm_mdp5};
 use eggos_drivers::io::Mmio;
 use eggos_drivers::qualcomm::glink::{self, Mailbox};
 use eggos_drivers::qualcomm::rpmh::{self, CommandDatabase, Rsc};
@@ -27,6 +29,17 @@ const SPMI_TIMEOUT_MS: u64 = 10;
 const ALL_STRINGS: u8 = 0xf;
 const SMD_OPEN_TIMEOUT_MS: u64 = 1000;
 const SMD_CHANNELS: &[u8] = b"qcom,smd-channels";
+
+/// The bits of a register block's address that tell which display subsystem it is part of.
+pub const SUBSYSTEM_WINDOW: u64 = !0xf_ffff;
+
+static VOTES: SleepLock<()> = SleepLock::new((), Sleeping::once_scheduled());
+
+/// Keeps every other driver's rail votes waiting until the guard is gone: the RPM's channel and
+/// RPMh's command sets carry one driver's votes at a time.
+pub fn hold_votes() -> SleepLockGuard<'static, ()> {
+    VOTES.lock()
+}
 
 /// The device tree `compatible` string of the shared memory node.
 pub const SMEM_COMPATIBLE: &[u8] = b"qcom,smem";
@@ -162,6 +175,7 @@ static SHARED_RPM: SpinLock<Option<SharedRpm>> = SpinLock::new(None);
 /// Opens the RPM's request channel over SMD, on chips whose RPM takes requests that way, once
 /// for every driver that asks: whether it is open.
 pub fn open_smd_rails(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>) -> bool {
+    let _votes = hold_votes();
     if SHARED_RPM.lock().is_some() {
         return true;
     }
@@ -172,6 +186,7 @@ pub fn open_smd_rails(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>) -> bool {
 }
 
 fn with_shared_rpm<T>(work: impl FnOnce(&mut SharedRpm) -> T) -> Option<T> {
+    let _votes = hold_votes();
     let mut rpm = SHARED_RPM.lock().take()?;
     let result = work(&mut rpm);
     *SHARED_RPM.lock() = Some(rpm);
@@ -291,6 +306,7 @@ pub fn enable_supplies(
     node: usize,
     deadline: &Deadline,
 ) -> usize {
+    let _votes = hold_votes();
     let mut enabled = 0;
     for supply in SUPPLIES {
         let Some(regulator) = device_tree::follow(tree, node, supply) else {
@@ -417,6 +433,37 @@ pub fn backlight(
         wled,
         brightness,
     })
+}
+
+/// Switches on the supplies of the built-in DSI panel behind the display processor `compatible`
+/// whose registers start at `start`: the panel's backlight, to light once the panel shows a
+/// picture. `None` for another display processor, or without such a panel or backlight.
+pub fn power_display_panel(
+    probe: &mut dyn Probe,
+    compatible: &[u8],
+    start: u64,
+) -> Option<Backlight> {
+    let is_mdp5 = compatible == qualcomm_mdp5::COMPATIBLE;
+    if !is_mdp5 && Generation::of_compatible(compatible).is_none() {
+        return None;
+    }
+    let tree = fdt::Fdt::new(probe.device_tree()?).ok()?;
+    let host = tree.nodes().map_while(Result::ok).position(|node| {
+        let is_beside = node
+            .reg_entries()
+            .next()
+            .is_some_and(|(host, _)| host & SUBSYSTEM_WINDOW == start & SUBSYSTEM_WINDOW);
+        node.enabled && (is_mdp5 || is_beside) && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
+    })?;
+    let panel = panel::panel_of(&tree, host)?;
+    if is_mdp5 {
+        if open_smd_rails(probe, &tree) {
+            enable_smd_supplies(&tree, panel, &probe.deadline(0));
+        }
+    } else if let Some(rails) = rails(probe, &tree) {
+        enable_supplies(&rails, &tree, panel, &probe.deadline(0));
+    }
+    backlight(probe, &tree, panel)
 }
 
 impl Backlight {

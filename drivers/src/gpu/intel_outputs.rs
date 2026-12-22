@@ -3,12 +3,12 @@
 //! runs and lit on a pipe of its own over DisplayPort, USB-C, Thunderbolt or HDMI. A lit pipe
 //! reads its two frames through its own window of the global GTT, below the first screen's.
 
-use super::intel::{DisplayEngine, GTT_PAGE, ModeError, PortUse, sets_modes};
+use super::intel::{DisplayEngine, GTT_PAGE, LitSignal, ModeError, PortUse, sets_modes};
 use super::intel_aux::LinkCapabilities;
 use super::intel_hdmi::{self, HdmiSink};
 use super::intel_modeset::fits_link;
 use super::intel_pipe;
-use super::late_output::{FULL_HD_60, LateEngine, LateOutput, RetryPause};
+use super::late_output::{FULL_HD_60, LateEngine, LateOutput, LitLink, RetryPause};
 use crate::edid::Timing;
 use crate::io::RegisterIo;
 use alloc::boxed::Box;
@@ -295,6 +295,78 @@ impl<R: RegisterIo + Clone + Send + 'static> LateOutput for PortOutput<R> {
 
     fn stride_alignment(&self) -> u32 {
         STRIDE_ALIGNMENT
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FirstSignal {
+    DisplayPort { trained: Option<(usize, u8)> },
+    ScrambledHdmi { descrambled: bool },
+}
+
+/// The link of the screen the firmware lit on a DisplayPort or HDMI port: set up again, as it
+/// was, when the screen lost it.
+#[derive(Debug)]
+pub struct FirstScreenLink<R: RegisterIo> {
+    engine: DisplayEngine<R>,
+    port: usize,
+    signal: FirstSignal,
+    retry: RetryPause,
+}
+
+impl<R: RegisterIo + Clone> FirstScreenLink<R> {
+    /// The link of `engine`'s own pipe on device `device`; `None` for a built-in panel, a Type-C
+    /// port or a signal no screen loses.
+    pub fn of(engine: &DisplayEngine<R>, device: u16) -> Option<Self> {
+        let port = engine
+            .first_port()
+            .filter(|&port| port != 0 && sets_modes(device) && engine.lights_directly(port))?;
+        let signal = match engine.lit_signal()? {
+            LitSignal::DisplayPort => FirstSignal::DisplayPort { trained: None },
+            LitSignal::ScrambledHdmi => FirstSignal::ScrambledHdmi { descrambled: false },
+        };
+        Some(Self {
+            engine: engine.on_pipe(engine.pipe()),
+            port,
+            signal,
+            retry: RetryPause::default(),
+        })
+    }
+}
+
+impl<R: RegisterIo + Clone + Send> LitLink for FirstScreenLink<R> {
+    fn keep(
+        &mut self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        match &mut self.signal {
+            FirstSignal::DisplayPort { trained } => {
+                let known = trained.or_else(|| self.engine.trained_shape(self.port, keep_waiting));
+                let Some(shape) = known else {
+                    return false;
+                };
+                if self.engine.link_holds(self.port, shape, keep_waiting) {
+                    *trained = Some(shape);
+                    self.retry = RetryPause::default();
+                } else if trained.is_some() && self.retry.is_over() {
+                    self.engine.retrain_port(self.port, shape, keep_waiting);
+                }
+            }
+            FirstSignal::ScrambledHdmi { descrambled } => {
+                match self.engine.sink_descrambles(self.port, keep_waiting) {
+                    Some(true) => {
+                        *descrambled = true;
+                        self.retry = RetryPause::default();
+                    }
+                    Some(false) if *descrambled && self.retry.is_over() => {
+                        self.engine.start_descrambling(self.port, keep_waiting);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 }
 

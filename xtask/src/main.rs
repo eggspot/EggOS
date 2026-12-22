@@ -718,11 +718,58 @@ const APPLICATIONS_PATH: &str = "Applications";
 const WORK_PATH: &str = "work";
 
 const COREUTILS: [&str; 52] = [
-    "agent", "agentlog", "cat", "chmod", "clip", "cp", "date", "device", "df", "download", "echo",
-    "false", "fetch", "free", "getprop", "grep", "halt", "head", "help", "hwclock", "ip", "kill",
-    "ln", "logcat", "ls", "mkdir", "mv", "nslookup", "ping", "power", "poweroff", "ps", "readlink",
-    "reboot", "rm", "screen-reader", "screenshot", "setprop", "sleep", "stty", "sync", "tail",
-    "taskset", "tee", "touch", "trash", "true", "uname", "uptime", "wc", "wifi", "wm",
+    "agent",
+    "agentlog",
+    "cat",
+    "chmod",
+    "clip",
+    "cp",
+    "date",
+    "device",
+    "df",
+    "download",
+    "echo",
+    "false",
+    "fetch",
+    "free",
+    "getprop",
+    "grep",
+    "halt",
+    "head",
+    "help",
+    "hwclock",
+    "ip",
+    "kill",
+    "ln",
+    "logcat",
+    "ls",
+    "mkdir",
+    "mv",
+    "nslookup",
+    "ping",
+    "power",
+    "poweroff",
+    "ps",
+    "readlink",
+    "reboot",
+    "rm",
+    "screen-reader",
+    "screenshot",
+    "setprop",
+    "sleep",
+    "stty",
+    "sync",
+    "tail",
+    "taskset",
+    "tee",
+    "touch",
+    "trash",
+    "true",
+    "uname",
+    "uptime",
+    "wc",
+    "wifi",
+    "wm",
 ];
 
 const SHELL_TEST_CONFIG: &str = "login-exit=poweroff\n";
@@ -1542,7 +1589,7 @@ fn clippy_targets() -> Result<(), String> {
         programs.push(initramfs_variable(arch, &programs)?);
         let env = program_variables(&programs);
         for features in [
-            &[][..],
+            release_kernel_features(arch),
             &["--features", "eggos-kernel/qemu-test"],
             &["--features", "eggos-kernel/qemu-test-fatal-exception"],
             &["--features", "eggos-kernel/qemu-bench"],
@@ -2022,7 +2069,10 @@ fn initramfs_with(
             initramfs::Content::Program(&wayland_server),
         ),
         (SESSION_BUS_PATH, initramfs::Content::Program(&session_bus)),
-        (SOUND_SERVER_PATH, initramfs::Content::Program(&sound_server)),
+        (
+            SOUND_SERVER_PATH,
+            initramfs::Content::Program(&sound_server),
+        ),
         (SOUND_PATH, initramfs::Content::HardLink(SOUND_SERVER_PATH)),
         (DEV_PATH, initramfs::Content::Directory),
         (PROC_PATH, initramfs::Content::Directory),
@@ -2145,15 +2195,30 @@ fn fuzz_wayland(seconds: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn release_kernel_features(arch: &Arch) -> &'static [&'static str] {
+    match arch.name {
+        "aarch64" => &["--features", "eggos-kernel/qualcomm-usb"],
+        _ => &[],
+    }
+}
+
 fn build_release_kernel(
     arch: &Arch,
     initramfs: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
     let variable = initramfs.to_string_lossy();
-    let index = driver_modules::build(arch)?.index.to_string_lossy().to_string();
+    let index = driver_modules::build(arch)?
+        .index
+        .to_string_lossy()
+        .to_string();
+    let mut args = vec!["build", "-p", "eggos-kernel", "--target", arch.target];
+    args.extend(release_kernel_features(arch));
     let built = build_executable(
-        &["build", "-p", "eggos-kernel", "--target", arch.target],
-        &[("EGGOS_INITRAMFS", &variable), ("EGGOS_MODULE_INDEX", &index)],
+        &args,
+        &[
+            ("EGGOS_INITRAMFS", &variable),
+            ("EGGOS_MODULE_INDEX", &index),
+        ],
         &format!("kernel executable for {}", arch.target),
     )?;
     let initramfs_name = initramfs.file_stem().ok_or_else(|| {
@@ -2969,7 +3034,10 @@ fn kernel_vdso(args: &[&str]) -> Result<Option<String>, String> {
         .status()
         .map_err(|e| format!("could not run {cargo_bin}: {e}"))?;
     if !status.success() {
-        return Err(format!("building the vDSO for {} failed ({status})", arch.name));
+        return Err(format!(
+            "building the vDSO for {} failed ({status})",
+            arch.name
+        ));
     }
     Ok(Some(output.to_string_lossy().into_owned()))
 }

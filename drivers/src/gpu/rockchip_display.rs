@@ -25,7 +25,7 @@ use super::dw_mipi_dsi::{DwMipiDsi, LaneClock, lane_clock};
 use super::hdmi_dsc::{self, CompressedPicture};
 use super::hdmi_sink::{self, FrlLink};
 use super::inno_dsi_dphy::{self, InnoDsiDphy};
-use super::late_output::{LIGHT_MS, LateEngine, LateOutput, LitLink};
+use super::late_output::{LIGHT_MS, LateEngine, LateOutput, LitLink, RetryPause};
 use super::mipi_dsi::Step;
 use super::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks, Rk3588PhyReset};
 use super::rockchip_hdptx::{self, HdptxPhy, HdptxReset};
@@ -33,6 +33,7 @@ use super::rockchip_panel::{PanelHardware, PanelPower};
 use super::rockchip_vop::{Output, Vop};
 use super::rockchip_vop2::{self, Chip, PortWindows, Vop2};
 use super::rockchip_vop2_dsc;
+use super::shared::Shared;
 use crate::io::RegisterIo;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -529,9 +530,12 @@ enum KeptLink {
 }
 
 /// Which link of an HDMI output is looked after while it is lit, and whether its screen has
-/// been away since.
+/// been away since; one that is back but does not take its link is tried less often.
 #[derive(Debug, Default)]
-pub struct LinkWatch(AtomicU32);
+pub struct LinkWatch {
+    state: AtomicU32,
+    retry: Shared<RetryPause>,
+}
 
 impl LinkWatch {
     fn keep(&self, kept: Option<KeptLink>) {
@@ -542,11 +546,20 @@ impl LinkWatch {
                 u32::from(link.code()) | u32::from(slowest.code()) << WATCHED_SLOWEST_SHIFT
             }
         };
-        self.0.store(state, Ordering::Release);
+        self.state.store(state, Ordering::Release);
+        self.start_over();
+    }
+
+    fn start_over(&self) {
+        self.retry.with(|retry| *retry = RetryPause::default());
+    }
+
+    fn may_try(&self) -> bool {
+        self.retry.with(RetryPause::is_over)
     }
 
     fn kept(&self) -> Option<KeptLink> {
-        let state = self.0.load(Ordering::Acquire);
+        let state = self.state.load(Ordering::Acquire);
         if state & WATCHED_SCRAMBLED != 0 {
             return Some(KeptLink::Scrambled);
         }
@@ -558,11 +571,11 @@ impl LinkWatch {
     }
 
     fn mark_unplugged(&self) {
-        self.0.fetch_or(WATCHED_UNPLUGGED, Ordering::AcqRel);
+        self.state.fetch_or(WATCHED_UNPLUGGED, Ordering::AcqRel);
     }
 
     fn take_unplugged(&self) -> bool {
-        self.0.fetch_and(!WATCHED_UNPLUGGED, Ordering::AcqRel) & WATCHED_UNPLUGGED != 0
+        self.state.fetch_and(!WATCHED_UNPLUGGED, Ordering::AcqRel) & WATCHED_UNPLUGGED != 0
     }
 }
 
@@ -731,6 +744,11 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         self.set_polarity(timing);
         vop.set_hdmi_mode(timing, (address, stride), self.output, None);
         if !hdmi_sink::needs_scrambling(timing.clock_khz) {
+            self.hdmi.set_scrambling(false);
+            if sink.scdc {
+                let (register, value) = hdmi_sink::scdc_tmds_config(false);
+                let _ = self.hdmi.write_scdc(register, value, &mut *keep_waiting);
+            }
             self.hdmi.enable_dvi();
             return Ok(());
         }
@@ -794,12 +812,18 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         };
         if !self.hot_plugged() {
             self.watch.mark_unplugged();
+            self.watch.start_over();
             return false;
         }
         let back = self.watch.take_unplugged();
+        if back && !self.watch.may_try() {
+            self.watch.mark_unplugged();
+            return false;
+        }
         let KeptLink::Frl { link, slowest } = kept else {
-            if back && !self.scramble_sink(keep_waiting) {
-                self.watch.mark_unplugged();
+            match back && !self.scramble_sink(keep_waiting) {
+                true => self.watch.mark_unplugged(),
+                false => self.watch.start_over(),
             }
             return false;
         };
@@ -1192,5 +1216,15 @@ mod late_tests {
         assert_eq!(hdmi.watch.kept(), None);
         hdmi.watch.keep(Some(KeptLink::Scrambled));
         assert_eq!(hdmi.watch.kept(), Some(KeptLink::Scrambled));
+    }
+
+    #[test]
+    fn a_screen_that_is_back_but_takes_no_link_is_tried_every_tenth_look() {
+        let watch = LinkWatch::default();
+        watch.keep(Some(KeptLink::Scrambled));
+        let tries = (0..20).filter(|_| watch.may_try()).count();
+        assert_eq!(tries, 2);
+        watch.start_over();
+        assert!(watch.may_try() && !watch.may_try());
     }
 }

@@ -1013,7 +1013,7 @@ extern "C" fn probe_install_flipping_display(
     let plane = (port.address, port.width, port.height, port.stride);
     let engine = ModuleFlipEngine { port };
     let taken = match port.own_buffers {
-        true => light_own_buffers(probe, engine),
+        true => light_own_buffers(probe, context.device, engine),
         false => match screen_label(&port.screen_name, port.built_in) {
             Some(screen) => crate::display::flipping::take_over_beside(
                 probe,
@@ -1032,8 +1032,30 @@ extern "C" fn probe_install_flipping_display(
     }
 }
 
+#[cfg(any(test, target_arch = "aarch64"))]
+fn power_panel(
+    probe: &mut dyn super::Probe,
+    device: DeviceId,
+) -> Option<super::qualcomm_pmic::Backlight> {
+    let node = *probe.table().get(device)?;
+    let Identity::DeviceTree { compatible, .. } = node.identity else {
+        return None;
+    };
+    let first = compatible.split(|&byte| byte == 0).next()?;
+    let start = node.regions().next()?.start;
+    super::qualcomm_pmic::power_display_panel(probe, first, start)
+}
+
+#[cfg_attr(
+    not(any(test, target_arch = "aarch64")),
+    expect(
+        unused_variables,
+        reason = "only Snapdragon panels are powered by the kernel"
+    )
+)]
 fn light_own_buffers(
     probe: &mut dyn super::Probe,
+    device: DeviceId,
     engine: ModuleFlipEngine,
 ) -> Result<(), super::ProbeError> {
     use crate::display::flipping::{install_beside, install_flipping, own_buffers};
@@ -1045,10 +1067,19 @@ fn light_own_buffers(
         ));
     }
     let buffers = own_buffers(probe, bytes, port.below_4_gib)?;
+    #[cfg(any(test, target_arch = "aarch64"))]
+    let backlight = match port.built_in {
+        true => power_panel(probe, device),
+        false => None,
+    };
     if !(port.light)(port.context, buffers[0].address) {
         return Err(super::ProbeError::Refused(
             "the module could not light its display",
         ));
+    }
+    #[cfg(any(test, target_arch = "aarch64"))]
+    if let Some(backlight) = backlight {
+        backlight.light(&probe.deadline(0));
     }
     let size = (port.width, port.height, port.stride);
     match screen_label(&port.screen_name, port.built_in) {

@@ -1713,6 +1713,7 @@ fn found(
 const BUILT_IN: (&str, bool) = ("Built-in", true);
 const HDMI_SCREENS: [(&str, bool); 2] = [("HDMI 1", false), ("HDMI 2", false)];
 const UNNAMED: (&str, bool) = ("", false);
+const UNNAMED_PANEL: (&str, bool) = ("", true);
 
 fn screen_label(engine: &Engine, identifier: &[u8]) -> (&'static str, bool) {
     match engine {
@@ -1735,6 +1736,14 @@ fn screen_label(engine: &Engine, identifier: &[u8]) -> (&'static str, bool) {
             true => HDMI_SCREENS[0],
             false => BUILT_IN,
         },
+        Engine::Dpu {
+            screen: Some(DpuScreen::Dsi(..)),
+            ..
+        } => UNNAMED_PANEL,
+        Engine::Mdp5 {
+            screen: Some(Mdp5Screen::Dsi(screen)),
+            ..
+        } if matches!(screen.output.sink, DsiSink::Panel { .. }) => UNNAMED_PANEL,
         _ => UNNAMED,
     }
 }
@@ -1972,8 +1981,18 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
             was_dark: own_buffers,
         };
         register_late_outputs(calls, device, &first);
+        return outcome;
     }
-    outcome
+    let first = First {
+        port: shown.filter(|_| !own_buffers),
+        route: None,
+        is_lit: !own_buffers,
+        was_dark: own_buffers,
+    };
+    match register_late_outputs(calls, device, &first) {
+        true => Outcome::bound(),
+        false => outcome,
+    }
 }
 
 static DRIVERS: [Driver; 1] = [Driver {

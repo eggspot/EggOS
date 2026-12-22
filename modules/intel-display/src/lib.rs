@@ -433,6 +433,7 @@ fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outc
         device.device,
         (firmware_end, u64::from(first)),
     );
+    let first_link = intel_outputs::FirstScreenLink::of(&display.engine, device.device);
     display.engine.hide_cursor(cursor_surface);
     display.sinks = alloc::format!("{name}: the first screen\n");
     for (free, _) in &outputs {
@@ -474,6 +475,9 @@ fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outc
     let outcome = (calls.install_scanout)(calls.context, &port);
     if outcome.status == Outcome::BOUND {
         (calls.name_screen)(calls.context, &abi::name(&name), built_in);
+        if let Some(link) = first_link {
+            connector::look_after(host, calls, Box::new(link));
+        }
         for (name, output) in outputs {
             connector::register(host, calls, (&name, false), Box::new(output));
         }

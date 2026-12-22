@@ -121,8 +121,13 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
         };
         let scanout = scanout.ok_or("the MDP5 does not reach the mode")?;
         if !hdmi_sink::needs_scrambling(timing.clock_khz) {
-            match self.screen(keep_waiting) {
-                Some((_, sink)) if sink.hdmi => {
+            let sink = self.screen(keep_waiting).map(|(_, sink)| sink);
+            if sink.is_some_and(|sink| sink.scdc) {
+                let (register, value) = hdmi_sink::scdc_tmds_config(false);
+                let _ = self.hdmi.write_scdc(register, value, &mut *keep_waiting);
+            }
+            match sink {
+                Some(sink) if sink.hdmi => {
                     self.hdmi.enable_hdmi();
                     self.hdmi.start_packets(timing);
                 }

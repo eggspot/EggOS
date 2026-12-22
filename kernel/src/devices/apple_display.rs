@@ -254,6 +254,7 @@ static DCPS: SpinLock<Vec<Dcp>> = SpinLock::new(Vec::new());
 
 /// Which of [`DCPS`] the first screen is on.
 static FIRST: AtomicUsize = AtomicUsize::new(NO_DCP);
+static EXTERNAL_SCREENS: AtomicUsize = AtomicUsize::new(0);
 
 fn with_service<T>(
     dcp: &mut Dcp,
@@ -925,7 +926,10 @@ fn probe(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let (name, kind) = match built_in {
         true => (alloc::string::String::from("Built-in"), ScreenKind::BuiltIn),
         false => (
-            alloc::format!("External {}", index.max(1)),
+            alloc::format!(
+                "External {}",
+                EXTERNAL_SCREENS.fetch_add(1, Ordering::AcqRel) + 1
+            ),
             ScreenKind::External,
         ),
     };

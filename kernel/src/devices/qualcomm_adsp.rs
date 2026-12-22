@@ -655,6 +655,7 @@ fn rsc_wait<P: Platform>(milliseconds: u64) -> impl FnMut() -> bool {
 }
 
 fn vote_rails<P: Platform>(rails: &Rails) {
+    let _votes = qualcomm_pmic::hold_votes();
     for rail in ADSP_RAILS {
         let mut wait = rsc_wait::<P>(VOTE_TIMEOUT_MS);
         if !rpmh::vote_highest_corner(&rails.database, &rails.rsc, rail, &mut wait) {
@@ -664,6 +665,7 @@ fn vote_rails<P: Platform>(rails: &Rails) {
 }
 
 fn drop_proxy_votes<P: Platform>(rails: &Rails) {
+    let _votes = qualcomm_pmic::hold_votes();
     for rail in ADSP_RAILS {
         let mut wait = rsc_wait::<P>(VOTE_TIMEOUT_MS);
         rpmh::vote_lowest_corner(&rails.database, &rails.rsc, rail, &mut wait);

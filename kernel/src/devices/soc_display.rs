@@ -24,6 +24,7 @@
 //! in after boot is lit then, on a machine that booted with none too.
 
 use super::dma::DmaRegion;
+use super::qualcomm_pmic::{SUBSYSTEM_WINDOW, power_display_panel};
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
 use crate::display::ScreenKind;
 use crate::display::flipping::{
@@ -786,7 +787,7 @@ fn light_mdp5_dsi(
     }
     let mut output = mdp5_dsi(probe)?;
     let backlight = match output.sink {
-        DsiSink::Panel { .. } => mdp5_panel_power(probe),
+        DsiSink::Panel { .. } => power_display_panel(probe, qualcomm_mdp5::COMPATIBLE, 0),
         DsiSink::Bridge { .. } => None,
     };
     let mut deadline = probe.deadline(SINK_ANSWER_MS);
@@ -891,20 +892,6 @@ fn bridge_sound(probe: &mut dyn Probe) -> Option<BridgeSound> {
     .map(BridgeSound)
 }
 
-fn mdp5_panel_power(probe: &mut dyn Probe) -> Option<super::qualcomm_pmic::Backlight> {
-    let blob = probe.device_tree()?;
-    let tree = fdt::Fdt::new(blob).ok()?;
-    let host = tree
-        .nodes()
-        .map_while(Result::ok)
-        .position(|node| node.enabled && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE))?;
-    let panel = panel::panel_of(&tree, host)?;
-    if super::qualcomm_pmic::open_smd_rails(probe, &tree) {
-        super::qualcomm_pmic::enable_smd_supplies(&tree, panel, &probe.deadline(0));
-    }
-    super::qualcomm_pmic::backlight(probe, &tree, panel)
-}
-
 fn register_msm8996_hdmi(probe: &mut dyn Probe, id: DeviceId, mdp: &Mdp5<Mmio>) -> bool {
     if !mdp.has_route_beside() || mdp.interface_running(HDMI_INTERFACE) {
         return false;
@@ -959,7 +946,10 @@ fn probe_qualcomm(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError>
     };
     let late = register_msm8996_hdmi(probe, id, &mdp);
     if let Some(lit) = lighted {
-        let (width, height, stride, buffers, scanout) = lit?;
+        let (width, height, stride, buffers, scanout) = match lit {
+            Err(_) if late => return Ok(()),
+            lit => lit?,
+        };
         return install_flipping(
             Mdp5Engine { mdp, scanout },
             (width, height, stride),
@@ -1016,7 +1006,6 @@ impl FlipEngine for DpuEngine {
 }
 
 const DEFAULT_WIRED_LANES: u32 = 4;
-const SUBSYSTEM_WINDOW: u64 = !0xf_ffff;
 
 type DpController = (usize, fdt::Node<'static>, usize);
 
@@ -1404,11 +1393,11 @@ fn bonded_link(
 fn light_dsi_panel(
     probe: &mut dyn Probe,
     dpu: &SharedDpu,
-    dpu_start: u64,
+    (compatible, dpu_start): (&[u8], u64),
 ) -> Option<Result<DpuLit, ProbeError>> {
     let blob = probe.device_tree()?;
     let output = dsi_panel_output(probe, blob, dpu_start).filter(DsiPanelOutput::reachable)?;
-    let backlight = panel_power(probe, blob, dpu_start);
+    let backlight = power_display_panel(probe, compatible, dpu_start);
     let commands = DmaRegion::allocate(DSI_COMMAND_BYTES)
         .ok()
         .filter(|region| region.physical() + DSI_COMMAND_BYTES as u64 <= FOUR_GIGABYTES)?;
@@ -1450,26 +1439,6 @@ fn light_dsi_panel(
     })())
 }
 
-fn panel_power(
-    probe: &mut dyn Probe,
-    blob: &'static [u8],
-    dpu_start: u64,
-) -> Option<super::qualcomm_pmic::Backlight> {
-    let tree = fdt::Fdt::new(blob).ok()?;
-    let host = tree.nodes().map_while(Result::ok).position(|node| {
-        let ours = node
-            .reg_entries()
-            .next()
-            .is_some_and(|(start, _)| start & SUBSYSTEM_WINDOW == dpu_start & SUBSYSTEM_WINDOW);
-        node.enabled && ours && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE)
-    })?;
-    let panel = panel::panel_of(&tree, host)?;
-    if let Some(rails) = super::qualcomm_pmic::rails(probe, &tree) {
-        super::qualcomm_pmic::enable_supplies(&rails, &tree, panel, &probe.deadline(0));
-    }
-    super::qualcomm_pmic::backlight(probe, &tree, panel)
-}
-
 fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let unknown = || ProbeError::Refused("not a DPU this driver knows");
     let compatible = first_compatible(probe, id);
@@ -1486,7 +1455,7 @@ fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeEr
     let lighted = match firmware {
         Some(_) => None,
         None => light_edp_panel(probe, &dpu, parts, dpu_start)
-            .or_else(|| light_dsi_panel(probe, &dpu, dpu_start)),
+            .or_else(|| light_dsi_panel(probe, &dpu, (compatible, dpu_start))),
     };
     let first = match &lighted {
         Some(Ok(lit)) => Some(lit.4),
@@ -1805,7 +1774,10 @@ fn probe_rockchip_vop2(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
     let shown = lit.is_some() || matches!(lighted, Some(Ok(_)));
     let late = register_vop2_outputs(probe, id, chip, &vop, shown);
     if let Some(lighted) = lighted {
-        let (width, height, stride, buffers) = lighted?;
+        let (width, height, stride, buffers) = match lighted {
+            Err(_) if late => return Ok(()),
+            lighted => lighted?,
+        };
         let engine = Vop2Engine { vop, cursor };
         return install_beside(engine, (width, height, stride), buffers, screen);
     }

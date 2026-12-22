@@ -442,6 +442,7 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         function.device_id,
         (firmware_end, u64::from(first)),
     );
+    let first_link = intel_outputs::FirstScreenLink::of(&scanout.engine, function.device_id);
     scanout.engine.hide_cursor(cursor_surface);
     scanout.sinks = alloc::format!("{name}: the first screen\n");
     for (free, _) in &outputs {
@@ -457,6 +458,10 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
     crate::display::install(scanout)
         .map_err(|_| ProbeError::Refused("a display is already in use"))?;
     crate::display::name_main_screen(&name, kind);
+    if let Some(link) = first_link {
+        let link = crate::display::late::BootLink::new(Box::new(link), probe.deadline(0));
+        crate::display::hot_plug::look_after(Box::new(link));
+    }
     for (name, output) in outputs {
         let output = Box::new(output);
         let connector = crate::display::late::LateConnector::new(

@@ -137,6 +137,7 @@ impl Connector for LateConnector {
         let template = self.template;
         let mut pause = |microseconds| pause_on(&template, microseconds);
         let (timing, stride, buffers) = self.mode_with_room()?;
+        buffers[0].clear(stride as usize * timing.height as usize);
         let mut deadline = template.again_after(self.output.light_ms());
         let engine = self.output.light(
             &timing,
