@@ -5,21 +5,22 @@
 //! powers the screen at the mode iBoot would choose (D547). Two framebuffers of its own, mapped
 //! at one address in the DCP's DART and the display pipe's (the display subsystem's `iommus`
 //! entry the DCP's `apple,dcp-index` names), take turns: a flush copies what changed into the
-//! hidden one and swaps it in (#196). The first DCP with a screen is the kernel's display; the
-//! others mirror it, scaled to fit. A thread of its own keeps every DCP's RTKit answered after
-//! boot and lights or darkens a mirror whose screen is plugged in or out; the display's size
-//! changes through a new pair of framebuffers.
+//! hidden one and swaps it in (#196). The first DCP with a screen is the kernel's display;
+//! every other one is a hot-plug output with a picture and a mode of its own (#236). A thread
+//! of its own keeps every DCP's RTKit answered after boot and notices screens plugged in or
+//! out; the display's size changes through a new pair of framebuffers.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use eggos_drivers::apple::dart::{self, Dart, DartMemory, PAGE_BYTES};
 use eggos_drivers::apple::dcp::{
     self, ColorMode, DisplayService, Firmware, Surface, TimingMode, surface_format,
@@ -28,10 +29,13 @@ use eggos_drivers::apple::epic::{EpicError, Link, SharedBuffer};
 use eggos_drivers::apple::mailbox::{self, Mailbox};
 use eggos_drivers::apple::rtkit::{Rtkit, RtkitError, SharedMemory};
 use eggos_drivers::display::Rect;
+use eggos_drivers::edid::Timing;
+use eggos_drivers::gpu::late_output::{FULL_HD_60, LateEngine, LateOutput};
 use eggos_drivers::io::{Mmio, RegisterIo};
 use eggos_drivers::module::abi::{
     self, Device, Driver, Host, Module, Outcome, ProbeCalls, ScanoutPort,
 };
+use eggos_drivers::module::connector;
 use eggos_hal::fdt::{self, Node};
 
 const DISPLAY_SUBSYSTEM: &[u8] = b"apple,display-subsystem";
@@ -50,6 +54,9 @@ const FIRMWARE_VERSION: &[u8] = b"asahi,os-fw-version";
 const IOMMU_CELLS_DEFAULT: u32 = 1;
 const LARGEST_BLOCK: u64 = 4 << 20;
 const MAX_PENDING: usize = 16;
+const STRIDE_ALIGNMENT: u32 = 64;
+const BUILT_IN_PANEL: &[u8] = b"apple,panel";
+const NO_DCP: usize = usize::MAX;
 
 static HOST: AtomicPtr<Host> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -312,12 +319,36 @@ struct Dcp {
     missing: [Vec<Rect>; 2],
     picture: (u32, u32),
     crashed: bool,
+    attached: bool,
+    frame: Option<LateFrame>,
+    mapped: Vec<MappedFrame>,
+}
+
+/// The frames a further screen shows, as the hot-plug side gave them.
+#[derive(Clone, Copy)]
+struct LateFrame {
+    stride: u32,
+    width: u32,
+    height: u32,
+}
+
+/// One such frame, mapped at `address` in the DCP's DART and the display pipe's.
+#[derive(Clone, Copy)]
+struct MappedFrame {
+    physical: u64,
+    address: u64,
+    bytes: u64,
 }
 
 // SAFETY: a DCP's registers, DARTs and memory are its own; the `DCPS` lock serializes every use.
 unsafe impl Send for Dcp {}
 
 static DCPS: SpinLock<Vec<Dcp>> = SpinLock::new(Vec::new());
+
+static PUMPING: AtomicBool = AtomicBool::new(false);
+
+/// Which of [`DCPS`] the first screen is on.
+static FIRST: AtomicUsize = AtomicUsize::new(NO_DCP);
 
 fn with_service<T>(
     dcp: &mut Dcp,
@@ -462,7 +493,7 @@ impl Dcp {
         }
     }
 
-    fn pump(&mut self) {
+    fn pump(&mut self, is_first: bool) {
         if self.crashed {
             return;
         }
@@ -489,6 +520,9 @@ impl Dcp {
         }
         if replug {
             self.check_screen();
+            if is_first {
+                self.follow_first_screen();
+            }
         }
     }
 
@@ -496,32 +530,123 @@ impl Dcp {
         let plugged = with_service(self, SERVICE_TIMEOUT_MS, |service, link| {
             service.hot_plug(link)
         });
-        match plugged {
-            Ok(Some(_)) if self.timing.is_none() => {
+        if let Ok(plugged) = plugged {
+            self.attached = plugged.is_some();
+        }
+    }
+
+    fn follow_first_screen(&mut self) {
+        match (self.attached, self.timing) {
+            (true, None) => {
                 if self.light().is_ok() {
                     let whole = Rect::new(0, 0, self.picture.0, self.picture.1);
                     self.missing = [vec![whole], vec![whole]];
                 }
             }
-            Ok(None) => self.timing = None,
+            (false, Some(_)) => self.timing = None,
             _ => {}
         }
     }
 
-    fn light(&mut self) -> Result<TimingMode, EpicError> {
+    fn read_modes(&mut self) -> Result<TimingMode, EpicError> {
         let (modes, colors) = with_service(self, SERVICE_TIMEOUT_MS, |service, link| {
             service.set_power(link, true)?;
             Ok((service.timing_modes(link)?, service.color_modes(link)?))
         })?;
         let timing = dcp::choose_timing(&modes).ok_or(EpicError::Malformed)?;
-        let color = dcp::choose_color(&colors).ok_or(EpicError::Malformed)?;
+        self.color = Some(dcp::choose_color(&colors).ok_or(EpicError::Malformed)?);
+        self.modes = modes;
+        Ok(timing)
+    }
+
+    fn set_timing(&mut self, timing: TimingMode) -> Result<(), EpicError> {
+        let color = self.color.ok_or(EpicError::Malformed)?;
         with_service(self, SERVICE_TIMEOUT_MS, |service, link| {
             service.set_mode(link, timing, color)
         })?;
-        self.modes = modes;
-        self.color = Some(color);
         self.timing = Some(timing);
+        Ok(())
+    }
+
+    fn light(&mut self) -> Result<TimingMode, EpicError> {
+        let timing = self.read_modes()?;
+        self.set_timing(timing)?;
         Ok(timing)
+    }
+
+    fn device_address(&mut self, frame: u64, bytes: u64) -> Result<u64, &'static str> {
+        let offset = frame % PAGE_BYTES;
+        let physical = frame - offset;
+        let bytes = (offset + bytes).next_multiple_of(PAGE_BYTES);
+        if let Some(mapped) = self.mapped.iter().find(|frame| frame.physical == physical) {
+            return Ok(mapped.address + offset);
+        }
+        let address = self
+            .memory
+            .dart
+            .find_free(FIRST_SHARED_ADDRESS, bytes)
+            .ok_or("no room in the DCP's DART")?;
+        let mapped = self.memory.dart.map(address, physical, bytes).is_ok()
+            && self.display_dart.map(address, physical, bytes).is_ok();
+        self.mapped.push(MappedFrame {
+            physical,
+            address,
+            bytes,
+        });
+        match mapped {
+            true => Ok(address + offset),
+            false => Err("the framebuffer could not be mapped"),
+        }
+    }
+
+    fn show_frame(&mut self, physical: u64) -> Result<(), &'static str> {
+        let frame = self
+            .frame
+            .filter(|_| !self.crashed)
+            .ok_or("the DCP shows no screen")?;
+        let bytes = u64::from(frame.stride) * u64::from(frame.height);
+        let surface = Surface {
+            address: self.device_address(physical, bytes)?,
+            stride: frame.stride,
+            width: frame.width,
+            height: frame.height,
+            format: surface_format::BGRA,
+        };
+        with_service(self, SWAP_TIMEOUT_MS, |service, link| {
+            service.swap(link, &surface)
+        })
+        .map_err(|_| "the DCP did not take the swap")
+    }
+
+    fn light_beside(
+        &mut self,
+        (physical, stride): (u64, u32),
+        (width, height): (u32, u32),
+    ) -> Result<(), &'static str> {
+        let timing = dcp::mode_of_size(&self.modes, width, height)
+            .ok_or("the screen does not take that size")?;
+        self.set_timing(timing)
+            .map_err(|_| "the DCP did not take the mode")?;
+        self.frame = Some(LateFrame {
+            stride,
+            width,
+            height,
+        });
+        self.show_frame(physical)
+    }
+
+    fn darken(&mut self) {
+        self.frame = None;
+        self.timing = None;
+        if !self.crashed {
+            let _ = with_service(self, SERVICE_TIMEOUT_MS, |service, link| {
+                service.set_power(link, false)
+            });
+        }
+        for frame in core::mem::take(&mut self.mapped) {
+            let _ = self.memory.dart.unmap(frame.address, frame.bytes);
+            let _ = self.display_dart.unmap(frame.address, frame.bytes);
+        }
     }
 }
 
@@ -536,7 +661,82 @@ fn remember(missing: &mut Vec<Rect>, rects: &[Rect]) {
     }
 }
 
-/// The picture the kernel draws, which every DCP shows.
+/// The DCP numbered `index`, which a further screen is on.
+fn with_dcp<T>(index: usize, use_it: impl FnOnce(&mut Dcp) -> T) -> Option<T> {
+    DCPS.lock().get_mut(index).map(use_it)
+}
+
+/// A DCP beside the first screen's (#236): lit with a picture and a mode of its own when a
+/// screen is plugged in.
+struct DcpOutput {
+    index: usize,
+}
+
+/// The two frames a lit one swaps between.
+struct DcpFrames {
+    index: usize,
+}
+
+impl LateEngine for DcpFrames {
+    fn flip(&mut self, address: u64) {
+        let _ = with_dcp(self.index, |dcp| dcp.show_frame(address));
+    }
+
+    fn flipped(&mut self) -> bool {
+        true
+    }
+}
+
+impl LateOutput for DcpOutput {
+    fn sink_present(&mut self) -> bool {
+        with_dcp(self.index, |dcp| dcp.attached && !dcp.crashed).unwrap_or(false)
+    }
+
+    fn preferred_timing(
+        &mut self,
+        _keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> Option<Timing> {
+        let mode = with_dcp(self.index, |dcp| dcp.read_modes())?.ok()?;
+        Some(Timing {
+            width: mode.width,
+            height: mode.height,
+            ..FULL_HD_60
+        })
+    }
+
+    fn light(
+        &mut self,
+        timing: &Timing,
+        frame: (u64, u32),
+        _keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> Result<Box<dyn LateEngine>, &'static str> {
+        let lit = with_dcp(self.index, |dcp| {
+            dcp.light_beside(frame, (timing.width, timing.height))
+        })
+        .ok_or("no such DCP")?;
+        if let Err(reason) = lit {
+            self.darken();
+            return Err(reason);
+        }
+        Ok(Box::new(DcpFrames { index: self.index }))
+    }
+
+    fn darken(&mut self) {
+        let _ = with_dcp(self.index, |dcp| dcp.darken());
+    }
+
+    fn below_4_gib(&self) -> bool {
+        false
+    }
+
+    fn stride_alignment(&self) -> u32 {
+        STRIDE_ALIGNMENT
+    }
+}
+
+/// The picture the kernel draws, which the first screen's DCP shows.
 struct Picture {
     frame: Vec<u32>,
     width: u32,
@@ -576,15 +776,15 @@ extern "C" fn port_pixels(_context: usize) -> *mut u32 {
         .map_or(core::ptr::null_mut(), |picture| picture.frame.as_mut_ptr())
 }
 
-fn post_all(given: *const abi::Rect, count: usize) -> i64 {
+fn post(given: *const abi::Rect, count: usize) -> i64 {
     let rects = rects(given, count);
     let picture = PICTURE.lock();
     let Some(picture) = picture.as_ref() else {
         return abi::FLUSH_FAILED;
     };
-    for dcp in DCPS.lock().iter_mut() {
-        dcp.post(&picture.frame, &rects);
-    }
+    with_dcp(FIRST.load(Ordering::Acquire), |first| {
+        first.post(&picture.frame, &rects)
+    });
     count as i64
 }
 
@@ -595,11 +795,11 @@ extern "C" fn port_flush(
     _keep_waiting: extern "C" fn(usize) -> bool,
     _deadline: usize,
 ) -> i64 {
-    post_all(given, count)
+    post(given, count)
 }
 
 extern "C" fn port_start_flush(_context: usize, given: *const abi::Rect, count: usize) -> i64 {
-    post_all(given, count)
+    post(given, count)
 }
 
 extern "C" fn port_finish_flush(_context: usize) -> i64 {
@@ -637,26 +837,12 @@ extern "C" fn port_change_mode(
     _keep_waiting: extern "C" fn(usize) -> bool,
     _deadline: usize,
 ) -> bool {
-    let mut dcps = DCPS.lock();
-    let Some(first) = dcps.first_mut() else {
-        return false;
-    };
-    let (Some(timing), Some(color)) = (dcp::mode_of_size(&first.modes, width, height), first.color)
-    else {
-        return false;
-    };
-    let set = with_service(first, SERVICE_TIMEOUT_MS, |service, link| {
-        service.set_mode(link, timing, color)
+    let resized = with_dcp(FIRST.load(Ordering::Acquire), |first| {
+        dcp::mode_of_size(&first.modes, width, height)
+            .is_some_and(|timing| first.set_timing(timing).is_ok())
+            && first.take_picture_size((width, height)).is_ok()
     });
-    if set.is_err() {
-        return false;
-    }
-    first.timing = Some(timing);
-    let resized = dcps
-        .iter_mut()
-        .all(|dcp| dcp.take_picture_size((width, height)).is_ok());
-    drop(dcps);
-    if !resized {
+    if resized != Some(true) {
         return false;
     }
     *PICTURE.lock() = Some(Picture {
@@ -668,8 +854,10 @@ extern "C" fn port_change_mode(
 }
 
 extern "C" fn port_preferred_mode(_context: usize, width: *mut u32, height: *mut u32) -> bool {
-    let dcps = DCPS.lock();
-    let Some(timing) = dcps.first().and_then(|first| dcp::choose_timing(&first.modes)) else {
+    let timing = with_dcp(FIRST.load(Ordering::Acquire), |first| {
+        dcp::choose_timing(&first.modes)
+    });
+    let Some(timing) = timing.flatten() else {
         return false;
     };
     // SAFETY: the kernel passes writable `u32`s for the answer.
@@ -686,8 +874,9 @@ extern "C" fn pump_thread(_context: usize) {
     };
     loop {
         (host.sleep)(PUMP_INTERVAL_US);
-        for dcp in DCPS.lock().iter_mut() {
-            dcp.pump();
+        let first = FIRST.load(Ordering::Acquire);
+        for (index, dcp) in DCPS.lock().iter_mut().enumerate() {
+            dcp.pump(index == first);
         }
     }
 }
@@ -846,44 +1035,42 @@ fn light(
         missing: [Vec::new(), Vec::new()],
         picture: (0, 0),
         crashed: false,
+        attached: false,
+        frame: None,
+        mapped: Vec::new(),
     };
     let plugged = with_service(&mut dcp, BOOT_TIMEOUT_MS, |service, link| {
         service.set_power(link, true)?;
         service.hot_plug(link)
     })
     .map_err(refused)?;
-    if plugged.is_some() {
-        dcp.light().map_err(refused)?;
+    dcp.attached = plugged.is_some();
+    let built_in =
+        node.is_compatible(b"apple,dcp") && fdt::enabled_compatible(tree, BUILT_IN_PANEL).is_some();
+    let index = DCPS.lock().len();
+    let name = match built_in {
+        true => alloc::string::String::from("Built-in"),
+        false => alloc::format!("External {}", index.max(1)),
+    };
+    if !PUMPING.swap(true, Ordering::AcqRel) {
+        let _ = (host.spawn)(pump_thread, 0);
     }
-    let primary = DCPS.lock().first().map(|first| first.picture);
-    let picture = match (primary, dcp.timing) {
-        (Some(picture), _) => picture,
-        (None, Some(timing)) => (timing.width, timing.height),
-        (None, None) => return Err("no screen is attached"),
-    };
-    let fresh = [
-        dcp.allocate(picture.0, picture.1)?,
-        dcp.allocate(picture.0, picture.1)?,
-    ];
-    dcp.buffers = fresh.into();
-    dcp.picture = picture;
-    let whole = Rect::new(0, 0, picture.0, picture.1);
-    dcp.missing = [vec![whole], vec![whole]];
-    dcp.show(0)?;
-    let first = {
-        let mut dcps = DCPS.lock();
-        dcps.push(dcp);
-        dcps.len() == 1
-    };
-    if !first {
+    if !dcp.attached || FIRST.load(Ordering::Acquire) != NO_DCP {
+        DCPS.lock().push(dcp);
+        let output = Box::new(DcpOutput { index });
+        connector::register(host, calls, (&name, built_in), output);
         return Ok(Outcome::bound());
     }
+    let timing = dcp.light().map_err(refused)?;
+    let picture = (timing.width, timing.height);
+    dcp.take_picture_size(picture)?;
+    DCPS.lock().push(dcp);
+    FIRST.store(index, Ordering::Release);
     *PICTURE.lock() = Some(Picture {
         frame: vec![0; picture.0 as usize * picture.1 as usize],
         width: picture.0,
         height: picture.1,
     });
-    let _ = (host.spawn)(pump_thread, 0);
     let port = ScanoutPort {
         context: 0,
         mode: port_mode,
@@ -902,7 +1089,12 @@ fn light(
         change_mode: port_change_mode,
         preferred_mode: port_preferred_mode,
     };
-    Ok((calls.install_scanout)(calls.context, &port))
+    let outcome = (calls.install_scanout)(calls.context, &port);
+    match outcome.status == Outcome::BOUND {
+        true => (calls.name_screen)(calls.context, &abi::name(&name), built_in),
+        false => FIRST.store(NO_DCP, Ordering::Release),
+    }
+    Ok(outcome)
 }
 
 extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Outcome {

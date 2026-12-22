@@ -1090,10 +1090,19 @@ impl<R: RegisterIo> DisplayEngine<R> {
         Some((edid, sink))
     }
 
+    /// The fastest TMDS character rate its HDMI ports send, in kHz.
+    pub fn hdmi_max_khz(&self) -> u32 {
+        match self.generation {
+            Generation::Display9 => HDMI_1_4_MAX_KHZ,
+            _ => HDMI_2_0_MAX_KHZ,
+        }
+    }
+
     /// Lights pipe `pipe` on HDMI port `port` with `timing`, showing the surface at global-GTT
     /// address `surface`, rows `stride_bytes` long (D466, D787): display 9's ports B to D or
     /// display 11 and 12's combo ports A and B. The colour depth is the deepest `sink` takes
-    /// within its and the source's TMDS limits (8, 10 or 12 bits); the PLL runs at the TMDS
+    /// within its and the source's TMDS limits (8, 10 or 12 bits; a mode past them at 8 bits is
+    /// refused); the PLL runs at the TMDS
     /// character rate, scrambling and the 1/40 clock ratio set in the sink's SCDC and the
     /// transcoder above 340 MHz; the AVI infoframe (and the general control packet for deep
     /// colour) go out in the data islands; then the port's buffer, the pipe and its plane.
@@ -1115,11 +1124,8 @@ impl<R: RegisterIo> DisplayEngine<R> {
         if pipe >= MAX_PIPES - 1 {
             return Err(ModeError::Unsupported);
         }
-        let source_max_khz = match self.generation {
-            Generation::Display9 => HDMI_1_4_MAX_KHZ,
-            _ => HDMI_2_0_MAX_KHZ,
-        };
-        let (bits, tmds_khz) = deep_colour(sink, timing.clock_khz, source_max_khz);
+        let (bits, tmds_khz) = deep_colour(sink, timing.clock_khz, self.hdmi_max_khz())
+            .ok_or(ModeError::Unsupported)?;
         let scrambling = tmds_khz > SCRAMBLING_ABOVE_KHZ;
         match self.generation {
             Generation::Display9 if DISPLAY_9_PORTS.contains(&port) => {

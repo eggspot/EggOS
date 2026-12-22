@@ -57,6 +57,8 @@ const ON_SCREEN_KEYBOARD: usize = 0xc014_7731;
 const ON_SCREEN_KEYBOARD_SET_MODE: u32 = 3;
 const SET_ROTATION: usize = 0x4004_7732;
 const SET_SCREENS: usize = 0x4008_7747;
+const SET_SCREEN_PLACEMENT: usize = 0x4104_7749;
+const PLACEMENT_BYTES: usize = 256;
 const GET_SCREEN_NAMES: usize = 0x8104_7748;
 const SCREEN_NAMES_BYTES: usize = 260;
 const SCREEN_ENTRY: usize = 32;
@@ -403,6 +405,19 @@ impl WindowServer {
         self.ioctl(SET_SCREENS, &mut request)
     }
 
+    /// Gives the screens the places, scales and rotations `display.placement`'s value
+    /// `placement` says, at once (`SET_SCREEN_PLACEMENT`, #236).
+    pub fn set_screen_placement(&self, placement: &str) -> Result<(), Errno> {
+        let mut request = [0u8; 4 + PLACEMENT_BYTES];
+        let text = placement.as_bytes();
+        request
+            .get_mut(4..4 + text.len())
+            .ok_or(Errno::EINVAL)?
+            .copy_from_slice(text);
+        request[..4].copy_from_slice(&(text.len() as u32).to_ne_bytes());
+        self.ioctl(SET_SCREEN_PLACEMENT, &mut request)
+    }
+
     /// The screens, the main one first, and how many there are (`GET_SCREEN_NAMES`, #231).
     pub fn screen_names(&self) -> Result<([ScreenName; MOST_SCREENS], usize), Errno> {
         let mut reply = [0u8; SCREEN_NAMES_BYTES];
@@ -607,7 +622,14 @@ impl Window {
         let answer = unsafe {
             call(
                 number::IOCTL,
-                [self.server.fd, REPORT_ELEMENT, request.as_mut_ptr() as usize, 0, 0, 0],
+                [
+                    self.server.fd,
+                    REPORT_ELEMENT,
+                    request.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                ],
             )
         };
         result(answer).map(|_| ())

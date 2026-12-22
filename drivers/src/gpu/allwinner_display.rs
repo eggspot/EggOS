@@ -12,6 +12,7 @@ use super::allwinner_de2::Mixer;
 use super::allwinner_hdmi_phy::{self, HdmiPhy};
 use super::allwinner_tcon::Tcon;
 use super::dw_hdmi::{self, DwHdmi};
+use super::hdmi_sink;
 use super::late_output::{LateEngine, LateOutput};
 use crate::io::RegisterIo;
 use alloc::boxed::Box;
@@ -41,9 +42,10 @@ impl<R: RegisterIo> AllwinnerHdmi<R> {
         self.phy.power_up(keep_waiting, pause).ok()
     }
 
-    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it:
-    /// no larger than 4096 by 2160, within the PHY's bands and the video PLL's reach. `pause`
-    /// waits the microseconds it is given.
+    /// The timing the screen on HDMI prefers, when one answers, or Full HD when the hardware or
+    /// the screen does not reach that one: no larger than 4096 by 2160, within the PHY's bands,
+    /// the video PLL's reach and the screen's TMDS limit. `pause` waits the microseconds it is
+    /// given.
     pub fn preferred_timing(
         &mut self,
         keep_waiting: &mut dyn FnMut() -> bool,
@@ -52,12 +54,17 @@ impl<R: RegisterIo> AllwinnerHdmi<R> {
         self.prepare(keep_waiting, pause)?;
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
-        let timing = crate::edid::Edid::parse(&block)?.preferred?;
-        let fits = timing.width <= LARGEST_WIDTH
-            && timing.height <= LARGEST_HEIGHT
-            && timing.clock_khz <= allwinner_hdmi_phy::FASTEST_KHZ
-            && allwinner_ccu::video_pll(u64::from(timing.clock_khz) * 1000).is_some();
-        fits.then_some(timing)
+        let preferred = crate::edid::Edid::parse(&block)?.preferred;
+        let sink = hdmi_sink::sink_behind(&block, |extension| {
+            self.hdmi.read_edid(1, extension, keep_waiting).is_ok()
+        });
+        hdmi_sink::mode_for(preferred, |timing| {
+            timing.width <= LARGEST_WIDTH
+                && timing.height <= LARGEST_HEIGHT
+                && timing.clock_khz <= allwinner_hdmi_phy::FASTEST_KHZ
+                && hdmi_sink::sink_takes(&sink, timing.clock_khz)
+                && allwinner_ccu::video_pll(u64::from(timing.clock_khz) * 1000).is_some()
+        })
     }
 
     /// Shows the frame at `address` (rows `stride` bytes apart) on HDMI at `timing` through

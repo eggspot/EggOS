@@ -167,7 +167,10 @@ fn compose(screen: &mut Screen, framebuffer: &mut display::Framebuffer<'_>, dama
         return;
     };
     let pixels = stride * mode.height as usize;
-    if lens_source.as_ref().is_none_or(|source| source.len() != pixels) {
+    if lens_source
+        .as_ref()
+        .is_none_or(|source| source.len() != pixels)
+    {
         let mut fresh = Vec::new();
         if fresh.try_reserve_exact(pixels).is_err() {
             *lens_source = None;
@@ -343,6 +346,16 @@ pub fn screens_changed<P: Platform>(notice: Option<&[u8]>) {
 /// again (#231): refused for a key or value that does not exist, or without memory.
 pub fn set_screens_setting<P: Platform>(key: u32, value: u32) -> Result<(), &'static str> {
     crate::display::set_screens_setting::<P>(key, value)?;
+    screens_changed::<P>(None);
+    Ok(())
+}
+
+/// Gives the screens the places, scales and rotations `placement` says (`display.placement`,
+/// #236) and lays the desktop out across them again; refused without memory.
+pub fn set_screen_placement<P: Platform>(
+    placement: eggos_settings_file::placement::Placement,
+) -> Result<(), &'static str> {
+    crate::display::set_placement::<P>(placement)?;
     screens_changed::<P>(None);
     Ok(())
 }
@@ -643,6 +656,8 @@ pub fn load_saved_settings<P: Platform>() {
             let _ = crate::display::set_screens_setting::<P>(key as u32, index as u32);
         }
     }
+    let placement = eggos_settings_file::placement::Placement::of_file(&file[..length]);
+    let _ = crate::display::set_placement::<P>(placement);
     if let Some(mode) =
         eggos_settings_file::value(&file[..length], eggos_settings_file::KEYBOARD_ON_SCREEN)
             .and_then(|chosen| {
@@ -1804,8 +1819,7 @@ pub fn show<P: Platform>() -> Result<usize, &'static str> {
         Some(Action::PowerOff) => reboot::shut_down::<P>(reboot::Action::PowerOff),
         Some(Action::Restart) => reboot::shut_down::<P>(reboot::Action::Restart),
         Some(
-            action
-            @ (Action::Start(_)
+            action @ (Action::Start(_)
             | Action::Type(_)
             | Action::Uninstall(_)
             | Action::AppDo(..)

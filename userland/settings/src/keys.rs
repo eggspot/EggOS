@@ -8,6 +8,7 @@ use core::fmt::Write;
 use eggos_components::state::UpdatePolicy;
 use eggos_net::status::{InterfaceStatus, State, state_word};
 use eggos_settings_file::clock_sync::Record;
+use eggos_settings_file::placement::{PLACEMENT_CAPACITY, Placement};
 use eggos_settings_file::{
     DeviceInputPreferences, DisplayAccessibility, InputPreferences, KEYBOARD_LAYOUT_SET_CAPACITY,
     KEYBOARD_LAYOUTS, KeyAccessibility, KeyboardLayoutSet, LayoutSetRefusal, MAX_KEYBOARD_LAYOUTS,
@@ -20,7 +21,7 @@ use eggos_toolkit::theme::Theme;
 pub const APPEARANCE_THEME: &str = "appearance.theme";
 
 /// A value as it is printed and shown.
-pub type Value = Text<64>;
+pub type Value = Text<256>;
 
 /// A setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub enum Key {
     DisplayArrangement,
     DisplayMain,
     DisplayOthers,
+    DisplayPlacement,
     DisplayScreens,
     DisplayPointer,
     KeyboardLayout,
@@ -107,7 +109,12 @@ pub enum DeviceField {
 
 impl DeviceField {
     /// Every field, in the order `settings list` prints them.
-    pub const ALL: [Self; 4] = [Self::Buttons, Self::Scrolling, Self::Speed, Self::Acceleration];
+    pub const ALL: [Self; 4] = [
+        Self::Buttons,
+        Self::Scrolling,
+        Self::Speed,
+        Self::Acceleration,
+    ];
 }
 
 /// One change of a pointing device's own preferences (D601): `None` follows the global one.
@@ -158,11 +165,17 @@ impl DeviceChange {
         };
         let follow = || word(None, "", "");
         let fields: [Option<(DeviceField, Value)>; 4] = match self {
-            Self::LeftHanded(value) => {
-                [Some((DeviceField::Buttons, word(value, "left", "right"))), None, None, None]
-            }
+            Self::LeftHanded(value) => [
+                Some((DeviceField::Buttons, word(value, "left", "right"))),
+                None,
+                None,
+                None,
+            ],
             Self::NaturalScrolling(value) => [
-                Some((DeviceField::Scrolling, word(value, "natural", "traditional"))),
+                Some((
+                    DeviceField::Scrolling,
+                    word(value, "natural", "traditional"),
+                )),
                 None,
                 None,
                 None,
@@ -223,6 +236,8 @@ pub enum Change {
     /// One of the several-screens settings (0 `display.arrangement`, 1 `display.main`, 2
     /// `display.others`) as its value's index, applied at once (#231).
     DisplayScreens(u32, usize),
+    /// Each screen's own place, scale and rotation, applied at once (#236).
+    DisplayPlacement(Placement),
     /// The time zone: its index in `eggos_calendar::zone::ZONES` (D194).
     TimeZone(usize),
     /// Whether the clock is set from the network; turning it on syncs at once (D225).
@@ -621,12 +636,17 @@ pub fn present(key: Key, facts: &Facts) -> bool {
 /// The names `shell.profile` takes, as the refusal of another one lists them.
 pub const PROFILE_CHOICES: &str = "windows, macos or linux";
 
+const PLACEMENT_CHOICES: &str = concat!(
+    "auto, or <screen>=<x>,<y>,<scale>,<degrees> for each screen with ; between them, ",
+    "such as HDMI 1=1920,0,1,0 (auto for <x>,<y> or <scale> follows the other settings)"
+);
+
 /// What `time.zone` takes, as the refusal of another value says it.
 pub const ZONE_CHOICES: &str = "an IANA zone such as Europe/Paris or America/New_York, or UTC";
 
 impl Key {
     /// Every setting, in the order `settings list` prints them.
-    pub const ALL: [Self; 67] = [
+    pub const ALL: [Self; 68] = [
         Self::ShellProfile,
         Self::ShellForm,
         Self::ShellFormInUse,
@@ -640,6 +660,7 @@ impl Key {
         Self::DisplayArrangement,
         Self::DisplayMain,
         Self::DisplayOthers,
+        Self::DisplayPlacement,
         Self::DisplayScreens,
         Self::DisplayPointer,
         Self::KeyboardLayout,
@@ -712,6 +733,7 @@ impl Key {
             Self::DisplayArrangement => eggos_settings_file::DISPLAY_ARRANGEMENT,
             Self::DisplayMain => eggos_settings_file::DISPLAY_MAIN,
             Self::DisplayOthers => eggos_settings_file::DISPLAY_OTHERS,
+            Self::DisplayPlacement => eggos_settings_file::placement::DISPLAY_PLACEMENT,
             Self::DisplayScreens => "display.screens",
             Self::DisplayPointer => "display.pointer",
             Self::KeyboardLayout => eggos_settings_file::KEYBOARD_LAYOUT,
@@ -774,15 +796,18 @@ impl Key {
 
     /// The setting named `name`.
     pub fn named(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|key| key.name() == name).or_else(|| {
-            eggos_settings_file::MOUSE_DEVICE_KEYS
-                .iter()
-                .enumerate()
-                .find_map(|(index, names)| {
-                    let field = names.iter().position(|own| *own == name)?;
-                    Some(Self::MouseDevice(index as u8, DeviceField::ALL[field]))
-                })
-        })
+        Self::ALL
+            .into_iter()
+            .find(|key| key.name() == name)
+            .or_else(|| {
+                eggos_settings_file::MOUSE_DEVICE_KEYS
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, names)| {
+                        let field = names.iter().position(|own| *own == name)?;
+                        Some(Self::MouseDevice(index as u8, DeviceField::ALL[field]))
+                    })
+            })
     }
 
     /// The keys `settings list` prints with `facts`: [`Self::ALL`], with after `mouse.devices`
@@ -819,6 +844,7 @@ impl Key {
                 | Self::DisplayArrangement
                 | Self::DisplayMain
                 | Self::DisplayOthers
+                | Self::DisplayPlacement
                 | Self::KeyboardLayout
                 | Self::KeyboardLayouts
                 | Self::KeyboardSwitchKey
@@ -877,6 +903,9 @@ impl Key {
             Self::DisplayMain => write_choices(&mut choices, &eggos_settings_file::DISPLAY_MAINS),
             Self::DisplayOthers => {
                 write_choices(&mut choices, &eggos_settings_file::DISPLAY_OTHERS_SIDES)
+            }
+            Self::DisplayPlacement => {
+                let _ = choices.write_str(PLACEMENT_CHOICES);
             }
             Self::PowerLidAction => write_choices(&mut choices, &eggos_settings_file::LID_ACTIONS),
             Self::UpdatePolicy => {
@@ -1034,6 +1063,10 @@ impl Key {
             Self::DisplayOthers => value.write_str(
                 eggos_settings_file::DISPLAY_OTHERS_SIDES[facts.screen_settings[2].min(3)],
             ),
+            Self::DisplayPlacement => {
+                let mut text = [0u8; PLACEMENT_CAPACITY];
+                value.write_str(facts.placement.write(&mut text).unwrap_or("auto"))
+            }
             Self::DisplayScreens => {
                 let mut written = match facts.screens().is_empty() {
                     true => value.write_str("none"),
@@ -1073,7 +1106,8 @@ impl Key {
             Self::MouseDevice(index, field) => {
                 let own = facts.device_input[index as usize];
                 let global = eggos_settings_file::FOLLOW_GLOBAL;
-                let choice = |value: Option<bool>, on: &'static str, off: &'static str| match value {
+                let choice = |value: Option<bool>, on: &'static str, off: &'static str| match value
+                {
                     None => global,
                     Some(true) => on,
                     Some(false) => off,
@@ -1106,7 +1140,9 @@ impl Key {
                 value.write_str(boolean_name(facts.screen_reader.captions))
             }
             Self::ScreenReaderRate => write!(value, "{}", facts.screen_reader.rate),
-            Self::ScreenReaderEcho => value.write_str(echo_name(facts.screen_reader.echo_characters)),
+            Self::ScreenReaderEcho => {
+                value.write_str(echo_name(facts.screen_reader.echo_characters))
+            }
             Self::Zoom => value.write_str(boolean_name(facts.display.zoom)),
             Self::ZoomLevel => write!(value, "{}", facts.display.zoom_level),
             Self::PointerSize => {
@@ -1137,15 +1173,18 @@ impl Key {
             Self::NetworkMtu => {
                 write_or_none(&mut value, facts.network_adapter.map(|status| status.mtu))
             }
-            Self::NetworkMaxMtu => {
-                write_or_none(&mut value, facts.network_adapter.map(|status| status.max_mtu))
+            Self::NetworkMaxMtu => write_or_none(
+                &mut value,
+                facts.network_adapter.map(|status| status.max_mtu),
+            ),
+            Self::NetworkWakeOnLan => {
+                match facts.network_adapter.map(|status| status.wake_on_lan) {
+                    Some(Some(true)) => value.write_str("on"),
+                    Some(Some(false)) => value.write_str("off"),
+                    Some(None) => value.write_str("not available"),
+                    None => value.write_str(NETWORK_NONE),
+                }
             }
-            Self::NetworkWakeOnLan => match facts.network_adapter.map(|status| status.wake_on_lan) {
-                Some(Some(true)) => value.write_str("on"),
-                Some(Some(false)) => value.write_str("off"),
-                Some(None) => value.write_str("not available"),
-                None => value.write_str(NETWORK_NONE),
-            },
             Self::PowerBattery => match facts.power.batteries().next() {
                 Some(battery) => {
                     let state = match facts.power.is_low() {
@@ -1156,7 +1195,9 @@ impl Key {
                 }
                 None => value.write_str("none"),
             },
-            Self::PowerLine => value.write_str(fact_word(facts.power.line_power, "online", "offline")),
+            Self::PowerLine => {
+                value.write_str(fact_word(facts.power.line_power, "online", "offline"))
+            }
             Self::PowerLid => value.write_str(fact_word(facts.power.lid_open, "open", "closed")),
             Self::PowerTemperature => match facts.power.hottest() {
                 Some(zone) => eggos_device_list::power::write_celsius(&mut value, zone.tenths_c),
@@ -1166,7 +1207,9 @@ impl Key {
                 value.write_str(fact_word(facts.power.docked, "attached", "detached"))
             }
             Self::PowerLidAction => value.write_str(facts.lid_action.name()),
-            Self::UpdatePolicy => value.write_str(facts.update_policy.map_or("", UpdatePolicy::name)),
+            Self::UpdatePolicy => {
+                value.write_str(facts.update_policy.map_or("", UpdatePolicy::name))
+            }
             Self::SystemVersion => value.write_str(facts.version),
             Self::SystemArch => value.write_str(facts.architecture.as_str()),
             Self::SystemCpus => write!(value, "{}", facts.cpus),
@@ -1220,6 +1263,9 @@ impl Key {
                     .map(|index| Change::DisplayScreens(key, index))
                     .ok_or(Refusal::InvalidValue)
             }
+            Self::DisplayPlacement => Placement::parse(value.as_bytes())
+                .map(Change::DisplayPlacement)
+                .ok_or(Refusal::InvalidValue),
             Self::KeyboardSwitchKey => SwitchKey::named(value.as_bytes())
                 .map(Change::KeyboardSwitchKey)
                 .ok_or(Refusal::InvalidValue),
@@ -1286,8 +1332,9 @@ impl Key {
             Self::ScreenReaderCaptions => {
                 boolean(value).map(|on| Change::Reader(ReaderChange::Captions(on)))
             }
-            Self::ScreenReaderRate => number_within(value, 100, 400)
-                .map(|rate| Change::Reader(ReaderChange::Rate(rate))),
+            Self::ScreenReaderRate => {
+                number_within(value, 100, 400).map(|rate| Change::Reader(ReaderChange::Rate(rate)))
+            }
             Self::ScreenReaderEcho => match value {
                 "characters" => Ok(Change::Reader(ReaderChange::EchoCharacters(true))),
                 "none" => Ok(Change::Reader(ReaderChange::EchoCharacters(false))),
@@ -1458,7 +1505,10 @@ mod tests {
             change("mouse.device.1.speed", "11"),
             Err(Refusal::InvalidValue)
         );
-        assert_eq!(change("mouse.device.17.speed", "7"), Err(Refusal::NoSuchSetting));
+        assert_eq!(
+            change("mouse.device.17.speed", "7"),
+            Err(Refusal::NoSuchSetting)
+        );
         assert_eq!(change("mouse.devices", "mouse"), Err(Refusal::ReadOnly));
         assert_eq!(
             Key::MouseDevice(0, DeviceField::Buttons).choices().as_str(),
@@ -1491,7 +1541,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            Key::MouseDevice(2, DeviceField::Speed).value(&facts).as_str(),
+            Key::MouseDevice(2, DeviceField::Speed)
+                .value(&facts)
+                .as_str(),
             "7"
         );
     }
@@ -1519,6 +1571,7 @@ mod tests {
                 ("display.arrangement", "extend".to_owned()),
                 ("display.main", "auto".to_owned()),
                 ("display.others", "right".to_owned()),
+                ("display.placement", "auto".to_owned()),
                 (
                     "display.screens",
                     "Built-in 1280x800 main, HDMI 1 1920x1080".to_owned(),

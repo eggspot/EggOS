@@ -70,8 +70,8 @@ and one line replaces them (section 3), so the pane does not show choices that c
   value, the pointer reaches every screen, and the way back is one choice (`Home` on a focused
   dropdown chooses the default).
 - **`Mirror`** disables `Other screens` (its saved value is kept and comes back with `Extend`).
-  Mirroring is top-left aligned without scaling (#231): a smaller screen shows the main
-  screen's top-left part, a larger one has black past the main screen's size; line 2 says
+  Every mirror shows the whole main picture, as large as it fits with its shape kept, in the
+  middle, with black beside it or above and below when its shape is another (#236); line 2 says
   which (section 3).
 - **A failed save** chooses nothing: the dropdown goes back to the saved option, nothing is
   applied, and line 1 says why in `text`. A save that worked but an apply the server refused
@@ -98,8 +98,9 @@ and one line replaces them (section 3), so the pane does not show choices that c
 | two, extend | `Right of it: HDMI 1 1920 × 1080.` (`Left of it`, `Above it`, `Below it`) |
 | three or more, extend | `Right of it, in a row: HDMI 1 1920 × 1080, DisplayPort 1 2560 × 1440.` |
 | mirror, same size | `HDMI 1 1920 × 1080 shows the same picture.` (several: `HDMI 1 1920 × 1080 and DisplayPort 1 2560 × 1440 show the same picture.`) |
-| mirror, the other smaller | `HDMI 1 1280 × 720 shows the same picture, cut to its size.` |
-| mirror, the other larger | `HDMI 1 1920 × 1080 shows the same picture, with black past 1280 × 800.` |
+| mirror, another size, same shape | `HDMI 1 1920 × 1080 shows the same picture, scaled to its size.` |
+| mirror, another shape | `HDMI 1 1920 × 1080 shows the same picture, with black beside it.` |
+| placed by hand (section 9) | `Placed as drawn: HDMI 1 1920 × 1080.` |
 | saved `built-in` with no built-in screen (or `external` with none) | `Automatic is in force: there is no built-in screen.` (`... no external screen.`) |
 
 The state lines are `text.dim` even right after a choice (the screens already show the result),
@@ -195,7 +196,7 @@ with `screens` [`Built-in` 1280 × 800 main, `HDMI 1` 1920 × 1080], `arrangemen
    (540, 391), the second row, asks for `SetDisplayArrangement(1)` once; after
    `display_screens_saved(Arrangement, Ok(()), Ok(()))` the dropdown shows `Mirror`, `Other
    screens` is disabled with its label `text.dim`, line 2 reads `HDMI 1 1920 × 1080 shows the
-   same picture, with black past 1280 × 800.`; `HDMI 1` 1280 × 720 instead reads `... cut to
+   same picture, with black beside it.`; `HDMI 1` 2560 × 1600 instead reads `... scaled to
    its size.`; choosing `Extend` again enables `Other screens` showing `Right of main` still.
 5. Down on the focused closed `Other screens` from `Right of main` asks for
    `SetDisplayOthers(1)` and line 2 reads `Left of it: HDMI 1 1920 × 1080.`; End asks for 3
@@ -251,5 +252,34 @@ For the backend (#231):
    `ScreensChanged`; windows and the panel moved as section 4 says.
 4. A read-only **`display.screens`** key (`Built-in 1280x800 main, HDMI 1 1920x1080`) for
    `settings get` and scripts, so the CLI tells what the pane's lines tell.
-5. Later: a mirror that scales to the other screen's size, a per-screen scale and rotation,
-   and a drag-to-arrange picture once the toolkit has one.
+
+## 9. The picture: dragging screens into place, and each screen's own scale and rotation (#236)
+
+With several screens the pane has five more widgets under line 2, in the grid and tokens above,
+and everything after them moves down by 220 (`Pointer` at 716, the pane 828 tall):
+
+| # | Widget | Place and size | Text and colour |
+|---|--------|----------------|-----------------|
+| 26 | screens picture, name `Screen positions` | (16, 484), 432x132 | the ground `progress_track` with 4 px corners; a box a screen, drawn to scale with 1 px between neighbours, its name in the middle; `button` with `text`, the chosen one `button_primary` with `icon_dark`; the main screen's box has a 3 px bar along its top, as its panel has |
+| 27 | label | (16, 636) | `Scale of HDMI 1` in `text` |
+| 28 | dropdown | (288, 630), 160x28 | `As the main screen`, `1x`, `2x` |
+| 29 | label | (16, 676) | `Rotation of HDMI 1` in `text` |
+| 30 | dropdown | (288, 670), 160x28 | `Upright`, `90° clockwise`, `Upside down`, `90° counter-clockwise` |
+
+- **Dragging** a box moves it inside the picture; the others stay. Dropped, it goes to the
+  nearest place where it touches another screen and covers none, and lines up with an edge or
+  the middle of that screen when within a twentieth of the main screen's width. One drop is one
+  save and one apply of `display.placement`. Esc before the release puts it back.
+- **Keys**: the arrows choose the next or previous box; Shift and an arrow send the chosen
+  screen to that side of the main one.
+- **`Other screens`** shows `As placed below` while a screen has a place of its own; choosing a
+  side forgets the places and puts the screens in a row again.
+- **The chosen screen** starts as the first beside the main one. The main screen's scale and
+  rotation are the rows at the top of the pane, so 28 and 30 are disabled while its box is
+  chosen. Under `Mirror` the picture and 28 are disabled: the mirror picks its own size.
+- **Agents**: a `list` named `Screen positions` with a `list-item` a screen, valued with its
+  corner `x,y`; `select` chooses it and `set text` with `x,y` moves it.
+- **`display.placement`** is the whole capability for `settings set` and MCP: `auto`, or
+  `<screen>=<x>,<y>,<scale>,<degrees>` for each screen with `;` between them.
+- **Phone**: the picture at (16, 716), the width minus 32; the scale's label at 868 and dropdown
+  at 892, the rotation's at 952 and 976, `Pointer` at cell top 1044.

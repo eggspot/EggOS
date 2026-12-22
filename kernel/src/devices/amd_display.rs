@@ -26,18 +26,28 @@
 //! HDMI, or beyond what the link and the firmware's clocks carry) is shown through the scaler
 //! over the screen's own timing, so every lit output changes size; DMCUB is loaded on DCN 3
 //! only.
+//!
+//! Further screens (#236): every DisplayPort and USB-C connector the video BIOS lists beside the
+//! first screen's is a hot-plug output, lit on a pipe of its own from frames in video memory
+//! after DMCUB's block ([`eggos_drivers::gpu::amd_outputs`]), once DMCUB runs.
 
 use super::{Deadline, Probe, ProbeError};
-use crate::display::{Mode, Rect, Scanout};
+use crate::display::{Mode, Rect, Scanout, ScreenKind};
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use eggos_drivers::edid::Timing;
-use eggos_drivers::gpu::amd_dcn::{self, DisplayEngine, Refusal};
+use eggos_drivers::gpu::amd_atom::{DisplayPath, MOST_PATHS};
+use eggos_drivers::gpu::amd_dcn::{self, DisplayEngine, LitOutput, Refusal};
 use eggos_drivers::gpu::amd_discovery::{dmcub_file_name, dmcub_firmware};
 use eggos_drivers::gpu::amd_dmcub::{self, Dmcub, Mailbox};
 use eggos_drivers::gpu::amd_dmub_command::{self, Transmitter};
 use eggos_drivers::gpu::amd_dp::{self, AuxChannel, Wait};
+use eggos_drivers::gpu::amd_outputs::{Board, FirmwareLink, FramePool, SharedFirmware};
+use eggos_drivers::gpu::amd_pipe::Segments;
+use eggos_drivers::gpu::shared::Shared;
 use eggos_drivers::io::Mmio;
 use eggos_hal::PhysicalRange;
 use eggos_hal::handoff::pixel_format;
@@ -90,10 +100,9 @@ impl Wait for PolledWait {
 }
 
 struct AmdDisplay {
-    engine: DisplayEngine<Mmio>,
-    dmcub: Dmcub<Mmio>,
+    engine: DisplayEngine<Arc<Mmio>>,
+    firmware: Arc<SharedFirmware<Arc<Mmio>, SharedMailbox>>,
     dmcub_block: Surface,
-    mailbox: Option<SharedMailbox>,
     preferred: Option<Timing>,
     mode: Mode,
     stride: usize,
@@ -168,14 +177,25 @@ impl AmdDisplay {
         let Some(output) = self.engine.output() else {
             return;
         };
-        let Some(mailbox) = self.mailbox.as_mut() else {
-            return;
-        };
+        let firmware = Arc::clone(&self.firmware);
+        firmware.with(|FirmwareLink { dmcub, mailbox }| {
+            if let Some(mailbox) = mailbox {
+                self.read_lit_sink(output, dmcub, mailbox);
+            }
+        });
+    }
+
+    fn read_lit_sink(
+        &mut self,
+        output: LitOutput,
+        dmcub: &Dmcub<Arc<Mmio>>,
+        mailbox: &mut SharedMailbox,
+    ) {
         let mut wait = PolledWait {
             polls_left: DMCUB_POLLS,
         };
         let mut aux = AuxChannel {
-            dmcub: &self.dmcub,
+            dmcub,
             mailbox,
             instance: output.back_end as u8,
             wait: &mut wait,
@@ -200,8 +220,8 @@ impl AmdDisplay {
             self.preferred = edid.preferred;
         }
         let mut status = [0u8; LINK_STATUS_BYTES];
-        let trained = aux.read_dpcd(LANE_STATUS, &mut status).is_ok()
-            && link_holds(&status, output.lanes);
+        let trained =
+            aux.read_dpcd(LANE_STATUS, &mut status).is_ok() && link_holds(&status, output.lanes);
         if trained {
             return;
         }
@@ -294,24 +314,27 @@ impl Scanout for AmdDisplay {
         memory[data_at..data_at + data_bytes]
             .copy_from_slice(&bytes[data_start..data_start + data_bytes]);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let mut left = DMCUB_POLLS;
-        self.dmcub
-            .start(self.dmcub_block.address, &layout, &mut || {
-                left = left.saturating_sub(1);
-                left > 0
-            })
-            .map_err(amd_dmcub::DmcubError::description)?;
         let mut mailbox = SharedMailbox {
             base: self.dmcub_block.pixels + layout.mailbox.0 as usize,
         };
-        let mut left = DMCUB_POLLS;
-        self.dmcub
-            .send(&mut mailbox, &amd_dmub_command::outbox1_enable(), &mut || {
-                left = left.saturating_sub(1);
-                left > 0
+        let address = self.dmcub_block.address;
+        self.firmware
+            .with(|link| {
+                let mut wait = PolledWait {
+                    polls_left: DMCUB_POLLS,
+                };
+                link.dmcub
+                    .start(address, &layout, &mut || wait.keep_waiting())?;
+                let mut wait = PolledWait {
+                    polls_left: DMCUB_POLLS,
+                };
+                let enable = amd_dmub_command::outbox1_enable();
+                link.dmcub
+                    .send(&mut mailbox, &enable, &mut || wait.keep_waiting())?;
+                link.mailbox = Some(mailbox);
+                Ok(())
             })
             .map_err(amd_dmcub::DmcubError::description)?;
-        self.mailbox = Some(mailbox);
         self.bring_up_link();
         Ok(())
     }
@@ -448,14 +471,15 @@ pub fn start_firmware<P: eggos_hal::Platform>() -> bool {
     .is_ok()
 }
 
-/// Takes the pipe the firmware lit on the AMD GPU whose display block (DCN `version`, segments 2
-/// and 1 at `segment_bases` dwords) is behind the register BAR `registers`, when the firmware's
+/// Takes the pipe the firmware lit on the AMD GPU whose display block (DCN `version`, its
+/// register segments at `segments`, its connectors `paths`) is behind the register BAR `registers`, when the firmware's
 /// framebuffer lies in its video memory aperture `aperture` with room after it for a second
 /// surface and the cursor; installs it as the display. Why not, otherwise.
 pub fn take(
     probe: &mut dyn Probe,
     version: (u8, u8, u8),
-    segment_bases: (u32, u32),
+    segments: Segments,
+    paths: &[Option<DisplayPath>; MOST_PATHS],
     registers: PhysicalRange,
     aperture: PhysicalRange,
 ) -> Result<String, ProbeError> {
@@ -482,19 +506,19 @@ pub fn take(
             "no room in the aperture after the firmware's framebuffer",
         ));
     }
+    let pool = end.next_multiple_of(amd_dcn::SURFACE_ALIGNMENT);
+    let room = aperture.end.saturating_sub(framebuffer.address + pool);
+    let mapped_bytes = pool + FramePool::bytes_of(room);
     let length = usize::try_from(registers.len())
         .map_err(|_| ProbeError::Refused("the register block is too large"))?;
     let base = probe.map_window(registers)?;
     // SAFETY: `map_window` mapped the register BAR, `length` bytes, as device memory for good,
     // and only this driver uses the display block's registers.
-    let regs = unsafe { Mmio::new(base, length) };
-    // SAFETY: as above; the microcontroller's registers are the display block's too.
-    let dmcub_regs = unsafe { Mmio::new(base, length) };
-    let (segment_base, _) = segment_bases;
+    let regs = Arc::new(unsafe { Mmio::new(base, length) });
     let (engine, lit) = DisplayEngine::take(
-        regs,
+        Arc::clone(&regs),
         version,
-        segment_bases,
+        (segments.pipes, segments.clocks),
         (framebuffer.width, framebuffer.height),
     )
     .map_err(|refusal| ProbeError::Refused(refusal.description()))?;
@@ -503,12 +527,30 @@ pub fn take(
             "the pipe's pitch is not the framebuffer's",
         ));
     }
-    let surfaces = PhysicalRange::from_start_length(framebuffer.address, end);
+    let surfaces = PhysicalRange::from_start_length(framebuffer.address, mapped_bytes);
     let mapped = probe.map_write_combining(surfaces)?;
     let surface = |offset: u64| Surface {
         pixels: mapped + offset as usize,
         address: lit.address + offset,
     };
+    let (first_back_end, firmware_pixel_hz) = engine.output().map_or((None, 0), |output| {
+        (Some(output.back_end), output.link_pixel_hz)
+    });
+    let firmware = Arc::new(Shared::new(FirmwareLink {
+        dmcub: Dmcub::new(Arc::clone(&regs), segments.pipes),
+        mailbox: None::<SharedMailbox>,
+    }));
+    let frames = surface(pool);
+    let board = Board {
+        version,
+        segments,
+        paths,
+        first_back_end,
+        firmware_pixel_hz,
+        firmware: Arc::clone(&firmware),
+        frames: Arc::new(FramePool::new(room, frames.address, frames.pixels)),
+    };
+    let ((name, built_in), outputs) = board.outputs(&regs);
     let mode = Mode::new(framebuffer.width, framebuffer.height);
     let mut frame = Vec::new();
     frame
@@ -532,11 +574,14 @@ pub fn take(
             output.link_pixel_hz / 1000
         ));
     }
+    for (free, _) in &outputs {
+        sinks.push_str(free);
+        sinks.push_str(": lit when a screen is plugged in\n");
+    }
     let scanout = AmdDisplay {
         engine,
-        dmcub: Dmcub::new(dmcub_regs, segment_base),
+        firmware,
         dmcub_block: surface(dmcub),
-        mailbox: None,
         preferred: None,
         mode,
         stride: stride as usize,
@@ -551,9 +596,22 @@ pub fn take(
     };
     crate::display::install(scanout)
         .map_err(|_| ProbeError::Refused("a display is already in use"))?;
-    if amd_dcn::Generation::of(version) == Some(amd_dcn::Generation::Dcn3) {
-        let packed =
-            u32::from(version.0) << 16 | u32::from(version.1) << 8 | u32::from(version.2);
+    let kind = match built_in {
+        true => ScreenKind::BuiltIn,
+        false => ScreenKind::External,
+    };
+    crate::display::name_main_screen(&name, kind);
+    for (name, output) in outputs {
+        let connector = crate::display::late::LateConnector::new(
+            &name,
+            ScreenKind::External,
+            Box::new(output),
+            probe.deadline(0),
+        );
+        crate::display::hot_plug::register(Box::new(connector), None);
+    }
+    if amd_dcn::Generation::of(version).is_some_and(amd_dcn::Generation::runs_firmware) {
+        let packed = u32::from(version.0) << 16 | u32::from(version.1) << 8 | u32::from(version.2);
         FIRMWARE_VERSION.store(packed, core::sync::atomic::Ordering::Release);
     }
     Ok(sinks)

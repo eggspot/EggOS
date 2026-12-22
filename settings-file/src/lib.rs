@@ -10,6 +10,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod clock_sync;
+pub mod placement;
 pub mod policy;
 
 /// Where the file is: under `/home`, so on the persistent disk when one is attached (D131), in
@@ -214,7 +215,10 @@ pub enum LidAction {
 impl LidAction {
     /// The action named `name`, as [`LID_ACTIONS`] spells it.
     pub fn named(name: &[u8]) -> Option<Self> {
-        match LID_ACTIONS.iter().position(|action| action.as_bytes() == name)? {
+        match LID_ACTIONS
+            .iter()
+            .position(|action| action.as_bytes() == name)?
+        {
             0 => Some(Self::Sleep),
             1 => Some(Self::Nothing),
             _ => Some(Self::Off),
@@ -1638,11 +1642,17 @@ accessibility.high_contrast=true
     #[test]
     fn sound_settings_fall_back_to_their_defaults() {
         let defaults = sound_settings(b"eggos-settings 1\n");
-        assert_eq!((defaults.volume, defaults.mute, defaults.output), (50, false, &b"auto"[..]));
+        assert_eq!(
+            (defaults.volume, defaults.mute, defaults.output),
+            (50, false, &b"auto"[..])
+        );
         let file = b"eggos-settings 1\nsound.volume=35\nsound.mute=true\nsound.output=hda0-out\n\
                      sound.input_volume=101\n";
         let read = sound_settings(file);
-        assert_eq!((read.volume, read.mute, read.output), (35, true, &b"hda0-out"[..]));
+        assert_eq!(
+            (read.volume, read.mute, read.output),
+            (35, true, &b"hda0-out"[..])
+        );
         assert_eq!(read.input_volume, 50);
     }
 }

@@ -17,9 +17,9 @@ use crate::facts::Facts;
 use crate::input_panes::{self, DisplayPane, InputPanes};
 use crate::keys::{DeviceChange, DisplayChange, InputChange, KeysChange, ReaderChange};
 use crate::mouse_devices::MouseDevices;
-use crate::power_pane::{POWER_PANE_HEIGHT, PowerPane};
 use crate::network_pane::NetworkPane;
 use crate::network_view::NetworkRead;
+use crate::power_pane::{POWER_PANE_HEIGHT, PowerPane};
 use crate::storage_pane::{Reply, StoragePane};
 use crate::wifi_section::{self, WifiSection};
 use crate::windows_pane::{self, WindowsPane};
@@ -56,7 +56,7 @@ pub const DEFAULT_SIZE: (u32, u32) = (640, 440);
 /// The smallest content the user may resize it to: the three cards must fit the pane.
 pub const MINIMUM_SIZE: (u32, u32) = (640, 360);
 /// The most widgets the window holds.
-pub const CAPACITY: usize = 291
+pub const CAPACITY: usize = 296
     + BANNER_WIDGETS
     + crate::management_pane::WIDGETS
     + windows_pane::WIDGETS
@@ -723,6 +723,9 @@ pub enum Request {
     /// `display.main`, 2 `display.others`) as its value numbered `.1`, then say how both went
     /// ([`SettingsWindow::display_screens_saved`], #231).
     SetDisplayScreens(u32, usize),
+    /// Save, then apply, this as `display.placement`, then say how both went
+    /// ([`SettingsWindow::screen_placement_saved`], #236).
+    SetScreenPlacement(eggos_settings_file::placement::Placement),
     /// Save this mouse or key preference, then apply it, then say how both went
     /// ([`SettingsWindow::input_changed`]) (D195).
     ChangeInput(InputChange),
@@ -1094,12 +1097,17 @@ fn banner_panes(file: &crate::managed::PolicyFile) -> u32 {
     let mut panes = 0u32;
     for (key, _) in file.locks() {
         let shown = crate::management_pane::pane_of(key);
-        if let Some(pane) = PANES.iter().position(|name| *name == shown && !shown.is_empty()) {
+        if let Some(pane) = PANES
+            .iter()
+            .position(|name| *name == shown && !shown.is_empty())
+        {
             panes |= 1 << pane;
         }
     }
     let agents = eggos_settings_file::policy::agent_ceiling(text).is_some()
-        || eggos_settings_file::policy::denied_tools(text).next().is_some();
+        || eggos_settings_file::policy::denied_tools(text)
+            .next()
+            .is_some();
     if agents {
         panes |= 1 << AGENTS;
     }
@@ -1318,7 +1326,12 @@ impl SettingsWindow {
         );
         let banner_name = build.add(
             Some(banner),
-            Place::at(BANNER_NAME.0, BANNER_NAME.1, Length::Content, Length::Content),
+            Place::at(
+                BANNER_NAME.0,
+                BANNER_NAME.1,
+                Length::Content,
+                Length::Content,
+            ),
             Kind::label("", Token::Text),
         );
         let banner_contact = build.add(
@@ -1949,6 +1962,24 @@ impl SettingsWindow {
             && let Some(setting) = self.facts.screen_settings.get_mut(key as usize)
         {
             *setting = index;
+            if key == crate::input_panes::OTHERS_KEY {
+                self.facts.placement = self.facts.placement.without_places();
+            }
+        }
+        self.display
+            .screens_saved(&mut self.tree, &self.facts, saved, applied);
+    }
+
+    /// How setting the screens' own places, scales and rotations went
+    /// ([`Request::SetScreenPlacement`]): saved, then applied (#236).
+    pub fn screen_placement_saved(
+        &mut self,
+        placement: eggos_settings_file::placement::Placement,
+        saved: Result<(), Errno>,
+        applied: Result<(), Errno>,
+    ) {
+        if saved.is_ok() {
+            self.facts.placement = placement;
         }
         self.display
             .screens_saved(&mut self.tree, &self.facts, saved, applied);
@@ -1963,9 +1994,11 @@ impl SettingsWindow {
             usize,
         ),
         settings: [usize; 3],
+        placement: eggos_settings_file::placement::Placement,
     ) {
         (self.facts.screens, self.facts.screen_count) = screens;
         self.facts.screen_settings = settings;
+        self.facts.placement = placement;
         self.display.screens_changed(&mut self.tree, &self.facts);
         let height = self.display.height(&self.facts);
         self.tree.set_place(
@@ -2018,7 +2051,10 @@ impl SettingsWindow {
         saved: Result<(), Errno>,
         applied: Result<(), Errno>,
     ) {
-        if let Some(own) = self.facts.device_input.get_mut(usize::from(device).wrapping_sub(1))
+        if let Some(own) = self
+            .facts
+            .device_input
+            .get_mut(usize::from(device).wrapping_sub(1))
             && saved.is_ok()
         {
             *own = change.applied_to(*own);
@@ -2118,13 +2154,18 @@ impl SettingsWindow {
     /// component is installed, and the pane's facts; a pane closing under it opens Components.
     pub fn show_policy(&mut self, file: crate::managed::PolicyFile) -> Option<Request> {
         self.management = file != crate::managed::PolicyFile::NotInstalled;
-        self.management_pane.show(&mut self.tree, &file, &self.facts);
+        self.management_pane
+            .show(&mut self.tree, &file, &self.facts);
         self.banner_panes = banner_panes(&file);
         self.lock_controls(&file);
         let frame = self.frame;
         let name = alloc::format!("Managed by {}", file.manager());
         self.tree.set_text(frame.banner_name, &name);
-        let owner = if file.text().is_some() { name.as_str() } else { "" };
+        let owner = if file.text().is_some() {
+            name.as_str()
+        } else {
+            ""
+        };
         self.tree.set_lock_owner(owner);
         let contact = file
             .text()
@@ -2287,7 +2328,11 @@ impl SettingsWindow {
             ),
         );
         let management = self.management_pane.reflow(&mut self.tree, content);
-        let management = if content.is_some() { management } else { PANE_HEIGHT };
+        let management = if content.is_some() {
+            management
+        } else {
+            PANE_HEIGHT
+        };
         self.set_pane_height(MANAGEMENT, management);
         let storage = self.storage.reflow(&mut self.tree, content);
         self.tree.set_place(
@@ -2367,7 +2412,10 @@ impl SettingsWindow {
         if saved.is_ok() {
             self.facts.lid_action = action;
         }
-        if let Some(height) = self.power.changed(&mut self.tree, &self.facts, saved, applied) {
+        if let Some(height) = self
+            .power
+            .changed(&mut self.tree, &self.facts, saved, applied)
+        {
             self.set_pane_height(POWER, height);
         }
     }
@@ -2572,11 +2620,7 @@ impl SettingsWindow {
         let Some(banner) = self.tree.rect(frame.banner) else {
             return true;
         };
-        let width = |id| {
-            self.tree
-                .text_of(id)
-                .map_or(0, eggos_toolkit::text::width)
-        };
+        let width = |id| self.tree.text_of(id).map_or(0, eggos_toolkit::text::width);
         let name_end = name_x + width(frame.banner_name);
         let contact_start = banner.width - BANNER_CONTACT_END - width(frame.banner_contact);
         contact_start - name_end >= BANNER_CONTACT_GAP
@@ -3554,6 +3598,12 @@ impl SettingsWindow {
         {
             return request;
         }
+        if let Some(request) =
+            self.display
+                .respond_to_picture(&mut self.tree, response, &self.facts)
+        {
+            return request;
+        }
         if let input_panes::Reply::Done(request) = self.display.respond(response, &self.facts) {
             return request;
         }
@@ -3788,7 +3838,10 @@ mod tests {
         let _ = window.show_policy(file);
         assert_eq!(window.pane(), APPEARANCE);
         assert!(window.banner_shown());
-        assert_eq!(window.tree.text_of(window.frame.banner_name), Some("Managed by Contoso IT"));
+        assert_eq!(
+            window.tree.text_of(window.frame.banner_name),
+            Some("Managed by Contoso IT")
+        );
         let scroll = window.tree.rect(window.frame.scroll).unwrap();
         let area = window.tree.rect(window.frame.pane_area).unwrap();
         assert_eq!(scroll.y - area.y, BANNER_HEIGHT);
@@ -4574,8 +4627,14 @@ mod reflow_tests {
         assert_eq!((name.x - banner.x, name.y - banner.y), (48, 16));
         assert!(!window.widgets().is_shown(frame.banner_contact));
         let _ = window.open_pane(MANAGEMENT);
-        let pane = window.widgets().rect(window.widgets.panes[MANAGEMENT]).unwrap();
-        let table = window.widgets().rect(window.management_pane().table()).unwrap();
+        let pane = window
+            .widgets()
+            .rect(window.widgets.panes[MANAGEMENT])
+            .unwrap();
+        let table = window
+            .widgets()
+            .rect(window.management_pane().table())
+            .unwrap();
         assert_eq!(table.width, pane.width - 32);
     }
 

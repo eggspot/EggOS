@@ -56,6 +56,9 @@ pub const EVERY_DEVICE: u32 = u32::MAX;
 /// The most screens `GET_SCREENS` lists.
 pub const MAX_SCREENS: usize = 8;
 
+/// The most bytes of `display.placement`'s value `SET_SCREEN_PLACEMENT` takes (#236).
+pub const PLACEMENT_BYTES: usize = 256;
+
 /// `GET_SCREEN_NAMES`' reply (#231): the count, then for each screen its id, its flags
 /// ([`screen_flags`]), its device's width and height and its name, NUL-padded.
 pub mod screen_names_reply {
@@ -150,6 +153,7 @@ pub mod size {
     pub const ON_SCREEN_KEYBOARD: usize = 20;
     pub const SET_ROTATION: usize = 4;
     pub const SET_SCREENS: usize = 8;
+    pub const SET_SCREEN_PLACEMENT: usize = 4 + super::PLACEMENT_BYTES;
     pub const SET_TRAY_ICON: usize = super::set_tray_icon_request::PIXELS + 8;
     pub const SET_LAYERED: usize = 16;
     pub const SHOW_SHELL_MENU: usize = 16;
@@ -240,6 +244,7 @@ pub mod request {
     pub const SET_SOUND: u32 = encode(WRITE, 70, size::SET_SOUND);
     pub const SET_SCREENS: u32 = encode(WRITE, 71, size::SET_SCREENS);
     pub const GET_SCREEN_NAMES: u32 = encode(READ, 72, size::GET_SCREEN_NAMES);
+    pub const SET_SCREEN_PLACEMENT: u32 = encode(WRITE, 73, size::SET_SCREEN_PLACEMENT);
 }
 
 /// `ON_SCREEN_KEYBOARD`'s word, what `wm keyboard` asks (D314), and its reply: whether the
@@ -782,7 +787,9 @@ pub enum Request {
     /// Opens the screenshot region picker.
     PickRegion,
     /// What closing the lid does from now on (D599): 0 sleep, 1 nothing, 2 power off.
-    SetLidAction { action: u32 },
+    SetLidAction {
+        action: u32,
+    },
     /// The app's focused element for the screen reader and zoom (D603): window `window`;
     /// `kind` 0 the focus moved, 1 its value or state changed, 2 `character` was typed into
     /// it; its place `index` of `count` among the siblings that share its role (0 when none);
@@ -801,10 +808,18 @@ pub enum Request {
     },
     /// The screen reader's utterances after serial `since`, as records into `length` bytes at
     /// `buffer` (D603); answers the bytes written, the records and the last serial.
-    ReadReaderLog { since: u32, buffer: u64, length: u64 },
+    ReadReaderLog {
+        since: u32,
+        buffer: u64,
+        length: u64,
+    },
     /// An utterance of `length` bytes of UTF-8 at `buffer`, queued after what is said when
     /// `queue` is 1 (D603).
-    Say { buffer: u64, length: u32, queue: u32 },
+    Say {
+        buffer: u64,
+        length: u32,
+        queue: u32,
+    },
     /// The screen reader's settings (D603: on, captions, words a minute, 1 to echo characters)
     /// and how the screen is magnified and the pointer sized (D602: zoom on, its level, the
     /// pointer's size in halves).
@@ -870,6 +885,10 @@ pub enum Request {
     SetScreens {
         key: u32,
         value: u32,
+    },
+    /// `display.placement` set, applied at once (#236): its value's length, the text after it.
+    SetScreenPlacement {
+        length: u32,
     },
     /// How `window`'s content blends over what is under it (D358): with
     /// [`layered_flags::ALPHA`] at `alpha` (0 to 255), with [`layered_flags::COLOUR_KEY`]
@@ -1156,6 +1175,7 @@ impl Request {
             request::ON_SCREEN_KEYBOARD => size::ON_SCREEN_KEYBOARD,
             request::SET_ROTATION => size::SET_ROTATION,
             request::SET_SCREENS => size::SET_SCREENS,
+            request::SET_SCREEN_PLACEMENT => size::SET_SCREEN_PLACEMENT,
             request::SET_TRAY_ICON => size::SET_TRAY_ICON,
             request::SET_LAYERED => size::SET_LAYERED,
             request::SHOW_SHELL_MENU => size::SHOW_SHELL_MENU,
@@ -1490,6 +1510,7 @@ impl Request {
                 offset: double_word(bytes, 16),
             },
             request::GET_SCREENS => Self::GetScreens,
+            request::SET_SCREEN_PLACEMENT => Self::SetScreenPlacement { length: at(0) },
             request::GET_SCREEN_NAMES => Self::GetScreenNames,
             request::CAPTURE_SCREEN => Self::CaptureScreen {
                 x: at(0),

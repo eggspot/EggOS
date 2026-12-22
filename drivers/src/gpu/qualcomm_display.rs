@@ -3,8 +3,9 @@
 //! its DDC for the preferred timing; then the transmitter's timing, the PHY's PLL at the pixel
 //! clock, the pixel clock taken from that PLL, the MDP5's pipes, mixers and HDMI interface at
 //! the timing (split across two mixers when one does not reach), and the transmitter switched
-//! on in DVI mode. An MDP5's DSI host 0 lights the ADV7533 HDMI bridge of the DragonBoard 410c
-//! and 820c (#224, #229; HDMI mode with an AVI InfoFrame for an HDMI sink) or a video-mode
+//! on in DVI mode, or above 340 MHz in HDMI mode with its scrambler on once the screen took
+//! scrambling over SCDC (#237). An MDP5's DSI host 0 lights the ADV7533 HDMI bridge of the
+//! DragonBoard 410c and 820c (#224, #229; HDMI mode with an AVI InfoFrame for an HDMI sink) or a video-mode
 //! panel (its mode, power-on steps and control lines), through the MSM8916's 28 nm PHY or the
 //! MSM8996's 14 nm PHY. The MSM8974 lights its DSI outputs through its 28 nm high-performance
 //! PHY and multimedia clocks; a command-mode panel takes its frames from the MDP5's control
@@ -14,7 +15,7 @@
 
 use super::adv7533::{self, Adv7533};
 use super::hdmi_sink;
-use super::late_output::{FULL_HD_60, LateEngine, LateOutput};
+use super::late_output::{LateEngine, LateOutput};
 use super::mipi_dsi::Step;
 use super::qualcomm_dsi::{self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
 use super::qualcomm_dsi_output::PanelLine;
@@ -32,7 +33,7 @@ use alloc::sync::Arc;
 
 const LARGEST_WIDTH: u32 = 5120;
 const LARGEST_HEIGHT: u32 = 4096;
-const FASTEST_WITHOUT_SCRAMBLING_KHZ: u32 = 340_000;
+const HDMI_FASTEST_KHZ: u32 = 594_000;
 
 /// The pieces HDMI needs: the transmitter, its PHY and the multimedia clocks.
 #[derive(Debug)]
@@ -43,10 +44,19 @@ pub struct Msm8996Hdmi<R: RegisterIo> {
 }
 
 impl<R: RegisterIo> Msm8996Hdmi<R> {
-    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it
-    /// without HDMI 2.0 scrambling: up to 340 MHz, 5120 by 4096.
+    /// The timing the screen on HDMI prefers, when one answers, or Full HD when the hardware or
+    /// the screen does not reach that one: up to 5120 by 4096 and 594 MHz, above 340 MHz only
+    /// for a screen that offers SCDC.
     pub fn preferred_timing(
         &self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<crate::edid::Timing> {
+        self.timing_within(LARGEST_WIDTH, keep_waiting)
+    }
+
+    fn timing_within(
+        &self,
+        widest: u32,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Option<crate::edid::Timing> {
         if !self.mmcc.ungate_hdmi(keep_waiting) {
@@ -54,12 +64,17 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
         }
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
-        let timing = crate::edid::Edid::parse(&block)?.preferred?;
-        let fits = timing.width <= LARGEST_WIDTH
-            && timing.height <= LARGEST_HEIGHT
-            && timing.clock_khz <= FASTEST_WITHOUT_SCRAMBLING_KHZ
-            && qualcomm_hdmi_phy::pll_setting(u64::from(timing.clock_khz) * 1000).is_some();
-        fits.then_some(timing)
+        let preferred = crate::edid::Edid::parse(&block)?.preferred;
+        let sink = hdmi_sink::sink_behind(&block, |extension| {
+            self.hdmi.read_edid(1, extension, keep_waiting).is_ok()
+        });
+        hdmi_sink::mode_for(preferred, |timing| {
+            timing.width <= widest
+                && timing.height <= LARGEST_HEIGHT
+                && timing.clock_khz <= HDMI_FASTEST_KHZ
+                && hdmi_sink::sink_takes(&sink, timing.clock_khz)
+                && qualcomm_hdmi_phy::pll_setting(u64::from(timing.clock_khz) * 1000).is_some()
+        })
     }
 
     /// Shows the frame at `address` (below 4 GiB, rows `stride` bytes apart) on HDMI at
@@ -98,7 +113,19 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
             false => mdp.set_mode(HDMI_INTERFACE, timing, address, stride),
         };
         let scanout = scanout.ok_or("the MDP5 does not reach the mode")?;
-        self.hdmi.enable_dvi();
+        if !hdmi_sink::needs_scrambling(timing.clock_khz) {
+            self.hdmi.enable_dvi();
+            return Ok(scanout);
+        }
+        let mut write = |register: u8, value: u8| {
+            self.hdmi
+                .write_scdc(register, value, &mut *keep_waiting)
+                .is_ok()
+        };
+        if !hdmi_sink::start_sink_scrambling(&mut write) {
+            return Err("the HDMI screen did not take scrambling over SCDC");
+        }
+        self.hdmi.enable_scrambled();
         Ok(scanout)
     }
 }
@@ -150,11 +177,7 @@ impl<R: RegisterIo + Send + Sync + 'static> LateOutput for LateMsm8996Hdmi<R> {
         _pause: &mut dyn FnMut(u32),
     ) -> Option<crate::edid::Timing> {
         let widest = Mdp5::new(&*self.mdp)?.mixer_width();
-        let timing = self.hdmi.preferred_timing(keep_waiting)?;
-        Some(match timing.width <= widest {
-            true => timing,
-            false => FULL_HD_60,
-        })
+        self.hdmi.timing_within(widest, keep_waiting)
     }
 
     fn light(
@@ -335,15 +358,14 @@ impl<R: RegisterIo> Mdp5Dsi<R> {
                 bridge.power_up(keep_waiting).ok()?;
                 let mut block = [0u8; crate::edid::BLOCK_BYTES];
                 bridge.read_edid(0, &mut block, keep_waiting).ok()?;
-                let timing = crate::edid::Edid::parse(&block)?.preferred?;
-                let mut extension = [0u8; crate::edid::BLOCK_BYTES];
-                let hdmi = hdmi_sink::extension_count(&block) > 0
-                    && bridge.read_edid(1, &mut extension, keep_waiting).is_ok()
-                    && hdmi_sink::hdmi_sink(&extension).hdmi;
-                if timing.clock_khz > adv7533::FASTEST_KHZ {
-                    return None;
-                }
-                (timing, hdmi)
+                let preferred = crate::edid::Edid::parse(&block)?.preferred;
+                let sink = hdmi_sink::sink_behind(&block, |extension| {
+                    bridge.read_edid(1, extension, keep_waiting).is_ok()
+                });
+                let timing = hdmi_sink::mode_for(preferred, |timing| {
+                    timing.clock_khz <= adv7533::FASTEST_KHZ
+                })?;
+                (timing, sink.hdmi)
             }
             DsiSink::Panel { timing, .. } => (*timing, false),
         };

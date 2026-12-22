@@ -15,10 +15,11 @@ use eggos_drivers::gpu::amd_atom::AtomBios;
 use eggos_drivers::gpu::amd_atom_interpreter::Interpreter;
 use eggos_drivers::gpu::amd_dcn;
 use eggos_drivers::gpu::amd_discovery::{OFFSET_FROM_TOP, display_block, dmcub_file_name};
+use eggos_drivers::gpu::amd_pipe;
 use eggos_drivers::gpu::nvidia_bios::NvidiaBios;
+use eggos_drivers::gpu::nvidia_display_mode;
 use eggos_drivers::gpu::nvidia_gsp::{self, Chip};
 use eggos_drivers::gpu::nvidia_gsp_boot::{self, SharedMemory, SystemImages, WprLayout};
-use eggos_drivers::gpu::nvidia_display_mode;
 use eggos_drivers::gpu::nvidia_gsp_display;
 use eggos_drivers::gpu::nvidia_gsp_queue::{self, Queues, SequencerStep, SystemInfo};
 use eggos_drivers::gpu::{nvidia_falcon, nvidia_fwsec};
@@ -440,7 +441,15 @@ fn boot_gsp(
         target.legacy(),
         mailboxes,
     );
-    kept.extend([radix3, bootloader, signature, meta, queues, rm_arguments, libos]);
+    kept.extend([
+        radix3,
+        bootloader,
+        signature,
+        meta,
+        queues,
+        rm_arguments,
+        libos,
+    ]);
     GSP_MEMORY.lock().append(&mut kept);
     if status? != 0 {
         return Err("the booter reported an error");
@@ -881,7 +890,10 @@ fn run_legacy_frts(target: &GspTarget, loader: Option<&[u8]>) -> Result<(), &'st
     if wpr2_set(&regs) {
         return Ok(());
     }
-    let rom = target.fwsec_rom.as_deref().ok_or("the video BIOS has no FWSEC")?;
+    let rom = target
+        .fwsec_rom
+        .as_deref()
+        .ok_or("the video BIOS has no FWSEC")?;
     let fwsec = nvidia_fwsec::find(rom, false).ok_or("the video BIOS has no FWSEC")?;
     let offset = nvidia_gsp_boot::frts_offset(target.bios_start).ok_or("no room for FRTS")?;
     let dmem = nvidia_fwsec::prepare_frts(&fwsec, offset, 0)
@@ -1178,7 +1190,12 @@ fn probe_amd_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeErr
         let taken = super::amd_display::take(
             probe,
             display.version,
-            (segment_base, clock_segment_base),
+            amd_pipe::Segments {
+                clocks: clock_segment_base,
+                pipes: segment_base,
+                blender: u32::try_from(display.bases[amd_dcn::BLENDER_SEGMENT]).unwrap_or(0),
+            },
+            &bios.paths,
             node.regions[REGISTER_BAR],
             node.regions[0],
         );

@@ -49,39 +49,34 @@ pub struct RockchipHdmi<R: RegisterIo> {
     pub grf: R,
 }
 
-fn designware_sink<R: RegisterIo>(
+fn designware_mode<R: RegisterIo>(
     hdmi: &DwHdmi<R>,
-    base: &[u8],
     keep_waiting: &mut dyn FnMut() -> bool,
-) -> hdmi_sink::HdmiSink {
-    if hdmi_sink::extension_count(base) == 0 {
-        return hdmi_sink::HdmiSink::default();
-    }
-    let mut extension = [0u8; crate::edid::BLOCK_BYTES];
-    match hdmi.read_edid(1, &mut extension, keep_waiting) {
-        Ok(()) => hdmi_sink::hdmi_sink(&extension),
-        Err(_) => hdmi_sink::HdmiSink::default(),
-    }
+) -> Option<crate::edid::Timing> {
+    let mut block = [0u8; crate::edid::BLOCK_BYTES];
+    hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
+    let preferred = crate::edid::Edid::parse(&block)?.preferred;
+    let sink = hdmi_sink::sink_behind(&block, |extension| {
+        hdmi.read_edid(1, extension, keep_waiting).is_ok()
+    });
+    hdmi_sink::mode_for(preferred, |timing| {
+        timing.width <= LARGEST_WIDTH
+            && timing.height <= LARGEST_HEIGHT
+            && hdmi_sink::sink_takes(&sink, timing.clock_khz)
+            && dw_hdmi::gen2_row(&dw_hdmi::ROCKCHIP_GEN2_PHY, timing.clock_khz).is_some()
+    })
 }
 
 impl<R: RegisterIo> RockchipHdmi<R> {
-    /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it:
-    /// no larger than 4096 by 2160, within the PHY's tables, and above 340 MHz only for a sink
-    /// that offers SCDC.
+    /// The timing the screen on HDMI prefers, when one answers, or Full HD when the hardware or
+    /// the screen does not reach that one: no larger than 4096 by 2160, within the PHY's tables
+    /// and the screen's TMDS limit, and above 340 MHz only for a sink that offers SCDC.
     pub fn preferred_timing(
         &self,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Option<crate::edid::Timing> {
         self.cru.ungate_hdmi();
-        let mut block = [0u8; crate::edid::BLOCK_BYTES];
-        self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
-        let timing = crate::edid::Edid::parse(&block)?.preferred?;
-        let sink = designware_sink(&self.hdmi, &block, keep_waiting);
-        let fits = timing.width <= LARGEST_WIDTH
-            && timing.height <= LARGEST_HEIGHT
-            && hdmi_sink::sink_takes(&sink, timing.clock_khz)
-            && dw_hdmi::gen2_row(&dw_hdmi::ROCKCHIP_GEN2_PHY, timing.clock_khz).is_some();
-        fits.then_some(timing)
+        designware_mode(&self.hdmi, keep_waiting)
     }
 
     /// Shows the frame at `address` (rows `stride` bytes apart) on HDMI at `timing` through
@@ -157,15 +152,7 @@ impl<R: RegisterIo> Rk3568Hdmi<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Option<crate::edid::Timing> {
         self.prepare();
-        let mut block = [0u8; crate::edid::BLOCK_BYTES];
-        self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
-        let timing = crate::edid::Edid::parse(&block)?.preferred?;
-        let sink = designware_sink(&self.hdmi, &block, keep_waiting);
-        let fits = timing.width <= LARGEST_WIDTH
-            && timing.height <= LARGEST_HEIGHT
-            && hdmi_sink::sink_takes(&sink, timing.clock_khz)
-            && dw_hdmi::gen2_row(&dw_hdmi::ROCKCHIP_GEN2_PHY, timing.clock_khz).is_some();
-        fits.then_some(timing)
+        designware_mode(&self.hdmi, keep_waiting)
     }
 
     /// Shows the frame at `address` (rows `stride` bytes apart) on HDMI at `timing` through
@@ -553,8 +540,8 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
     /// The timing the screen on HDMI prefers, when one answers and the hardware reaches it: the
     /// CTA format its preference block names, else its first detailed timing; over TMDS up to
     /// the PHY's 594 MHz (above 340 MHz only for a sink that offers SCDC), or on video port 0,
-    /// the one V0PLL clocks, over an FRL link the screen trains to. The output is prepared
-    /// first.
+    /// the one V0PLL clocks, over an FRL link the screen trains to; Full HD when none of them
+    /// is reached. The output is prepared first.
     pub fn preferred_timing(
         &self,
         keep_waiting: &mut dyn FnMut() -> bool,
@@ -565,21 +552,15 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         let detailed = crate::edid::Edid::parse(&block)?.preferred;
         let sink = self.sink(&block, keep_waiting);
         let preferred = hdmi_sink::vic_timing(sink.preferred_vic);
-        [preferred, detailed]
-            .into_iter()
-            .flatten()
-            .find(|timing| self.reaches(&sink, timing))
+        hdmi_sink::mode_for([preferred, detailed].into_iter().flatten(), |timing| {
+            self.reaches(&sink, timing)
+        })
     }
 
     fn sink(&self, base: &[u8], keep_waiting: &mut dyn FnMut() -> bool) -> hdmi_sink::HdmiSink {
-        if hdmi_sink::extension_count(base) == 0 {
-            return hdmi_sink::HdmiSink::default();
-        }
-        let mut extension = [0u8; crate::edid::BLOCK_BYTES];
-        match self.hdmi.read_edid(1, &mut extension, keep_waiting) {
-            Ok(()) => hdmi_sink::hdmi_sink(&extension),
-            Err(_) => hdmi_sink::HdmiSink::default(),
-        }
+        hdmi_sink::sink_behind(base, |extension| {
+            self.hdmi.read_edid(1, extension, keep_waiting).is_ok()
+        })
     }
 
     fn over_tmds(sink: &hdmi_sink::HdmiSink, timing: &crate::edid::Timing) -> bool {

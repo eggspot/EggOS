@@ -20,7 +20,8 @@
 //!
 //! Several screens show one desktop (#231): the first display installed is the main screen,
 //! and screens a connector lights later ([`hot_plug`]) are added beside it, or show its
-//! picture, as `display.arrangement`, `display.main` and `display.others` say ([`screens`]).
+//! picture scaled to fit, as `display.arrangement`, `display.main`, `display.others` and
+//! `display.placement` say ([`screens`]).
 //! With more than one screen the desktop is drawn into a framebuffer of its own, and a flush
 //! copies each screen's part onto its device.
 
@@ -34,6 +35,7 @@ use eggos_drivers::desktop::protocol::PointerShape;
 use eggos_drivers::desktop::write_cursor_image;
 pub use eggos_drivers::display::{Damage, Mode, Rect};
 use eggos_hal::Platform;
+use eggos_settings_file::placement::Placement;
 
 pub mod boot_framebuffer;
 pub mod flipping;
@@ -177,6 +179,23 @@ struct Screen {
     identity: Identity,
     scanout: Box<dyn Scanout>,
     place: Rect,
+    scale: u32,
+    rotation: Rotation,
+    blank: bool,
+}
+
+impl Screen {
+    fn new(identity: Identity, scanout: Box<dyn Scanout>) -> Self {
+        let place = scanout.mode().rect();
+        Self {
+            identity,
+            scanout,
+            place,
+            scale: 1,
+            rotation: Rotation::Upright,
+            blank: true,
+        }
+    }
 }
 
 /// A screen as `GET_SCREENS`, Settings and `/proc/driver/display` list it (#231): its number,
@@ -189,6 +208,8 @@ pub struct ScreenInfo {
     pub device: Mode,
     pub place: Rect,
     pub main: bool,
+    pub scale: u32,
+    pub rotation: Rotation,
 }
 
 /// A display: a driver's [`Scanout`], the damage drawn on it since its last flush, the boot
@@ -199,6 +220,8 @@ pub struct Display {
     identity: Identity,
     main_place: Rect,
     others: Vec<Screen>,
+    placement: Placement,
+    mirrors: bool,
     canvas: Mode,
     next_id: u16,
     damage: Damage,
@@ -234,6 +257,11 @@ impl Rotation {
             270 => Some(Self::ThreeQuarters),
             _ => None,
         }
+    }
+
+    /// How many degrees clockwise it is.
+    pub const fn degrees(self) -> u32 {
+        self as u32 * 90
     }
 
     /// Whether it swaps width and height.
@@ -307,6 +335,8 @@ impl Display {
             },
             main_place: mode.rect(),
             others: Vec::new(),
+            placement: Placement::AUTOMATIC,
+            mirrors: false,
             canvas: mode,
             next_id: 1,
             damage: Damage::new(),
@@ -410,16 +440,45 @@ impl Display {
             self.canvas = main;
             return;
         }
-        let scale = self.scale;
-        let others: Vec<Mode> = self
+        for screen in &mut self.others {
+            let own = self.placement.of(screen.identity.name.as_bytes());
+            screen.scale = own.and_then(|own| own.scale).unwrap_or(self.scale);
+            screen.rotation = own
+                .and_then(|own| Rotation::of_degrees(own.degrees))
+                .unwrap_or_default();
+            screen.blank = true;
+        }
+        let modes: Vec<Mode> = self
             .others
             .iter()
             .map(|screen| {
                 let device = screen.scanout.mode();
-                Mode::new(device.width / scale, device.height / scale)
+                let degrees = screen.rotation.degrees();
+                let (width, height) = eggos_settings_file::placement::picture_size(
+                    (device.width, device.height),
+                    screen.scale,
+                    degrees,
+                );
+                Mode::new(width as u32, height as u32)
             })
             .collect();
-        let (canvas, main_place, places) = screens::arrange(main, &others, arrangement(), side());
+        let names: Vec<&[u8]> = self
+            .others
+            .iter()
+            .map(|screen| screen.identity.name.as_bytes())
+            .collect();
+        let chosen = arrangement();
+        let (canvas, main_place, places) = screens::arrange(
+            main,
+            &modes,
+            (chosen, side()),
+            &screens::Names {
+                placement: &self.placement,
+                main: self.identity.name.as_bytes(),
+                others: &names,
+            },
+        );
+        self.mirrors = chosen == Arrangement::Mirror;
         self.canvas = canvas;
         self.main_place = main_place;
         for (screen, place) in self.others.iter_mut().zip(places) {
@@ -467,16 +526,12 @@ impl Display {
     ) -> Option<u16> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let mode = scanout.mode();
-        self.others.push(Screen {
-            identity: Identity {
-                id,
-                name: alloc::string::String::from(name),
-                kind,
-            },
-            scanout,
-            place: mode.rect(),
-        });
+        let identity = Identity {
+            id,
+            name: alloc::string::String::from(name),
+            kind,
+        };
+        self.others.push(Screen::new(identity, scanout));
         if !self.screens_changed(deadline) {
             self.others.pop();
             self.screens_changed(deadline);
@@ -520,6 +575,18 @@ impl Display {
         self.screens_changed(deadline)
     }
 
+    /// Gives the screens the places, scales and rotations `placement` says (#236) and lays them
+    /// out again: `false`, the old ones kept, without memory for the desktop's new size.
+    pub fn set_placement(&mut self, placement: Placement, deadline: &mut Deadline) -> bool {
+        let previous = core::mem::replace(&mut self.placement, placement);
+        if self.others.is_empty() || self.reallocate_logical() {
+            return true;
+        }
+        self.placement = previous;
+        self.screens_changed(deadline);
+        false
+    }
+
     /// The screens, the main one first.
     pub fn screens(&self) -> Vec<ScreenInfo> {
         let main = ScreenInfo {
@@ -529,6 +596,8 @@ impl Display {
             device: self.scanout.mode(),
             place: self.main_place,
             main: true,
+            scale: self.scale,
+            rotation: self.rotation,
         };
         core::iter::once(main)
             .chain(self.others.iter().map(|screen| ScreenInfo {
@@ -538,6 +607,8 @@ impl Display {
                 device: screen.scanout.mode(),
                 place: screen.place,
                 main: false,
+                scale: screen.scale,
+                rotation: screen.rotation,
             }))
             .collect()
     }
@@ -822,19 +893,33 @@ impl Display {
             }
             let mut device_damage = Damage::new();
             let mode = screen.scanout.mode();
+            if core::mem::take(&mut screen.blank) {
+                screen.scanout.pixels().fill(0);
+                device_damage.add(mode.rect());
+            }
             for rect in local {
                 let device = screens::Device {
                     pixels: screen.scanout.pixels(),
                     mode,
                 };
-                let changed = screens::copy_part(
-                    &self.logical,
-                    canvas_width,
-                    (screen.place.x, screen.place.y),
-                    rect,
-                    device,
-                    (scale, Rotation::Upright),
-                );
+                let changed = match self.mirrors {
+                    true => screens::copy_fitted(
+                        &self.logical,
+                        canvas_width,
+                        self.main_place,
+                        rect,
+                        device,
+                        screen.rotation,
+                    ),
+                    false => screens::copy_part(
+                        &self.logical,
+                        canvas_width,
+                        (screen.place.x, screen.place.y),
+                        rect,
+                        device,
+                        (screen.scale, screen.rotation),
+                    ),
+                };
                 device_damage.add(changed);
             }
             shown += screen
@@ -981,11 +1066,14 @@ pub fn follow_device<P: Platform>() -> Option<Mode> {
 
 /// Makes `scanout` the kernel's display. Refused, and handed back, when there is one already.
 pub fn install<S: Scanout + 'static>(scanout: S) -> Result<(), S> {
+    let placement = chosen_placement();
     let mut display = DISPLAY.lock();
     if display.is_some() {
         return Err(scanout);
     }
-    *display = Some(Box::new(Display::new(Box::new(scanout))));
+    let mut first = Display::new(Box::new(scanout));
+    first.placement = placement;
+    *display = Some(Box::new(first));
     Ok(())
 }
 
@@ -993,10 +1081,13 @@ pub fn install<S: Scanout + 'static>(scanout: S) -> Result<(), S> {
 /// drew through (NVIDIA's after GSP-RM lit its screens, D792): the picture carries over when
 /// both modes match, and all of it is flushed again. Installs it when there is no display.
 pub fn hand_over<S: Scanout + 'static>(scanout: S) {
+    let placement = chosen_placement();
     let mut display = DISPLAY.lock();
     let mut scanout: Box<dyn Scanout> = Box::new(scanout);
     let Some(current) = display.as_mut() else {
-        *display = Some(Box::new(Display::new(scanout)));
+        let mut first = Display::new(scanout);
+        first.placement = placement;
+        *display = Some(Box::new(first));
         return;
     };
     if scanout.mode() == current.scanout.mode() {
@@ -1015,9 +1106,32 @@ pub fn hand_over<S: Scanout + 'static>(scanout: S) {
     current.damage.add(whole);
 }
 
+static PLACEMENT: LeafSpinLock<Placement> = LeafSpinLock::new_leaf(Placement::AUTOMATIC);
+
+fn chosen_placement() -> Placement {
+    *PLACEMENT.lock()
+}
+
+/// Gives the screens the places, scales and rotations `placement` says (`display.placement`,
+/// #236), those plugged in later too; an error without memory for the desktop's new size.
+pub fn set_placement<P: Platform>(placement: Placement) -> Result<(), &'static str> {
+    *PLACEMENT.lock() = placement;
+    let mut display = DISPLAY.lock();
+    let Some(display) = display.as_mut() else {
+        return Ok(());
+    };
+    let mut deadline = Deadline::after::<P>(FLUSH_TIMEOUT_MS);
+    match display.set_placement(placement, &mut deadline) {
+        true => Ok(()),
+        false => Err("no memory for the screens' new size"),
+    }
+}
+
 static ARRANGEMENT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static MAIN_CHOICE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static SIDE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+const OTHERS_KEY: u32 = 2;
 
 /// `display.arrangement` in force (#231).
 pub fn arrangement() -> Arrangement {
@@ -1065,18 +1179,25 @@ pub fn set_screens_setting<P: Platform>(
     let (setting, valid) = match key {
         0 => (&ARRANGEMENT, Arrangement::of_index(value).is_some()),
         1 => (&MAIN_CHOICE, MainChoice::of_index(value).is_some()),
-        2 => (&SIDE, Side::of_index(value).is_some()),
+        OTHERS_KEY => (&SIDE, Side::of_index(value).is_some()),
         _ => return Err("no such screens setting"),
     };
     if !valid {
         return Err("no such value");
     }
     setting.store(value as u8, core::sync::atomic::Ordering::Relaxed);
+    if key == OTHERS_KEY {
+        let mut kept = PLACEMENT.lock();
+        *kept = kept.without_places();
+    }
     let mut display = DISPLAY.lock();
     let Some(display) = display.as_mut() else {
         return Ok(None);
     };
     let before = (display.mode(), display.main_place());
+    if key == OTHERS_KEY {
+        display.placement = display.placement.without_places();
+    }
     let mut deadline = Deadline::after::<P>(FLUSH_TIMEOUT_MS);
     if !display.rearrange(&mut deadline) {
         return Err("no memory for the screens' new size");
@@ -1091,9 +1212,11 @@ pub fn add_screen<P: Platform>(
     kind: ScreenKind,
     scanout: Box<dyn Scanout>,
 ) -> Option<u16> {
+    let placement = chosen_placement();
     let mut display = DISPLAY.lock();
     let Some(current) = display.as_mut() else {
         let mut first = Display::new(scanout);
+        first.placement = placement;
         first.name_main_screen(name, kind);
         *display = Some(Box::new(first));
         return Some(0);
@@ -1228,8 +1351,14 @@ pub fn status_text() -> alloc::string::String {
             true => "main",
             false => "beside",
         };
+        let own = match (screen.main, screen.scale, screen.rotation) {
+            (true, _, _) | (_, 1, Rotation::Upright) => alloc::string::String::new(),
+            (_, scale, turned) => {
+                alloc::format!(" scale {scale} rotated {}", turned.degrees())
+            }
+        };
         sinks.push_str(&alloc::format!(
-            "screen {} {} {}x{} at {},{} {role}\n",
+            "screen {} {} {}x{} at {},{} {role}{own}\n",
             screen.id,
             screen.name,
             screen.device.width,

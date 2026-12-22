@@ -2,7 +2,8 @@
 //! and its timing registers take the screen's mode before it is switched on in DVI mode. The
 //! DDC engine queues up to four transactions with their bytes in one data buffer, runs them on
 //! `GO` and raises `SW_DONE`; a read's bytes are then read back from the buffer at the index
-//! after the transaction's address byte.
+//! after the transaction's address byte. Above 340 MHz the transmitter runs its newer data path
+//! with the scrambler on, in HDMI mode, once the screen took scrambling over SCDC (#237).
 
 use crate::io::RegisterIo;
 
@@ -55,6 +56,9 @@ const FRAME_CONTROL: usize = 0x2c8;
 const VSYNC_LOW: u32 = 1 << 28;
 const HSYNC_LOW: u32 = 1 << 29;
 const EDID_ADDRESS: u32 = 0x50;
+const SCDC_ADDRESS: u32 = 0x54;
+const SCRAMBLER_ON: u32 = 1 << 28;
+const NEW_DATA_PATH: u32 = 1 << 31;
 
 /// Why a DDC read failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,13 +106,7 @@ impl<R: RegisterIo> QualcommHdmi<R> {
         self.regs.write32(DDC_DATA, data);
     }
 
-    /// Reads EDID block `block` (0 or 1) into `out` over the DDC.
-    pub fn read_edid(
-        &self,
-        block: u8,
-        out: &mut [u8; crate::edid::BLOCK_BYTES],
-        keep_waiting: &mut dyn FnMut() -> bool,
-    ) -> Result<(), DdcError> {
+    fn ready_ddc(&self) {
         let control = self.regs.read32(CONTROL);
         self.regs.write32(CONTROL, control | ENABLED);
         self.regs.write32(MICROSECOND_TIMER, TIMER_AT_19_2_MHZ);
@@ -119,6 +117,61 @@ impl<R: RegisterIo> QualcommHdmi<R> {
         self.regs.write32(DDC_REFERENCE, REFERENCE_TIMER_27);
         self.regs
             .write32(DDC_INTERRUPT, DDC_ACKNOWLEDGE | DDC_DONE_MASK);
+    }
+
+    fn run_ddc(
+        &self,
+        transactions: u32,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), DdcError> {
+        self.regs.write32(
+            DDC_CONTROL,
+            (transactions - 1) << DDC_TRANSACTIONS_SHIFT | DDC_GO,
+        );
+        loop {
+            let interrupt = self.regs.read32(DDC_INTERRUPT);
+            if interrupt & DDC_DONE_MASK != 0 && interrupt & DDC_DONE != 0 {
+                self.regs.write32(DDC_INTERRUPT, DDC_ACKNOWLEDGE);
+                break;
+            }
+            if !keep_waiting() {
+                return Err(DdcError::TimedOut);
+            }
+            core::hint::spin_loop();
+        }
+        let refusals = (1 << transactions) - 1;
+        match self.regs.read32(DDC_STATUS) >> DDC_NACK_SHIFT & refusals {
+            0 => Ok(()),
+            _ => Err(DdcError::NoSink),
+        }
+    }
+
+    /// Writes `value` to the sink's SCDC register `register` over the DDC.
+    pub fn write_scdc(
+        &self,
+        register: u8,
+        value: u8,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), DdcError> {
+        self.ready_ddc();
+        self.queue(SCDC_ADDRESS << 1, true);
+        self.queue(u32::from(register), false);
+        self.queue(u32::from(value), false);
+        self.regs.write32(
+            TRANSACTIONS,
+            2 << TRANSACTION_COUNT_SHIFT | TRANSACTION_START | TRANSACTION_STOP,
+        );
+        self.run_ddc(1, keep_waiting)
+    }
+
+    /// Reads EDID block `block` (0 or 1) into `out` over the DDC.
+    pub fn read_edid(
+        &self,
+        block: u8,
+        out: &mut [u8; crate::edid::BLOCK_BYTES],
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), DdcError> {
+        self.ready_ddc();
         let offset = u32::from(block) * crate::edid::BLOCK_BYTES as u32;
         self.queue(EDID_ADDRESS << 1, true);
         self.queue(offset, false);
@@ -135,22 +188,7 @@ impl<R: RegisterIo> QualcommHdmi<R> {
                 | TRANSACTION_START
                 | TRANSACTION_STOP,
         );
-        self.regs
-            .write32(DDC_CONTROL, 1 << DDC_TRANSACTIONS_SHIFT | DDC_GO);
-        loop {
-            let interrupt = self.regs.read32(DDC_INTERRUPT);
-            if interrupt & DDC_DONE_MASK != 0 && interrupt & DDC_DONE != 0 {
-                self.regs.write32(DDC_INTERRUPT, DDC_ACKNOWLEDGE);
-                break;
-            }
-            if !keep_waiting() {
-                return Err(DdcError::TimedOut);
-            }
-            core::hint::spin_loop();
-        }
-        if self.regs.read32(DDC_STATUS) >> DDC_NACK_SHIFT & 0b11 != 0 {
-            return Err(DdcError::NoSink);
-        }
+        self.run_ddc(2, keep_waiting)?;
         self.regs.write32(
             DDC_DATA,
             DATA_READ | read_index << DATA_INDEX_SHIFT | DATA_INDEX_WRITE,
@@ -193,12 +231,40 @@ impl<R: RegisterIo> QualcommHdmi<R> {
         self.regs.write32(CONTROL, ENABLED | HDMI_MODE);
         self.regs.write32(CONTROL, ENABLED);
     }
+
+    /// Switches the transmitter on in HDMI mode with its scrambler, as a link above 340 MHz
+    /// needs, the sink told over SCDC first.
+    pub fn enable_scrambled(&self) {
+        let control = ENABLED | HDMI_MODE | NEW_DATA_PATH;
+        self.regs.write32(CONTROL, control);
+        self.regs.write32(CONTROL, control | SCRAMBLER_ON);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::fake::FakeRegs;
+
+    #[test]
+    fn an_scdc_write_is_one_transaction_and_a_refusal_is_no_sink() {
+        let regs = FakeRegs::default();
+        regs.script_reads(DDC_INTERRUPT, &[DDC_DONE | DDC_DONE_MASK; 2]);
+        regs.script_reads(DDC_STATUS, &[0, 1 << DDC_NACK_SHIFT]);
+        let hdmi = QualcommHdmi::new(regs);
+        hdmi.write_scdc(0x20, 0x03, &mut || false).unwrap();
+        let writes = hdmi.regs.writes();
+        assert!(writes.contains(&(DDC_DATA, 0xa8 << DATA_SHIFT | DATA_INDEX_WRITE)));
+        assert!(writes.contains(&(DDC_DATA, 0x03 << DATA_SHIFT)));
+        assert_eq!(writes.last(), Some(&(DDC_INTERRUPT, DDC_ACKNOWLEDGE)));
+        assert!(writes.contains(&(DDC_CONTROL, DDC_GO)));
+        assert_eq!(
+            hdmi.write_scdc(0x20, 0x03, &mut || false),
+            Err(DdcError::NoSink)
+        );
+        hdmi.enable_scrambled();
+        assert_eq!(hdmi.regs.writes().last(), Some(&(CONTROL, 0x9000_0003)));
+    }
 
     #[test]
     fn an_edid_read_writes_the_offset_then_reads_the_block_back_after_the_address() {

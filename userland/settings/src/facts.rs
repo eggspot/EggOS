@@ -7,6 +7,7 @@ pub const EXAMPLE_POWER: &str =
 
 use eggos_net::status::InterfaceStatus;
 use eggos_settings_file::clock_sync::Record;
+use eggos_settings_file::placement::Placement;
 use eggos_settings_file::{
     DisplayAccessibility, InputPreferences, KeyAccessibility, KeyboardLayoutSet, SwitchKey,
 };
@@ -104,6 +105,8 @@ pub struct Facts {
     /// `display.arrangement`, `display.main` and `display.others`: their indexes in
     /// `DISPLAY_ARRANGEMENTS`, `DISPLAY_MAINS` and `DISPLAY_OTHERS_SIDES` (#231).
     pub screen_settings: [usize; 3],
+    /// `display.placement`: each screen's own place, scale and rotation (#236).
+    pub placement: Placement,
 }
 
 impl Facts {
@@ -193,6 +196,7 @@ impl Facts {
             screens: example_screens(),
             screen_count: 2,
             screen_settings: [0; 3],
+            placement: Placement::AUTOMATIC,
             form_in_use: 0,
             input_kinds: 6,
         }

@@ -2,7 +2,8 @@
 //! at a master list of data tables. The display object table lists the board's display paths
 //! (each a connector, its encoder and its device tag), and the firmware table its revision and
 //! boot clocks. [`AtomBios::parse`] reads both from the image, the layout of AMD's published
-//! `atomfirmware.h` (the display object table at 1.4 and 1.5).
+//! `atomfirmware.h` (the display object table at 1.4 and 1.5). A connector's records name its
+//! hot-plug pin and its DDC line, which the GPIO table turns into register places (#236).
 
 /// The most display paths read.
 pub const MOST_PATHS: usize = 8;
@@ -13,7 +14,17 @@ const MASTER_DATA_TABLE: usize = 32;
 const TABLE_HEADER_BYTES: usize = 4;
 const FIRMWARE_INFO: usize = 4;
 const DISPLAY_OBJECT_INFO: usize = 22;
+const GPIO_PINS: usize = 12;
+const GPIO_PIN_BYTES: usize = 8;
 const PATH_BYTES: usize = 18;
+const PATH_BYTES_1_5: usize = 16;
+const RECORD_DDC: u8 = 1;
+const RECORD_HOT_PLUG: u8 = 2;
+const RECORDS_END: u8 = 0xff;
+const MOST_RECORDS: usize = 32;
+const DDC_LINE_MASK: u8 = 0x0f;
+const HOT_PLUG_SHIFTS: [u8; 6] = [0, 8, 16, 24, 26, 28];
+const ENCODER_PHYS: [(u8, usize); 4] = [(0x1e, 0), (0x20, 2), (0x21, 4), (0x25, 6)];
 const OBJECT_TYPE_CONNECTOR: u16 = 3;
 
 /// What a board's connector is.
@@ -25,6 +36,7 @@ pub enum Connector {
     DisplayPort,
     EmbeddedDisplayPort,
     Lvds,
+    UsbC,
     Other(u8),
 }
 
@@ -40,6 +52,7 @@ impl Connector {
             0x13 => Self::DisplayPort,
             0x14 => Self::EmbeddedDisplayPort,
             0x0e => Self::Lvds,
+            0x18 => Self::UsbC,
             other => Self::Other(other),
         })
     }
@@ -53,6 +66,7 @@ impl Connector {
             Self::DisplayPort => "DisplayPort",
             Self::EmbeddedDisplayPort => "eDP",
             Self::Lvds => "LVDS",
+            Self::UsbC => "USB-C",
             Self::Other(_) => "other",
         }
     }
@@ -62,8 +76,26 @@ impl Connector {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayPath {
     pub connector: Connector,
+    /// The connector's own object id, as the transmitter control takes it.
+    pub connector_id: u8,
     pub encoder: u16,
     pub device_tag: u16,
+    /// Its hot-plug pin, from 0.
+    pub hot_plug: Option<u8>,
+    /// The register (in dwords) its DDC data pin is in, which tells its AUX channel.
+    pub data_register: Option<u32>,
+    /// Its DDC line, from 0, as the board numbers it.
+    pub data_line: Option<u8>,
+}
+
+impl DisplayPath {
+    /// The PHY its encoder is: 0 for UNIPHY A.
+    pub fn phy(&self) -> Option<usize> {
+        let id = (self.encoder & 0xff) as u8;
+        let link = usize::from(self.encoder >> 8 & 0xf).checked_sub(1)?;
+        let (_, first) = ENCODER_PHYS.into_iter().find(|&(known, _)| known == id)?;
+        (link < 2).then_some(first + link)
+    }
 }
 
 /// What the tables say.
@@ -88,6 +120,44 @@ fn word(image: &[u8], at: usize) -> Option<u32> {
 fn table(image: &[u8], master: usize, index: usize) -> Option<usize> {
     let at = usize::from(half(image, master + TABLE_HEADER_BYTES + 2 * index)?);
     (at != 0 && at < image.len()).then_some(at)
+}
+
+/// GPIO pin `id`: its register's place and its first bit.
+fn gpio_pin(image: &[u8], pins: usize, id: u8) -> Option<(u32, u8)> {
+    let bytes = usize::from(half(image, pins)?).checked_sub(TABLE_HEADER_BYTES)?;
+    (0..bytes / GPIO_PIN_BYTES)
+        .map(|index| pins + TABLE_HEADER_BYTES + index * GPIO_PIN_BYTES)
+        .find(|&at| image.get(at + 6) == Some(&id))
+        .and_then(|at| Some((word(image, at)?, *image.get(at + 4)?)))
+}
+
+fn read_records(image: &[u8], start: usize, pins: Option<usize>, path: &mut DisplayPath) {
+    let mut at = start;
+    for _ in 0..MOST_RECORDS {
+        let (Some(&kind), Some(&bytes), Some(&id)) =
+            (image.get(at), image.get(at + 1), image.get(at + 2))
+        else {
+            return;
+        };
+        if kind == RECORDS_END || bytes == 0 {
+            return;
+        }
+        let pin = pins.and_then(|pins| gpio_pin(image, pins, id));
+        match kind {
+            RECORD_DDC => {
+                path.data_line = Some(id & DDC_LINE_MASK);
+                path.data_register = pin.map(|(register, _)| register);
+            }
+            RECORD_HOT_PLUG => {
+                path.hot_plug = pin.and_then(|(_, shift)| {
+                    let index = HOT_PLUG_SHIFTS.iter().position(|&known| known == shift)?;
+                    Some(index as u8)
+                });
+            }
+            _ => {}
+        }
+        at += usize::from(bytes);
+    }
 }
 
 impl AtomBios {
@@ -115,16 +185,30 @@ impl AtomBios {
             && matches!(image.get(objects + 3), Some(4 | 5))
         {
             let count = usize::from(*image.get(objects + 6)?).min(MOST_PATHS);
+            let path_bytes = match image.get(objects + 3) {
+                Some(5) => PATH_BYTES_1_5,
+                _ => PATH_BYTES,
+            };
+            let pins = table(image, master, GPIO_PINS);
             for (index, slot) in bios.paths.iter_mut().take(count).enumerate() {
-                let at = objects + 8 + index * PATH_BYTES;
+                let at = objects + 8 + index * path_bytes;
                 let Some(connector) = half(image, at).and_then(Connector::of) else {
                     continue;
                 };
-                *slot = Some(DisplayPath {
+                let mut path = DisplayPath {
                     connector,
+                    connector_id: *image.get(at)?,
                     encoder: half(image, at + 4)?,
                     device_tag: half(image, at + 12)?,
-                });
+                    hot_plug: None,
+                    data_register: None,
+                    data_line: None,
+                };
+                let records = usize::from(half(image, at + 2)?);
+                if records != 0 {
+                    read_records(image, objects + records, pins, &mut path);
+                }
+                *slot = Some(path);
             }
         }
         Some(bios)
@@ -179,6 +263,50 @@ mod tests {
         assert_eq!(bios.paths[2], None);
         assert_eq!(bios.firmware_revision, Some(0x0011_0022));
         assert_eq!(bios.boot_engine_khz, Some(800_000));
+    }
+
+    #[test]
+    fn a_connector_s_records_name_its_pin_and_its_ddc_register() {
+        let mut image = sample();
+        let (master, objects, pins) = (0x180, 0x240, 0x300);
+        put16(&mut image, master + 4 + 2 * GPIO_PINS, pins as u16);
+        put16(
+            &mut image,
+            pins,
+            (TABLE_HEADER_BYTES + 2 * GPIO_PIN_BYTES) as u16,
+        );
+        image[pins + 4..pins + 8].copy_from_slice(&0x5d95u32.to_le_bytes());
+        image[pins + 10] = 0x91;
+        image[pins + 12..pins + 16].copy_from_slice(&0x5db5u32.to_le_bytes());
+        image[pins + 16] = 8;
+        image[pins + 18] = 0x02;
+        put16(&mut image, objects + 8 + 2, 0x80);
+        let records = objects + 0x80;
+        image[records..records + 9].copy_from_slice(&[
+            RECORD_DDC,
+            4,
+            0x91,
+            0,
+            RECORD_HOT_PLUG,
+            4,
+            0x02,
+            0,
+            0xff,
+        ]);
+        let path = AtomBios::parse(&image).unwrap().paths[0].unwrap();
+        assert_eq!((path.hot_plug, path.data_line), (Some(1), Some(1)));
+        assert_eq!(path.data_register, Some(0x5d95));
+        assert_eq!(path.phy(), Some(4));
+    }
+
+    #[test]
+    fn a_1_5_table_has_shorter_paths() {
+        let mut image = sample();
+        let objects = 0x240;
+        image[objects + 3] = 5;
+        put16(&mut image, objects + 8 + PATH_BYTES_1_5, 0x3218);
+        let bios = AtomBios::parse(&image).unwrap();
+        assert_eq!(bios.paths[1].unwrap().connector, Connector::UsbC);
     }
 
     #[test]

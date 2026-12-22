@@ -339,7 +339,9 @@ pub fn ioctl<P: Platform>(
                 count += 1;
             }
             for scanout in 0..16u32 {
-                if shown & (1 << scanout) == 0 || count == eggos_drivers::desktop::protocol::MAX_SCREENS {
+                if shown & (1 << scanout) == 0
+                    || count == eggos_drivers::desktop::protocol::MAX_SCREENS
+                {
                     continue;
                 }
                 let at = eggos_drivers::desktop::protocol::screens_reply::FIRST
@@ -396,6 +398,15 @@ pub fn ioctl<P: Platform>(
                 return Err(Errno::ENODEV);
             }
             crate::terminal::set_screens_setting::<P>(key, value).map_err(|_| Errno::EINVAL)?;
+        }
+        Request::SetScreenPlacement { length } => {
+            if crate::display::mode().is_none() {
+                return Err(Errno::ENODEV);
+            }
+            let text = bytes[4..].get(..length as usize).ok_or(Errno::EINVAL)?;
+            let placement = eggos_settings_file::placement::Placement::parse(text);
+            crate::terminal::set_screen_placement::<P>(placement.ok_or(Errno::EINVAL)?)
+                .map_err(|_| Errno::ENOMEM)?;
         }
         Request::ListWindow { index } => {
             let info =
@@ -522,7 +533,9 @@ pub fn ioctl<P: Platform>(
                 _ => return Err(Errno::EINVAL),
             };
             let mut element = Vec::new();
-            element.try_reserve_exact(length).map_err(|_| Errno::ENOMEM)?;
+            element
+                .try_reserve_exact(length)
+                .map_err(|_| Errno::ENOMEM)?;
             element.resize(length, 0);
             process
                 .read_user_memory(buffer, &mut element)
@@ -551,7 +564,9 @@ pub fn ioctl<P: Platform>(
                 .filter(|&length| length <= READER_LOG_BYTES)
                 .ok_or(Errno::EINVAL)?;
             let mut records = Vec::new();
-            records.try_reserve_exact(length).map_err(|_| Errno::ENOMEM)?;
+            records
+                .try_reserve_exact(length)
+                .map_err(|_| Errno::ENOMEM)?;
             records.resize(length, 0);
             let (written, count, logged, settings, focused) =
                 on_windows::<P, _>(|desktop, _, _, _| {
@@ -573,7 +588,11 @@ pub fn ioctl<P: Platform>(
             put_word(bytes, protocol::reader_log_reply::WRITTEN, written as u32);
             put_word(bytes, protocol::reader_log_reply::RECORDS, count);
             put_word(bytes, protocol::reader_log_reply::LOGGED, logged);
-            put_word(bytes, protocol::reader_log_reply::ON, u32::from(settings.on));
+            put_word(
+                bytes,
+                protocol::reader_log_reply::ON,
+                u32::from(settings.on),
+            );
             put_word(bytes, protocol::reader_log_reply::FOCUSED, focused);
             put_word(
                 bytes,
@@ -608,7 +627,12 @@ pub fn ioctl<P: Platform>(
                 if !desktop.screen_reader().on {
                     return Err(WindowError::Unsupported);
                 }
-                desktop.say(eggos_element_tree::reader::Source::Say, priority, text, damage);
+                desktop.say(
+                    eggos_element_tree::reader::Source::Say,
+                    priority,
+                    text,
+                    damage,
+                );
                 Ok(())
             })?;
         }
@@ -770,7 +794,10 @@ pub fn ioctl<P: Platform>(
             outputs,
             name,
         } => {
-            let name_length = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
+            let name_length = name
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(name.len());
             let shown = present.then_some(eggos_drivers::desktop::sound::SoundShown {
                 volume,
                 mute,
@@ -1092,7 +1119,8 @@ pub fn ioctl<P: Platform>(
             length,
             duration_ms,
         } => {
-            let length = (length as usize).min(eggos_drivers::desktop::protocol::NOTICE_TEXT_CAPACITY);
+            let length =
+                (length as usize).min(eggos_drivers::desktop::protocol::NOTICE_TEXT_CAPACITY);
             let start = eggos_drivers::desktop::protocol::NOTICE_TEXT;
             let text = &bytes[start..start + length];
             let mut copied = [0u8; eggos_drivers::desktop::protocol::NOTICE_TEXT_CAPACITY];
@@ -1632,14 +1660,18 @@ fn capture_screen<P: Platform>(
         .ok_or(Errno::EINVAL)?;
     buffer.checked_add(needed as u64).ok_or(Errno::EFAULT)?;
     let mut line = Vec::new();
-    line.try_reserve_exact(row_bytes).map_err(|_| Errno::ENOMEM)?;
+    line.try_reserve_exact(row_bytes)
+        .map_err(|_| Errno::ENOMEM)?;
     line.resize(row_bytes, 0u8);
     for row in 0..rows {
         let screen_row = (region.y + first_row + row) as usize;
         crate::display::draw(|framebuffer| {
             let stride = framebuffer.mode().width as usize;
             let start = screen_row * stride + region.x as usize;
-            if let Some(pixels) = framebuffer.pixels().get(start..start + region.width as usize) {
+            if let Some(pixels) = framebuffer
+                .pixels()
+                .get(start..start + region.width as usize)
+            {
                 for (bytes, pixel) in line.chunks_exact_mut(4).zip(pixels) {
                     bytes.copy_from_slice(&pixel.to_ne_bytes());
                 }

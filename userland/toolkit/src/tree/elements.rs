@@ -127,7 +127,11 @@ fn describe_entries(
             };
             let name = plain_label(label);
             let opens = menu.submenu(index);
-            let expanded = if (context.open)(own) { flags::EXPANDED } else { 0 };
+            let expanded = if (context.open)(own) {
+                flags::EXPANDED
+            } else {
+                0
+            };
             let flags = context.disabled
                 | flags::EXPANDABLE
                 | expanded
@@ -334,6 +338,10 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
                             .get(dropdown.selected)
                             .map_or(&b""[..], |option| option.as_bytes()),
                     ))
+                },
+                Kind::Boxes(boxes) => Element {
+                    role: Role::List,
+                    ..here.named(boxes.name.as_bytes())
                 },
                 Kind::Custom { .. } => Element {
                     role: Role::Graphic,
@@ -546,6 +554,20 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
                     labels[index],
                     index == *selected,
                 ))
+            }),
+            Kind::Boxes(boxes) => boxes.boxes().iter().enumerate().all(|(index, held)| {
+                let mut corner = Text::<VALUE_BYTES>::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut corner,
+                    format_args!("{},{}", held.place.x, held.place.y),
+                );
+                let rect = boxes.box_rect(node.rect, index);
+                let chosen = index == boxes.selected;
+                tree.push(
+                    &part(index, Role::ListItem, rect, "", chosen)
+                        .named(held.label.as_str().as_bytes())
+                        .valued(corner.as_str().as_bytes()),
+                )
             }),
             Kind::MenuBar(bar) => self.describe_bar(id, bar, node.rect, disabled, tree),
             Kind::MenuButton(button) => {
@@ -766,6 +788,7 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
         let parts = match &kind {
             Kind::Radios { count, .. } | Kind::Cards { count, .. } => *count,
             Kind::List(list) => list.items.len(),
+            Kind::Boxes(boxes) => boxes.boxes().len(),
             _ => 0,
         };
         let shown_part = match (&kind, part) {
@@ -818,6 +841,25 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
                 }
                 self.set_selected(id, item);
                 (Outcome::Done, Response::Chosen(id, item))
+            }
+            (Action::Select, Kind::Boxes(boxes), Some(index)) => {
+                if boxes.selected == index {
+                    return (Outcome::Done, Response::Nothing);
+                }
+                self.set_selected(id, index);
+                (Outcome::Done, Response::Chosen(id, index))
+            }
+            (Action::SetText, Kind::Boxes(_), Some(index)) => {
+                let corner = text
+                    .split_once(',')
+                    .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
+                match corner {
+                    Some(place) => {
+                        self.set_selected(id, index);
+                        (Outcome::Done, Response::Moved(id, index, place))
+                    }
+                    None => (Outcome::NotSupported, Response::Nothing),
+                }
             }
             (Action::Invoke, Kind::List(_), Some(item)) => {
                 self.set_selected(id, item);
@@ -894,9 +936,10 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
                     }
                     (Action::SetText, None) if text.trim().starts_with("move ") => {
                         match text.trim()["move ".len()..].trim().parse::<usize>() {
-                            Ok(position) if position >= 1 && position <= table.column_count => {
-                                (Outcome::Done, self.move_column_by_agent(id, part, position - 1))
-                            }
+                            Ok(position) if position >= 1 && position <= table.column_count => (
+                                Outcome::Done,
+                                self.move_column_by_agent(id, part, position - 1),
+                            ),
                             _ => (Outcome::NotSupported, Response::Nothing),
                         }
                     }

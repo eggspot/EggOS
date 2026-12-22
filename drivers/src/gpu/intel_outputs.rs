@@ -5,7 +5,7 @@
 
 use super::intel::{DisplayEngine, GTT_PAGE, PortUse, sets_modes};
 use super::intel_aux::LinkCapabilities;
-use super::intel_hdmi::HdmiSink;
+use super::intel_hdmi::{self, HdmiSink};
 use super::intel_modeset::fits_link;
 use super::intel_pipe;
 use super::late_output::{FULL_HD_60, LateEngine, LateOutput};
@@ -91,7 +91,10 @@ impl<R: RegisterIo + Clone> PortOutput<R> {
                 link.rate_centigbps,
                 u32::from(link.lanes),
             ),
-            Sink::Hdmi(_) => true,
+            Sink::Hdmi(sink) => {
+                intel_hdmi::deep_colour(sink, timing.clock_khz, self.engine.hdmi_max_khz())
+                    .is_some()
+            }
         };
         framed && carried && self.engine.core_clock_carries(timing)
     }

@@ -204,14 +204,34 @@ pub fn retrain<R: RegisterIo, D: RegisterIo>(
     rate: u8,
     lanes: usize,
 ) -> Result<Drive, crate::display_port::TrainingError> {
+    let wait = &mut *aux.wait;
+    let stopped = engine
+        .run_stream(false, &mut || wait.keep_waiting())
+        .is_ok();
+    let drive = match stopped {
+        true => train_dark(engine, aux, transmitter, rate, lanes),
+        false => Err(crate::display_port::TrainingError::NoAnswer),
+    };
+    let wait = &mut *aux.wait;
+    let _ = engine.run_stream(true, &mut || wait.keep_waiting());
+    drive
+}
+
+/// Trains the link of an output whose stream is stopped, as [`retrain`] does, and leaves the
+/// stream stopped.
+pub fn train_dark<R: RegisterIo, D: RegisterIo>(
+    engine: &mut DisplayEngine<R>,
+    aux: &mut AuxChannel<'_, D>,
+    transmitter: Transmitter,
+    rate: u8,
+    lanes: usize,
+) -> Result<Drive, crate::display_port::TrainingError> {
     let transmitter = Transmitter {
         lanes: lanes as u8,
         ..transmitter
     };
     let link_khz = rate_khz(rate);
-    let wait = &mut *aux.wait;
-    let stopped = engine.run_stream(false, &mut || wait.keep_waiting()).is_ok();
-    let drive = match stopped && power_phy(engine, aux, &transmitter, lanes, link_khz) {
+    let drive = match power_phy(engine, aux, &transmitter, lanes, link_khz) {
         true => {
             let mut link = TrainedLink {
                 engine: &*engine,
@@ -225,8 +245,6 @@ pub fn retrain<R: RegisterIo, D: RegisterIo>(
     if drive.is_ok() {
         engine.retrained(lanes, link_khz);
     }
-    let wait = &mut *aux.wait;
-    let _ = engine.run_stream(true, &mut || wait.keep_waiting());
     drive
 }
 
@@ -237,7 +255,10 @@ fn power_phy<R: RegisterIo, D: RegisterIo>(
     lanes: usize,
     link_khz: u32,
 ) -> bool {
-    if aux.control(transmitter, TransmitterAction::Disable).is_err() {
+    if aux
+        .control(transmitter, TransmitterAction::Disable)
+        .is_err()
+    {
         return false;
     }
     engine.set_lanes(lanes);

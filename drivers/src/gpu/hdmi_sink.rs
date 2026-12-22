@@ -10,6 +10,23 @@
 //! CTA format, such as 3840 by 2160 at 120 Hz, as its preferred one ahead of any detailed
 //! timing (#233). An FRL link carries 16 bits of picture in every 18 it sends.
 
+pub use super::late_output::FULL_HD_60;
+
+/// HD at 60 Hz (CTA-861's format 4), for a source too slow for Full HD.
+pub const HD_60: crate::edid::Timing = crate::edid::Timing {
+    clock_khz: 74_250,
+    width: 1280,
+    height: 720,
+    horizontal_blank: 370,
+    vertical_blank: 30,
+    horizontal_sync_offset: 110,
+    horizontal_sync_width: 40,
+    vertical_sync_offset: 5,
+    vertical_sync_width: 5,
+    horizontal_sync_positive: true,
+    vertical_sync_positive: true,
+};
+
 const SCDC_TMDS_CONFIG: u8 = 0x20;
 const SCDC_SCRAMBLING: u8 = 1 << 0;
 const SCDC_HIGH_RATIO: u8 = 1 << 1;
@@ -71,8 +88,32 @@ pub fn needs_scrambling(tmds_khz: u32) -> bool {
 /// Whether `sink` takes `tmds_khz`: within its limit, and with SCDC when the rate needs
 /// scrambling.
 pub fn sink_takes(sink: &HdmiSink, tmds_khz: u32) -> bool {
-    let within = tmds_khz <= sink.max_tmds_khz.max(SCRAMBLING_ABOVE_KHZ);
-    within && (!needs_scrambling(tmds_khz) || sink.scdc)
+    tmds_khz <= sink.tmds_limit_khz() && (!needs_scrambling(tmds_khz) || sink.scdc)
+}
+
+/// The mode to show: the first of the sink's `preferred` ones that `fits`, else Full HD or HD at
+/// 60 Hz, which nearly every HDMI sink takes.
+pub fn mode_for(
+    preferred: impl IntoIterator<Item = crate::edid::Timing>,
+    fits: impl Fn(&crate::edid::Timing) -> bool,
+) -> Option<crate::edid::Timing> {
+    preferred
+        .into_iter()
+        .chain([FULL_HD_60, HD_60])
+        .find(|timing| fits(timing))
+}
+
+/// What the sink whose first EDID block is `base` takes, its extension block read with
+/// `read_extension` (true when read).
+pub fn sink_behind(
+    base: &[u8],
+    read_extension: impl FnOnce(&mut [u8; crate::edid::BLOCK_BYTES]) -> bool,
+) -> HdmiSink {
+    let mut extension = [0u8; crate::edid::BLOCK_BYTES];
+    match extension_count(base) > 0 && read_extension(&mut extension) {
+        true => hdmi_sink(&extension),
+        false => HdmiSink::default(),
+    }
 }
 
 /// Tells the sink through `write` (an SCDC register and its value, true when written) that an
@@ -200,8 +241,8 @@ pub fn vic_timing(vic: u8) -> Option<crate::edid::Timing> {
 /// What an HDMI sink's CEA extension says it takes (D787).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HdmiSink {
-    /// The highest TMDS character rate, in kHz.
-    pub max_tmds_khz: u32,
+    /// The highest TMDS character rate it states, in kHz.
+    pub max_tmds_khz: Option<u32>,
     pub deep_colour_30: bool,
     pub deep_colour_36: bool,
     /// HDMI 2.0's status and control data channel, needed for scrambling.
@@ -225,7 +266,7 @@ pub struct HdmiSink {
 impl Default for HdmiSink {
     fn default() -> Self {
         Self {
-            max_tmds_khz: LEGACY_MAX_TMDS_KHZ,
+            max_tmds_khz: None,
             deep_colour_30: false,
             deep_colour_36: false,
             scdc: false,
@@ -237,6 +278,30 @@ impl Default for HdmiSink {
             dsc_chunk_kilobytes: 0,
             preferred_vic: 0,
         }
+    }
+}
+
+impl HdmiSink {
+    fn state_tmds_limit(&mut self, steps: Option<&u8>) {
+        if let Some(&steps) = steps.filter(|&&steps| steps != 0) {
+            let stated = u32::from(steps) * TMDS_STEP_KHZ;
+            self.max_tmds_khz = self.max_tmds_khz.max(Some(stated));
+        }
+    }
+
+    /// The highest TMDS character rate it may be driven at, in kHz: the one it states, never
+    /// below what every HDMI sink takes, or without a statement what a link reaches unscrambled.
+    pub fn tmds_limit_khz(&self) -> u32 {
+        self.max_tmds_khz.map_or(SCRAMBLING_ABOVE_KHZ, |stated| {
+            stated.max(LEGACY_MAX_TMDS_KHZ)
+        })
+    }
+
+    /// The limit for deep colour, which a sink that states none takes only at legacy rates.
+    pub fn deep_colour_limit_khz(&self) -> u32 {
+        self.max_tmds_khz
+            .unwrap_or_default()
+            .max(LEGACY_MAX_TMDS_KHZ)
     }
 }
 
@@ -261,9 +326,7 @@ pub fn hdmi_sink(extension: &[u8]) -> HdmiSink {
                     sink.deep_colour_30 = flags & DEEP_COLOUR_30 != 0;
                     sink.deep_colour_36 = flags & DEEP_COLOUR_36 != 0;
                 }
-                if let Some(&max) = block.get(6).filter(|&&max| max != 0) {
-                    sink.max_tmds_khz = sink.max_tmds_khz.max(u32::from(max) * TMDS_STEP_KHZ);
-                }
+                sink.state_tmds_limit(block.get(6));
             }
             if block[..3] == HDMI_FORUM_OUI {
                 read_hdmi_forum_block(block, &mut sink);
@@ -284,9 +347,7 @@ pub fn hdmi_sink(extension: &[u8]) -> HdmiSink {
 }
 
 fn read_hdmi_forum_block(block: &[u8], sink: &mut HdmiSink) {
-    if let Some(&max) = block.get(4).filter(|&&max| max != 0) {
-        sink.max_tmds_khz = sink.max_tmds_khz.max(u32::from(max) * TMDS_STEP_KHZ);
-    }
+    sink.state_tmds_limit(block.get(4));
     sink.scdc = block.get(5).is_some_and(|flags| flags & SCDC_PRESENT != 0);
     sink.max_frl = block.get(6).map_or(0, |byte| byte >> FRL_RATE_SHIFT);
     sink.dsc_1p2 = block.get(10).is_some_and(|flags| flags & DSC_1P2 != 0);
@@ -338,7 +399,7 @@ mod tests {
     #[test]
     fn a_4k60_link_needs_a_sink_with_scdc() {
         let mut sink = HdmiSink {
-            max_tmds_khz: 600_000,
+            max_tmds_khz: Some(600_000),
             ..HdmiSink::default()
         };
         assert!(sink_takes(&sink, 297_000));
@@ -347,6 +408,31 @@ mod tests {
         assert!(sink_takes(&sink, 594_000));
         assert!(!sink_takes(&sink, 650_000));
         assert_eq!(scdc_tmds_config(true), (0x20, 0x03));
+    }
+
+    #[test]
+    fn a_mode_past_the_sink_s_or_the_source_s_limit_gives_way_to_full_hd() {
+        let uhd_60 = vic_timing(97).unwrap();
+        let stated = HdmiSink {
+            max_tmds_khz: Some(300_000),
+            scdc: true,
+            ..HdmiSink::default()
+        };
+        let without_scdc = HdmiSink {
+            max_tmds_khz: Some(600_000),
+            ..HdmiSink::default()
+        };
+        for sink in [stated, without_scdc, HdmiSink::default()] {
+            let shown = mode_for([uhd_60], |timing| sink_takes(&sink, timing.clock_khz));
+            assert_eq!(shown, Some(FULL_HD_60));
+        }
+        assert!(!sink_takes(&stated, 320_000));
+        assert_eq!(FULL_HD_60.refresh_mhz(), 60_000);
+        assert_eq!(HD_60.refresh_mhz(), 60_000);
+        assert_eq!(
+            mode_for([uhd_60], |timing| timing.clock_khz <= 80_000),
+            Some(HD_60)
+        );
     }
 
     #[test]

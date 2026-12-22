@@ -48,3 +48,10 @@ MIT licence above): the timing generator's totals, blanks and syncs (`optc1_prog
 the DisplayPort stream attributes (`enc1_stream_encoder_dp_set_stream_attribute`), the DTO's
 phase and modulo, the scaler's blank positions and the hub's request timing fields as the
 display mode library defines them. They are written in EggOS's own code.
+
+`amd_pipe.rs` (#236) brings a further pipe up in the display core's order: the power domains
+(`dcn20_hwseq.c`, `dcn31_hwseq.c`), the return buffer's shares (`dcn31_hubbub.c`), the blender
+(`dcn10_mpc.c`), the DisplayPort DTO's source (`dce_clock_source.c`), the pixel rate dividers
+(`dcn32_dccg.c`) and the stream's M over N, steering and clock FIFOs (`dcn10_stream_encoder.c`,
+`dcn32_dio_stream_encoder.c`). `amd_atom.rs` reads the connector records and the GPIO table as
+`atomfirmware.h` lays them out. All of it is EggOS's own code.

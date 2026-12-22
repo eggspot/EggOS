@@ -25,8 +25,13 @@
 //! coefficients, ratios and initial phases in 4.24 fixed point), on any lit output, HDMI
 //! included, without touching its timing. DCN 2.0 and 2.1 share these registers' places
 //! except the DPP's (the scaler 15 dwords lower, the cursor 17), the hub's request timing (2
-//! higher) and the DIG's front- and back-end controls ([`Generation`]).
+//! higher) and the DIG's front- and back-end controls; 3.1.4, 3.2 and 3.5 move the request
+//! timing, the end of the generator, the DIG and the DisplayPort encoder ([`Generation`]).
+//! Further pipes beside the lit one are `super::amd_pipe`'s (#236).
 
+use super::amd_pipe::{
+    DIG_FIFO_CONTROL, OTG_DOUBLE_BUFFER, OTG_INTERLACE, OTG_UPDATE_LOCK, OTG_UPDATE_MODE, Segments,
+};
 use crate::edid::Timing;
 use crate::io::RegisterIo;
 
@@ -49,6 +54,8 @@ pub const MODULE_MATCHES: &[crate::module::index::ModuleMatch<'static>] = &[
 pub const SEGMENT: usize = 2;
 /// The register segment the display clocks (DCCG) count from.
 pub const CLOCK_SEGMENT: usize = 1;
+/// The register segment DCN 3's blender (MPC) counts from.
+pub const BLENDER_SEGMENT: usize = 3;
 /// The pipes a DCN 3.x engine has at most.
 pub const MOST_PIPES: usize = 6;
 /// The cursor's side, in pixels, and its bytes (ARGB, 4 bytes a pixel).
@@ -57,25 +64,25 @@ pub const CURSOR_BYTES: usize = (CURSOR_SIDE * CURSOR_SIDE * 4) as usize;
 /// The alignment a surface's GPU address needs.
 pub const SURFACE_ALIGNMENT: u64 = 1 << 16;
 
-const HUBP_STRIDE: u32 = 0xdc;
-const DPP_STRIDE: u32 = 0x16b;
+pub(super) const HUBP_STRIDE: u32 = 0xdc;
+pub(super) const DPP_STRIDE: u32 = 0x16b;
 
 const SURFACE_CONFIG: u32 = 0x05e5;
 const VIEWPORT_DIMENSION: u32 = 0x05ea;
 const SURFACE_PITCH: u32 = 0x0607;
-const PRIMARY_ADDRESS: u32 = 0x060a;
-const PRIMARY_ADDRESS_HIGH: u32 = 0x060b;
-const FLIP_CONTROL: u32 = 0x061b;
-const CURSOR_CONTROL: u32 = 0x0678;
+pub(super) const PRIMARY_ADDRESS: u32 = 0x060a;
+pub(super) const PRIMARY_ADDRESS_HIGH: u32 = 0x060b;
+pub(super) const FLIP_CONTROL: u32 = 0x061b;
+pub(super) const CURSOR_CONTROL: u32 = 0x0678;
 const CURSOR_ADDRESS: u32 = 0x0679;
 const CURSOR_ADDRESS_HIGH: u32 = 0x067a;
 const CURSOR_SIZE: u32 = 0x067b;
 const CURSOR_POSITION: u32 = 0x067c;
 const CURSOR_HOT_SPOT: u32 = 0x067d;
-const DPP_CURSOR_CONTROL: u32 = 0x0cf1;
+pub(super) const DPP_CURSOR_CONTROL: u32 = 0x0cf1;
 
-const OTG_STRIDE: u32 = 0x80;
-const STREAM_STRIDE: u32 = 0x100;
+pub(super) const OTG_STRIDE: u32 = 0x80;
+pub(super) const STREAM_STRIDE: u32 = 0x100;
 const CLOCK_STRIDE: u32 = 4;
 const MOST_STREAMS: usize = 6;
 
@@ -97,53 +104,60 @@ const SCALER_V_BLANK: u32 = 0x0d10;
 const RECOUT_START: u32 = 0x0d11;
 const RECOUT_SIZE: u32 = 0x0d12;
 const MPC_SIZE: u32 = 0x0d13;
-const OTG_H_TOTAL: u32 = 0x1b2a;
+pub(super) const OTG_H_TOTAL: u32 = 0x1b2a;
 const OTG_H_BLANK: u32 = 0x1b2b;
 const OTG_H_SYNC: u32 = 0x1b2c;
 const OTG_H_SYNC_CONTROL: u32 = 0x1b2d;
-const OTG_V_TOTAL: u32 = 0x1b2f;
+pub(super) const OTG_V_TOTAL: u32 = 0x1b2f;
 const OTG_V_TOTAL_MIN: u32 = 0x1b30;
 const OTG_V_TOTAL_MAX: u32 = 0x1b31;
 const OTG_V_BLANK: u32 = 0x1b36;
 const OTG_V_SYNC: u32 = 0x1b37;
 const OTG_V_SYNC_CONTROL: u32 = 0x1b38;
-const OTG_CONTROL: u32 = 0x1b41;
-const DIG_FRONT_END_CONTROL: u32 = 0x208b;
-const DP_STREAM_CONTROL: u32 = 0x210c;
+pub(super) const OTG_CONTROL: u32 = 0x1b41;
+pub(super) const DIG_FRONT_END_CONTROL: u32 = 0x208b;
+pub(super) const DP_STREAM_CONTROL: u32 = 0x210c;
 const DP_MSA_TOTALS: u32 = 0x214c;
 const DP_MSA_STARTS: u32 = 0x214d;
 const DP_MSA_SYNCS: u32 = 0x214e;
 const DP_MSA_SIZE: u32 = 0x214f;
-const DIG_BE_CNTL: u32 = 0x20b0;
-const DIG_BE_EN_CNTL: u32 = 0x20b1;
+pub(super) const DIG_BE_CNTL: u32 = 0x20b0;
+pub(super) const DIG_BE_EN_CNTL: u32 = 0x20b1;
 const DP_LINK_CNTL: u32 = 0x2108;
 const DP_CONFIG: u32 = 0x210b;
 const DP_DPHY_CNTL: u32 = 0x2117;
 const DP_DPHY_TRAINING_PATTERN_SEL: u32 = 0x2118;
-const BACK_END_STRIDE: u32 = 0x100;
-const FRONT_END_MASK_SHIFT: u32 = 8;
-const FRONT_END_MASK: u32 = 0x7f;
-const HOT_PLUG_SHIFT: u32 = 28;
+const BACK_END_STRIDE: u32 = STREAM_STRIDE;
+pub(super) const VTG_STRIDE: u32 = 1;
+const STREAM_STRIDE_35: u32 = 0x124;
+const REQUEST_TIMING_START: u32 = 0x0629;
+const REQUEST_TIMING_END: u32 = 0x0668;
+const DP_ENCODER_START: u32 = 0x2108;
+const DP_ENCODER_END: u32 = 0x21ff;
+const VERTICAL_TIMER_KEPT: u32 = 1 << 31;
+pub(super) const FRONT_END_MASK_SHIFT: u32 = 8;
+pub(super) const FRONT_END_MASK: u32 = 0x7f;
+pub(super) const HOT_PLUG_SHIFT: u32 = 28;
 const HOT_PLUG_MASK: u32 = 0x7;
-const DIG_ENABLE: u32 = 1;
+pub(super) const DIG_ENABLE: u32 = 1;
 const TRAINING_COMPLETE: u32 = 1 << 4;
 const EMBEDDED_PANEL_MODE: u32 = 1 << 17;
 const LANES_MASK: u32 = 0x3;
 const DPHY_BYPASS: u32 = 1 << 16;
 const TRAINING_PATTERN_MASK: u32 = 0x3;
-const PIXEL_RATE_CONTROL: u32 = 0x0080;
-const DP_DTO_PHASE: u32 = 0x0081;
-const DP_DTO_MODULO: u32 = 0x0082;
+pub(super) const PIXEL_RATE_CONTROL: u32 = 0x0080;
+pub(super) const DP_DTO_PHASE: u32 = 0x0081;
+pub(super) const DP_DTO_MODULO: u32 = 0x0082;
 
-const TIMING_MASK: u32 = 0x7fff;
+pub(super) const TIMING_MASK: u32 = 0x7fff;
 const HIGH_HALF_SHIFT: u32 = 16;
-const MASTER_ENABLE: u32 = 1;
-const MASTER_ENABLED: u32 = 1 << 16;
+pub(super) const MASTER_ENABLE: u32 = 1;
+pub(super) const MASTER_ENABLED: u32 = 1 << 16;
 const SYNC_NEGATIVE: u32 = 1;
-const SOURCE_SELECT_MASK: u32 = 0x7;
-const STREAM_ENABLE: u32 = 1;
-const STREAM_RUNNING: u32 = 1 << 16;
-const DP_DTO_ENABLE: u32 = 1 << 4;
+pub(super) const SOURCE_SELECT_MASK: u32 = 0x7;
+pub(super) const STREAM_ENABLE: u32 = 1;
+pub(super) const STREAM_RUNNING: u32 = 1 << 16;
+pub(super) const DP_DTO_ENABLE: u32 = 1 << 4;
 const SCALER_MODE_MASK: u32 = 0x7;
 const SCALER_MODE_RGB: u32 = 1;
 const TWO_TAPS_BOTH_WAYS: u32 = 1 | 1 << 4;
@@ -166,9 +180,9 @@ pub const PITCH_ALIGNMENT_PIXELS: u32 = 64;
 const VIEWPORT_MASK: u32 = 0x3fff;
 const VIEWPORT_HEIGHT_SHIFT: u32 = 16;
 const PITCH_MASK: u32 = 0x3fff;
-const ADDRESS_HIGH_MASK: u32 = 0xffff;
-const FLIP_TYPE_IMMEDIATE: u32 = 1 << 1;
-const FLIP_PENDING: u32 = 1 << 8;
+pub(super) const ADDRESS_HIGH_MASK: u32 = 0xffff;
+pub(super) const FLIP_TYPE_IMMEDIATE: u32 = 1 << 1;
+pub(super) const FLIP_PENDING: u32 = 1 << 8;
 const PIXEL_FORMAT_MASK: u32 = 0x7f;
 const PIXEL_FORMAT_ARGB8888: u32 = 8;
 const CURSOR_ENABLE: u32 = 1;
@@ -226,22 +240,67 @@ pub fn knows(version: (u8, u8, u8)) -> bool {
 pub enum Generation {
     /// DCN 2.0 and 2.1.
     Dcn2,
-    /// DCN 3.0 to 3.5.
-    Dcn3,
+    /// DCN 3.0.
+    Dcn30,
+    /// DCN 3.1, but 3.1.4.
+    Dcn31,
+    /// DCN 3.1.4.
+    Dcn314,
+    /// DCN 3.2.
+    Dcn32,
+    /// DCN 3.5.
+    Dcn35,
 }
 
 impl Generation {
     pub fn of(version: (u8, u8, u8)) -> Option<Self> {
         match version {
             (2, 0 | 1, _) => Some(Self::Dcn2),
-            (3, 0..=5, _) => Some(Self::Dcn3),
+            (3, 0, _) => Some(Self::Dcn30),
+            (3, 1, 4) => Some(Self::Dcn314),
+            (3, 1, _) => Some(Self::Dcn31),
+            (3, 2, _) => Some(Self::Dcn32),
+            (3, 5, _) => Some(Self::Dcn35),
             _ => None,
+        }
+    }
+
+    /// Whether this driver starts the display microcontroller on it.
+    pub fn runs_firmware(self) -> bool {
+        self != Self::Dcn2
+    }
+
+    pub(super) fn vertical_timer(self) -> u32 {
+        match self {
+            Self::Dcn2 | Self::Dcn30 => 0x0528,
+            Self::Dcn31 | Self::Dcn314 => 0x052d,
+            Self::Dcn32 => 0x052e,
+            Self::Dcn35 => 0x0537,
+        }
+    }
+
+    fn stride(self, stride: u32) -> u32 {
+        match (self, stride) {
+            (Self::Dcn35, STREAM_STRIDE) => STREAM_STRIDE_35,
+            _ => stride,
         }
     }
 
     fn place(self, place: u32) -> u32 {
         match (self, place) {
-            (Self::Dcn3, _) => place,
+            (Self::Dcn30 | Self::Dcn31, _) => place,
+            (Self::Dcn32 | Self::Dcn35, REQUEST_TIMING_START..=REQUEST_TIMING_END) => place - 1,
+            (Self::Dcn314 | Self::Dcn32, OTG_UPDATE_MODE..=OTG_UPDATE_LOCK) => place - 1,
+            (Self::Dcn314 | Self::Dcn32, DIG_BE_CNTL | DIG_BE_EN_CNTL) => place + 1,
+            (Self::Dcn314 | Self::Dcn32, _) => place,
+            (Self::Dcn35, OTG_UPDATE_MODE..=OTG_UPDATE_LOCK) => place - 2,
+            (Self::Dcn35, OTG_V_BLANK..=OTG_V_SYNC_CONTROL | OTG_CONTROL) => place + 2,
+            (Self::Dcn35, OTG_INTERLACE..=OTG_DOUBLE_BUFFER) => place + 1,
+            (Self::Dcn35, DIG_FRONT_END_CONTROL) => place + 0x8,
+            (Self::Dcn35, DIG_FIFO_CONTROL) => place + 0xa,
+            (Self::Dcn35, DIG_BE_CNTL | DIG_BE_EN_CNTL) => place + 0xc,
+            (Self::Dcn35, DP_ENCODER_START..=DP_ENCODER_END) => place + 0x16,
+            (Self::Dcn35, _) => place,
             (Self::Dcn2, DPP_CURSOR_CONTROL) => place - 0x11,
             (Self::Dcn2, SCALER_MODE..=LINE_BUFFER_FORMAT) => place - 0x0f,
             (Self::Dcn2, BLANK_OFFSET_0..=DST_DIMENSIONS | REF_FREQ_TO_PIX_FREQ) => place + 2,
@@ -342,17 +401,19 @@ fn active(start_end: u32) -> u32 {
 }
 
 /// One DCN engine's registers, at the display block's segment bases, and the pipe it drives.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DisplayEngine<R: RegisterIo> {
-    regs: R,
-    generation: Generation,
+    pub(super) regs: R,
+    pub(super) generation: Generation,
     screen: (u32, u32),
     segment_base: u32,
-    clock_segment_base: u32,
-    pipe: usize,
-    output: Option<LitOutput>,
-    pixel_hz: u32,
-    link_capacity_hz: Option<u32>,
+    pub(super) clock_segment_base: u32,
+    pub(super) blender_segment_base: u32,
+    pub(super) pipe: usize,
+    pub(super) output: Option<LitOutput>,
+    pub(super) pixel_hz: u32,
+    pub(super) link_capacity_hz: Option<u32>,
+    pub(super) fresh_link_khz: Option<u32>,
 }
 
 impl<R: RegisterIo> DisplayEngine<R> {
@@ -372,10 +433,12 @@ impl<R: RegisterIo> DisplayEngine<R> {
             screen: (width, height),
             segment_base,
             clock_segment_base,
+            blender_segment_base: 0,
             pipe: 0,
             output: None,
             pixel_hz: 0,
             link_capacity_hz: None,
+            fresh_link_khz: None,
         };
         let lit = (0..MOST_PIPES)
             .map(|pipe| engine.surface_of(pipe))
@@ -392,6 +455,25 @@ impl<R: RegisterIo> DisplayEngine<R> {
         engine.output = engine.find_output((width, height));
         engine.pixel_hz = engine.output.map_or(0, |output| output.link_pixel_hz);
         Ok((engine, lit))
+    }
+
+    /// The engine of `version` with no pipe of its own yet, for one brought up beside the lit
+    /// pipe; `None` where that is not known.
+    pub fn unlit(regs: R, version: (u8, u8, u8), segments: Segments) -> Option<Self> {
+        let generation = Generation::of(version).filter(|known| known.runs_firmware())?;
+        Some(Self {
+            regs,
+            generation,
+            screen: (0, 0),
+            segment_base: segments.pipes,
+            clock_segment_base: segments.clocks,
+            blender_segment_base: segments.blender,
+            pipe: 0,
+            output: None,
+            pixel_hz: 0,
+            link_capacity_hz: None,
+            fresh_link_khz: None,
+        })
     }
 
     /// The output whose mode [`Self::set_mode`] can change, if the lit pipe has one.
@@ -486,6 +568,11 @@ impl<R: RegisterIo> DisplayEngine<R> {
         self.write_at(DP_CONFIG, BACK_END_STRIDE, output.back_end, config | lanes);
     }
 
+    /// The lanes the lit output's link runs on.
+    pub fn lanes(&self) -> usize {
+        self.output.map_or(1, |output| output.lanes)
+    }
+
     /// Records that the lit output's link was trained again on `lanes` lanes at `link_khz`
     /// (8b/10b, 24 bits a pixel): new modes then fit what it carries as well.
     pub fn retrained(&mut self, lanes: usize, link_khz: u32) {
@@ -496,23 +583,23 @@ impl<R: RegisterIo> DisplayEngine<R> {
         }
     }
 
-    fn read_at(&self, place: u32, stride: u32, index: usize) -> u32 {
+    pub(super) fn read_at(&self, place: u32, stride: u32, index: usize) -> u32 {
         self.regs.read32(self.offset(place, stride, index))
     }
 
-    fn write_at(&self, place: u32, stride: u32, index: usize, value: u32) {
+    pub(super) fn write_at(&self, place: u32, stride: u32, index: usize, value: u32) {
         self.regs.write32(self.offset(place, stride, index), value);
     }
 
-    fn clock_offset(&self, place: u32, index: usize) -> usize {
+    pub(super) fn clock_offset(&self, place: u32, index: usize) -> usize {
         (self.clock_segment_base as usize + place as usize + index * CLOCK_STRIDE as usize) * 4
     }
 
-    fn read_clock(&self, place: u32, index: usize) -> u32 {
+    pub(super) fn read_clock(&self, place: u32, index: usize) -> u32 {
         self.regs.read32(self.clock_offset(place, index))
     }
 
-    fn wait_for(
+    pub(super) fn wait_for(
         &self,
         (place, stride, index): (u32, u32, usize),
         bit: u32,
@@ -579,6 +666,9 @@ impl<R: RegisterIo> DisplayEngine<R> {
         self.program_stream_attributes(stream, &shape);
         self.write_at(OTG_CONTROL, OTG_STRIDE, generator, control | MASTER_ENABLE);
         self.wait_for(generator_status, MASTER_ENABLED, true, keep_waiting)?;
+        if let Some(link_khz) = self.fresh_link_khz.take() {
+            self.prime_stream(stream, (pixel_hz, link_khz), keep_waiting);
+        }
         self.write_at(
             DP_STREAM_CONTROL,
             STREAM_STRIDE,
@@ -639,6 +729,10 @@ impl<R: RegisterIo> DisplayEngine<R> {
         write(OTG_V_SYNC, pair(0, shape.v_sync));
         write(OTG_V_BLANK, pair(shape.v_blank_start, shape.v_blank_end));
         polarity(OTG_V_SYNC_CONTROL, shape.v_sync_negative);
+        let timer = self.generation.vertical_timer();
+        let kept = self.read_at(timer, VTG_STRIDE, generator) & VERTICAL_TIMER_KEPT;
+        let count = kept | shape.v_blank_start << HIGH_HALF_SHIFT;
+        self.write_at(timer, VTG_STRIDE, generator, count);
     }
 
     fn program_hub(&self, shape: &GeneratorTiming, surface: u64, pitch_pixels: u32, pixel_hz: u32) {
@@ -727,7 +821,10 @@ impl<R: RegisterIo> DisplayEngine<R> {
 
     fn offset(&self, place: u32, stride: u32, pipe: usize) -> usize {
         let place = self.generation.place(place);
-        (self.segment_base as usize + place as usize + pipe * stride as usize) * 4
+        (self.segment_base as usize
+            + place as usize
+            + pipe * self.generation.stride(stride) as usize)
+            * 4
     }
 
     fn read(&self, place: u32, stride: u32) -> u32 {
@@ -875,7 +972,7 @@ mod tests {
         let regs = Registers::default();
         lit_on(&regs, 2);
         let (engine, lit) =
-            DisplayEngine::take(&regs, (3, 1, 4), (BASE, CLOCK_BASE), (1920, 1080)).unwrap();
+            DisplayEngine::take(&regs, (3, 1, 2), (BASE, CLOCK_BASE), (1920, 1080)).unwrap();
         assert_eq!(
             lit,
             LitSurface {
@@ -943,7 +1040,7 @@ mod tests {
         lit_on(&regs, 0);
         lit_output(&regs, 0, 3);
         let (mut engine, _) =
-            DisplayEngine::take(&regs, (3, 1, 4), (BASE, CLOCK_BASE), (1920, 1080)).unwrap();
+            DisplayEngine::take(&regs, (3, 1, 2), (BASE, CLOCK_BASE), (1920, 1080)).unwrap();
         assert_eq!(
             engine.output(),
             Some(LitOutput {
@@ -1006,7 +1103,7 @@ mod tests {
         regs.set(back_end(DP_CONFIG), 3);
         regs.set(back_end(DP_LINK_CNTL), TRAINING_COMPLETE);
         let (engine, _) =
-            DisplayEngine::take(&regs, (3, 1, 4), (BASE, CLOCK_BASE), (1920, 1080)).unwrap();
+            DisplayEngine::take(&regs, (3, 1, 2), (BASE, CLOCK_BASE), (1920, 1080)).unwrap();
         let output = engine.output().unwrap();
         assert_eq!((output.back_end, output.hot_plug, output.lanes), (4, 2, 4));
         engine.send_training_pattern(2);
@@ -1065,7 +1162,27 @@ mod tests {
         assert_eq!(Generation::Dcn2.place(DIG_FRONT_END_CONTROL), 0x2068);
         assert_eq!(Generation::Dcn2.place(DIG_BE_EN_CNTL), 0x20b0);
         assert_eq!(Generation::Dcn2.place(OTG_CONTROL), OTG_CONTROL);
-        assert_eq!(Generation::Dcn3.place(SCALER_MODE), SCALER_MODE);
+        assert_eq!(Generation::Dcn30.place(SCALER_MODE), SCALER_MODE);
+    }
+
+    #[test]
+    fn later_dcn_3_versions_move_the_request_timing_the_dig_and_the_encoder() {
+        assert_eq!(Generation::Dcn31.place(DIG_BE_CNTL), 0x20b0);
+        assert_eq!(Generation::Dcn314.place(DIG_BE_CNTL), 0x20b1);
+        assert_eq!(Generation::Dcn314.place(DST_DIMENSIONS), 0x0646);
+        assert_eq!(Generation::Dcn32.place(DST_DIMENSIONS), 0x0645);
+        assert_eq!(Generation::Dcn32.place(REF_FREQ_TO_PIX_FREQ), 0x065c);
+        assert_eq!(Generation::Dcn32.place(OTG_UPDATE_LOCK), 0x1b8a);
+        assert_eq!(Generation::Dcn35.place(DIG_FRONT_END_CONTROL), 0x2093);
+        assert_eq!(Generation::Dcn35.place(DIG_BE_EN_CNTL), 0x20bd);
+        assert_eq!(Generation::Dcn35.place(DP_MSA_TOTALS), 0x2162);
+        assert_eq!(Generation::Dcn35.place(OTG_UPDATE_MODE), 0x1b83);
+        assert_eq!(Generation::Dcn35.place(OTG_CONTROL), 0x1b43);
+        assert_eq!(Generation::Dcn35.place(OTG_V_BLANK), 0x1b38);
+        assert_eq!(Generation::Dcn35.place(OTG_V_TOTAL), OTG_V_TOTAL);
+        assert_eq!(Generation::Dcn35.place(OTG_DOUBLE_BUFFER), 0x1b5c);
+        assert_eq!(Generation::Dcn35.stride(STREAM_STRIDE), 0x124);
+        assert_eq!(Generation::Dcn35.stride(OTG_STRIDE), OTG_STRIDE);
         assert!(knows((2, 1, 0)) && !knows((2, 2, 0)) && !knows((1, 0, 0)));
     }
 
@@ -1074,7 +1191,7 @@ mod tests {
         let regs = Registers::default();
         lit_on(&regs, 0);
         let (mut engine, _) =
-            DisplayEngine::take(&regs, (3, 1, 4), (BASE, CLOCK_BASE), (1920, 1080)).unwrap();
+            DisplayEngine::take(&regs, (3, 1, 2), (BASE, CLOCK_BASE), (1920, 1080)).unwrap();
         engine
             .show_scaled(0xf4_0080_0000, 1280, (1280, 720))
             .unwrap();

@@ -64,11 +64,18 @@ fn connected_notice(name: &str, id: u16) -> Vec<u8> {
             alloc::format!("{name} connected, mirroring {}", main.name)
         }
         Some(main) => {
-            let side = match super::side() {
-                super::Side::Right => "right of",
-                super::Side::Left => "left of",
-                super::Side::Above => "above",
-                super::Side::Below => "below",
+            let place = screens
+                .iter()
+                .find(|screen| screen.id == id)
+                .map_or(main.place, |screen| screen.place);
+            let side = if place.x >= main.place.right() {
+                "right of"
+            } else if place.right() <= main.place.x {
+                "left of"
+            } else if place.bottom() <= main.place.y {
+                "above"
+            } else {
+                "below"
             };
             alloc::format!("{name} connected, {side} {}", main.name)
         }

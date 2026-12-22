@@ -10,6 +10,9 @@ use crate::settings_window::{CAPACITY, Request};
 use core::fmt::Write;
 use eggos_runtime::errno::Errno;
 use eggos_settings_file::InputPreferences;
+use eggos_settings_file::placement::{self, Area, PlacedScreen, Placement};
+use eggos_toolkit::boxes::{Boxes, PlacedBox};
+use eggos_toolkit::geometry::Rect;
 use eggos_toolkit::text::Text;
 use eggos_toolkit::theme::Token;
 use eggos_toolkit::tree::{Response, WidgetId, WidgetTree};
@@ -28,15 +31,38 @@ const ROTATION_TOP: i32 = 236;
 const SCREENS_TOP: i32 = 316;
 const SCREENS_ROW: i32 = 40;
 const ONE_SCREEN_POINTER_TOP: i32 = 356;
-const SEVERAL_SCREENS_POINTER_TOP: i32 = 496;
+const PICTURE_TOP: i32 = 484;
+const PICTURE_HEIGHT: i32 = 132;
+const PICTURE_WIDTH: i32 = 432;
+const OWN_SCALE_TOP: i32 = 636;
+const OWN_ROTATION_TOP: i32 = 676;
+const SEVERAL_SCREENS_POINTER_TOP: i32 = 716;
+/// `display.others` among the several-screens settings.
+pub const OTHERS_KEY: u32 = 2;
+const OWN_SCALES: [&str; 3] = ["As the main screen", "1x", "2x"];
+const OWN_ROTATIONS: [&str; 4] = [
+    "Upright",
+    "90° clockwise",
+    "Upside down",
+    "90° counter-clockwise",
+];
+const LINE_UP_DIVISOR: i32 = 20;
 const ARRANGEMENT_OPTIONS: [&str; 2] = ["Extend", "Mirror"];
 const MAIN_OPTIONS: [&str; 3] = ["Automatic", "Built-in", "External"];
 const MAIN_WITHOUT_BUILT_IN: [&str; 2] = ["Automatic", "External"];
 const MAIN_WITHOUT_EXTERNAL: [&str; 2] = ["Automatic", "Built-in"];
 const OTHERS_OPTIONS: [&str; 4] = ["Right of main", "Left of main", "Above main", "Below main"];
+const OTHERS_PLACED: [&str; 5] = [
+    "Right of main",
+    "Left of main",
+    "Above main",
+    "Below main",
+    "As placed below",
+];
+const PLACED: usize = 4;
 const SIDE_WORDS: [&str; 4] = ["Right of it", "Left of it", "Above it", "Below it"];
 /// The Display pane's height with one screen and with several (#231).
-pub const DISPLAY_PANE_HEIGHTS: (i32, i32) = (468, 608);
+pub const DISPLAY_PANE_HEIGHTS: (i32, i32) = (468, 828);
 const ROTATION_OPTIONS: [&str; 5] = [
     "Automatic",
     "Upright",
@@ -326,6 +352,116 @@ struct ScreenRows {
     others: WidgetId,
     first_line: WidgetId,
     second_line: WidgetId,
+    picture: WidgetId,
+    own_scale_label: WidgetId,
+    own_scale: WidgetId,
+    own_rotation_label: WidgetId,
+    own_rotation: WidgetId,
+}
+
+fn is_placed(facts: &Facts) -> bool {
+    let placed = |screen: &eggos_toolkit::window::ScreenName| {
+        facts
+            .placement
+            .of(screen.name.as_str().as_bytes())
+            .is_some_and(|own| own.at.is_some())
+    };
+    facts
+        .screens()
+        .iter()
+        .any(|screen| !screen.main && placed(screen))
+}
+
+fn main_index(facts: &Facts) -> usize {
+    facts
+        .screens()
+        .iter()
+        .position(|screen| screen.main)
+        .unwrap_or(0)
+}
+
+/// Where the screens sit on the desktop, in the order of `facts`, the main one's corner at the
+/// start: the places the kernel gives them.
+fn screen_areas(facts: &Facts) -> alloc::vec::Vec<Area> {
+    let screens = facts.screens();
+    let main_index = main_index(facts);
+    let size = |index: usize| {
+        let screen = &screens[index];
+        let own = facts.placement.of(screen.name.as_str().as_bytes());
+        let (scale, degrees) = match index == main_index {
+            true => (
+                facts.scale_in_force,
+                eggos_settings_file::rotation_degrees(facts.rotation),
+            ),
+            false => (
+                own.and_then(|own| own.scale)
+                    .unwrap_or(facts.scale_in_force),
+                own.map_or(0, |own| own.degrees),
+            ),
+        };
+        placement::picture_size((screen.width, screen.height), scale, degrees)
+    };
+    if screens.is_empty() {
+        return alloc::vec::Vec::new();
+    }
+    let others = || (0..screens.len()).filter(|&index| index != main_index);
+    let names: alloc::vec::Vec<&[u8]> = others()
+        .map(|index| screens[index].name.as_str().as_bytes())
+        .collect();
+    let mut areas: alloc::vec::Vec<Area> = others().map(|index| Area::sized(size(index))).collect();
+    let main = size(main_index);
+    placement::place_beside(
+        &facts.placement,
+        (screens[main_index].name.as_str().as_bytes(), main),
+        &names,
+        &mut areas,
+        facts.screen_settings[2],
+    );
+    areas.insert(main_index, Area::sized(main));
+    areas
+}
+
+/// The placement once screen `moved` was dropped with its corner at `corner`: it lines up with
+/// the nearest screen, and every connected screen keeps the place it now has.
+fn placement_after_move(facts: &Facts, moved: usize, corner: (i32, i32)) -> Option<Placement> {
+    let mut areas = screen_areas(facts);
+    let dropped = Area {
+        x: corner.0,
+        y: corner.1,
+        ..*areas.get(moved)?
+    };
+    let main_index = main_index(facts);
+    let still = areas
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| index != moved)
+        .map(|(_, area)| *area);
+    let pull = areas[main_index].width / LINE_UP_DIVISOR;
+    let landed = placement::snapped(dropped, still, pull);
+    areas[moved] = landed;
+    let origin = (areas[main_index].x, areas[main_index].y);
+    let mut placement = facts.placement;
+    for (screen, area) in facts.screens().iter().zip(&areas) {
+        let name = screen.name.as_str().as_bytes();
+        let own = match placement.of(name) {
+            Some(own) => *own,
+            None => PlacedScreen::named(name)?,
+        };
+        let at = Some((area.x - origin.0, area.y - origin.1));
+        if !placement.set(PlacedScreen { at, ..own }) {
+            return None;
+        }
+    }
+    Some(placement)
+}
+
+fn own_words(label: &str, screen: Option<&eggos_toolkit::window::ScreenName>) -> Text<64> {
+    let mut words = Text::<64>::new();
+    let _ = match screen {
+        Some(screen) => write!(words, "{label} of {}", screen.name.as_str()),
+        None => words.write_str(label),
+    };
+    words
 }
 
 /// The `display.main` values the `Main screen` dropdown offers, as its options name them:
@@ -398,15 +534,17 @@ fn screens_lines(facts: &Facts) -> (Text<160>, Text<160>) {
         let _ = write!(second, " {verb} the same picture");
         let only = others.first().filter(|_| others.len() == 1);
         match only {
-            Some(other) if other.width < main.width || other.height < main.height => {
-                let _ = second.write_str(", cut to its size.");
+            Some(other) if (other.width, other.height) == (main.width, main.height) => {
+                let _ = second.write_str(".");
             }
-            Some(other) if other.width > main.width || other.height > main.height => {
-                let _ = write!(
-                    second,
-                    ", with black past {} \u{d7} {}.",
-                    main.width, main.height
-                );
+            Some(other)
+                if u64::from(other.width) * u64::from(main.height)
+                    == u64::from(main.width) * u64::from(other.height) =>
+            {
+                let _ = second.write_str(", scaled to its size.");
+            }
+            Some(_) => {
+                let _ = second.write_str(", with black beside it.");
             }
             _ => {
                 let _ = second.write_str(".");
@@ -414,10 +552,10 @@ fn screens_lines(facts: &Facts) -> (Text<160>, Text<160>) {
         }
         return (first, second);
     }
-    let _ = second.write_str(SIDE_WORDS[side.min(3)]);
-    let _ = match others.len() > 1 {
-        true => second.write_str(", in a row: "),
-        false => second.write_str(": "),
+    let _ = match (is_placed(facts), others.len() > 1) {
+        (true, _) => second.write_str("Placed as drawn: "),
+        (false, true) => write!(second, "{}, in a row: ", SIDE_WORDS[side.min(3)]),
+        (false, false) => write!(second, "{}: ", SIDE_WORDS[side.min(3)]),
     };
     for (index, other) in others.iter().enumerate() {
         if index > 0 {
@@ -429,12 +567,7 @@ fn screens_lines(facts: &Facts) -> (Text<160>, Text<160>) {
     (first, second)
 }
 
-const SCREEN_PLACES: [&str; 4] = [
-    "right of main",
-    "left of main",
-    "above main",
-    "below main",
-];
+const SCREEN_PLACES: [&str; 4] = ["right of main", "left of main", "above main", "below main"];
 
 /// Writes the `Screens` list (#236): a `list` valued with the count, under element `parent`,
 /// and one `list-item` a screen, named for it and valued with its size and its place (`main`,
@@ -460,14 +593,19 @@ pub fn describe_screens(
         return;
     }
     let [arrangement, _, side] = facts.screen_settings;
+    let areas = screen_areas(facts);
+    let placed = is_placed(facts);
     for (index, screen) in screens.iter().enumerate() {
-        let place = match (screen.main, arrangement) {
-            (true, _) => "main",
-            (false, 1) => "mirroring",
-            (false, _) => SCREEN_PLACES[side.min(3)],
-        };
         let mut value = Text::<64>::new();
-        let _ = write!(value, "{} \u{d7} {}, {place}", screen.width, screen.height);
+        let _ = write!(value, "{} \u{d7} {}, ", screen.width, screen.height);
+        let _ = match (screen.main, arrangement) {
+            (true, _) => value.write_str("main"),
+            (false, 1) => value.write_str("mirroring"),
+            (false, _) if placed => {
+                write!(value, "at {},{} from main", areas[index].x, areas[index].y)
+            }
+            (false, _) => value.write_str(SCREEN_PLACES[side.min(3)]),
+        };
         let id = EXTRA_ELEMENTS + 1 + index as u32;
         let item = Element::new(id, EXTRA_ELEMENTS, Role::ListItem, nowhere)
             .named(screen.name.as_str().as_bytes())
@@ -514,6 +652,7 @@ impl DisplayPane {
             Key::DisplayArrangement => Some(self.screens.arrangement),
             Key::DisplayMain => Some(self.screens.main),
             Key::DisplayOthers => Some(self.screens.others),
+            Key::DisplayPlacement => Some(self.screens.picture),
             _ => None,
         }
     }
@@ -577,6 +716,36 @@ impl DisplayPane {
         );
         let first_line = label(tree, pane, PADDING, row(3), "");
         let second_line = label(tree, pane, PADDING, row(3) + 20, "");
+        let picture = add(
+            tree,
+            pane,
+            Place::at(
+                PADDING,
+                PICTURE_TOP,
+                Length::Px(PICTURE_WIDTH),
+                Length::Px(PICTURE_HEIGHT),
+            ),
+            Kind::Boxes(Boxes::new("Screen positions")),
+        );
+        let own_scale_label = label(tree, pane, PADDING, OWN_SCALE_TOP, "");
+        let own_scale = add(
+            tree,
+            pane,
+            from_right(PADDING, OWN_SCALE_TOP - 6, ROTATION_WIDTH, CONTROL_HEIGHT),
+            Kind::dropdown("Scale of the chosen screen", &OWN_SCALES, 0),
+        );
+        let own_rotation_label = label(tree, pane, PADDING, OWN_ROTATION_TOP, "");
+        let own_rotation = add(
+            tree,
+            pane,
+            from_right(
+                PADDING,
+                OWN_ROTATION_TOP - 6,
+                ROTATION_WIDTH,
+                CONTROL_HEIGHT,
+            ),
+            Kind::dropdown("Rotation of the chosen screen", &OWN_ROTATIONS, 0),
+        );
         let screens = ScreenRows {
             arrangement_label,
             arrangement,
@@ -586,6 +755,11 @@ impl DisplayPane {
             others,
             first_line,
             second_line,
+            picture,
+            own_scale_label,
+            own_scale,
+            own_rotation_label,
+            own_rotation,
         };
         let pointer_top = ONE_SCREEN_POINTER_TOP;
         let pointer_label = label(tree, pane, PADDING, pointer_top, "Pointer");
@@ -648,6 +822,11 @@ impl DisplayPane {
             rows.others_label,
             rows.others,
             rows.second_line,
+            rows.picture,
+            rows.own_scale_label,
+            rows.own_scale,
+            rows.own_rotation_label,
+            rows.own_rotation,
         ] {
             tree.set_shown(widget, several);
         }
@@ -671,6 +850,20 @@ impl DisplayPane {
                     rows.others,
                     from_right(PADDING, row(2) - 6, ROTATION_WIDTH, CONTROL_HEIGHT),
                 );
+                let sized = |y: i32| {
+                    Place::at(
+                        PADDING,
+                        y,
+                        Length::Px(PICTURE_WIDTH),
+                        Length::Px(PICTURE_HEIGHT),
+                    )
+                };
+                let chooser = |y: i32| from_right(PADDING, y - 6, ROTATION_WIDTH, CONTROL_HEIGHT);
+                tree.set_place(rows.picture, sized(PICTURE_TOP));
+                tree.set_place(rows.own_scale_label, line(OWN_SCALE_TOP));
+                tree.set_place(rows.own_scale, chooser(OWN_SCALE_TOP));
+                tree.set_place(rows.own_rotation_label, line(OWN_ROTATION_TOP));
+                tree.set_place(rows.own_rotation, chooser(OWN_ROTATION_TOP));
                 let (first_top, pointer_top) = match several {
                     true => (row(3), SEVERAL_SCREENS_POINTER_TOP),
                     false => (SCREENS_TOP, ONE_SCREEN_POINTER_TOP),
@@ -696,8 +889,16 @@ impl DisplayPane {
                 tree.set_place(rows.main, control(524));
                 tree.set_place(rows.others_label, line(584));
                 tree.set_place(rows.others, control(608));
+                tree.set_place(
+                    rows.picture,
+                    Place::at(PADDING, 716, Length::Px(c), Length::Px(PICTURE_HEIGHT)),
+                );
+                tree.set_place(rows.own_scale_label, line(868));
+                tree.set_place(rows.own_scale, control(892));
+                tree.set_place(rows.own_rotation_label, line(952));
+                tree.set_place(rows.own_rotation, control(976));
                 let (first_top, pointer_top) = match several {
-                    true => (668, 736),
+                    true => (668, 1044),
                     false => (416, 456),
                 };
                 tree.set_place(rows.first_line, line(first_top));
@@ -722,7 +923,7 @@ impl DisplayPane {
     /// The pane's height on a narrow page with `facts`' screens.
     fn narrow_height(facts: &Facts) -> i32 {
         match Self::several_screens(facts) {
-            true => 892,
+            true => 1200,
             false => 612,
         }
     }
@@ -731,7 +932,17 @@ impl DisplayPane {
         let rows = self.screens;
         let [arrangement, chosen_main, side] = facts.screen_settings;
         tree.set_selected(rows.arrangement, arrangement.min(1));
-        tree.set_selected(rows.others, side.min(3));
+        let placed = is_placed(facts);
+        tree.change(rows.others, |kind| {
+            if let Kind::Dropdown(dropdown) = kind {
+                dropdown.options = match placed {
+                    true => &OTHERS_PLACED,
+                    false => &OTHERS_OPTIONS,
+                };
+                dropdown.selected = dropdown.selected.min(dropdown.options.len() - 1);
+            }
+        });
+        tree.set_selected(rows.others, if placed { PLACED } else { side.min(3) });
         tree.set_enabled(rows.others, arrangement == 0);
         let (options, values) = main_values(facts);
         tree.change(rows.main, |kind| {
@@ -744,6 +955,7 @@ impl DisplayPane {
             .position(|&value| value == chosen_main)
             .unwrap_or(0);
         tree.set_selected(rows.main, shown);
+        self.show_picture(tree, facts);
         let (first, second) = screens_lines(facts);
         show_status(
             tree,
@@ -755,6 +967,111 @@ impl DisplayPane {
             rows.second_line,
             Some((second.as_str(), Token::TextDim)),
         );
+    }
+
+    fn show_picture(&self, tree: &mut WidgetTree<CAPACITY>, facts: &Facts) {
+        let main = main_index(facts);
+        let mirrored = facts.screen_settings[0] == 1;
+        let boxes: alloc::vec::Vec<PlacedBox> = facts
+            .screens()
+            .iter()
+            .zip(screen_areas(facts))
+            .map(|(screen, area)| PlacedBox {
+                label: screen.name,
+                place: Rect::new(area.x, area.y, area.width, area.height),
+            })
+            .collect();
+        let untouched = tree
+            .kind(self.screens.picture)
+            .is_some_and(|kind| matches!(kind, Kind::Boxes(held) if held.boxes().is_empty()));
+        tree.show_boxes(self.screens.picture, &boxes, main);
+        if untouched && boxes.len() > 1 {
+            tree.set_selected(self.screens.picture, usize::from(main == 0));
+        }
+        tree.set_enabled(self.screens.picture, !mirrored);
+        self.show_own(tree, facts);
+    }
+
+    fn chosen_screen(&self, tree: &WidgetTree<CAPACITY>) -> usize {
+        tree.selected(self.screens.picture).unwrap_or(0)
+    }
+
+    /// The scale and rotation of the screen chosen in the picture; the main screen's are the
+    /// pane's own rows above.
+    fn show_own(&self, tree: &mut WidgetTree<CAPACITY>, facts: &Facts) {
+        let rows = self.screens;
+        let chosen = self.chosen_screen(tree);
+        let screen = facts.screens().get(chosen);
+        let own = screen.and_then(|screen| facts.placement.of(screen.name.as_str().as_bytes()));
+        let is_main = chosen == main_index(facts);
+        let mirrored = facts.screen_settings[0] == 1;
+        tree.set_text(rows.own_scale_label, own_words("Scale", screen).as_str());
+        tree.set_text(
+            rows.own_rotation_label,
+            own_words("Rotation", screen).as_str(),
+        );
+        let (scale, degrees) = match is_main {
+            true => (
+                facts.scale_in_force as usize,
+                eggos_settings_file::rotation_degrees(facts.rotation),
+            ),
+            false => (
+                own.and_then(|own| own.scale).unwrap_or(0) as usize,
+                own.map_or(0, |own| own.degrees),
+            ),
+        };
+        tree.set_selected(rows.own_scale, scale.min(OWN_SCALES.len() - 1));
+        tree.set_selected(rows.own_rotation, (degrees / 90) as usize);
+        tree.set_enabled(rows.own_scale, !is_main && !mirrored);
+        tree.set_enabled(rows.own_rotation, !is_main);
+    }
+
+    fn own_change(
+        &self,
+        tree: &WidgetTree<CAPACITY>,
+        facts: &Facts,
+        change: impl FnOnce(PlacedScreen) -> PlacedScreen,
+    ) -> Option<Request> {
+        let screen = facts.screens().get(self.chosen_screen(tree))?;
+        let name = screen.name.as_str().as_bytes();
+        let own = match facts.placement.of(name) {
+            Some(own) => *own,
+            None => PlacedScreen::named(name)?,
+        };
+        let mut placement = facts.placement;
+        let held = placement.set(change(own));
+        (held && placement != facts.placement).then_some(Request::SetScreenPlacement(placement))
+    }
+
+    /// What a response of the screens' picture or of the chosen screen's rows asks for (#236);
+    /// `None` when the response is another widget's.
+    pub fn respond_to_picture(
+        &self,
+        tree: &mut WidgetTree<CAPACITY>,
+        response: Response,
+        facts: &Facts,
+    ) -> Option<Option<Request>> {
+        let rows = self.screens;
+        match response {
+            Response::Chosen(id, _) if id == rows.picture => {
+                self.show_own(tree, facts);
+                Some(None)
+            }
+            Response::Moved(id, index, corner) if id == rows.picture => Some(
+                placement_after_move(facts, index, corner)
+                    .filter(|placement| *placement != facts.placement)
+                    .map(Request::SetScreenPlacement),
+            ),
+            Response::Chosen(id, choice) if id == rows.own_scale => {
+                let scale = (choice > 0).then_some(choice as u32);
+                Some(self.own_change(tree, facts, |own| PlacedScreen { scale, ..own }))
+            }
+            Response::Chosen(id, choice) if id == rows.own_rotation => {
+                let degrees = choice.min(3) as u32 * 90;
+                Some(self.own_change(tree, facts, |own| PlacedScreen { degrees, ..own }))
+            }
+            _ => None,
+        }
     }
 
     /// The screens changed (#231): the rows show or hide and move, and say what is on the
@@ -1043,8 +1360,8 @@ impl DisplayPane {
                 )
             }
             Response::Chosen(id, choice) if id == self.screens.others => Reply::Done(
-                (choice != facts.screen_settings[2])
-                    .then_some(Request::SetDisplayScreens(2, choice)),
+                (choice < PLACED && (choice != facts.screen_settings[2] || is_placed(facts)))
+                    .then_some(Request::SetDisplayScreens(OTHERS_KEY, choice)),
             ),
             Response::Chosen(id, choice) if id == self.layout => {
                 Reply::Done((choice != facts.form_setting).then_some(Request::SetShellForm(choice)))
@@ -1296,6 +1613,41 @@ impl InputPanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_screen_is_placed_against_the_main_one() {
+        let facts = Facts {
+            screen_count: 2,
+            scale_in_force: 1,
+            rotation: 0,
+            ..Facts::example()
+        };
+        let areas = screen_areas(&facts);
+        assert_eq!((areas[1].x, areas[1].y), (1280, 0));
+        let placement = placement_after_move(&facts, 1, (-1900, 20)).unwrap();
+        assert_eq!(placement.of(b"HDMI 1").unwrap().at, Some((-1920, 0)));
+        assert_eq!(placement.of(b"Built-in").unwrap().at, Some((0, 0)));
+        let placed = Facts { placement, ..facts };
+        assert!(is_placed(&placed));
+        let (_, second) = screens_lines(&placed);
+        assert_eq!(second.as_str(), "Placed as drawn: HDMI 1 1920 \u{d7} 1080.");
+        let main_moved = placement_after_move(&placed, 0, (-3200, 0)).unwrap();
+        assert_eq!(main_moved.of(b"HDMI 1").unwrap().at, Some((1280, 0)));
+    }
+
+    #[test]
+    fn a_mirror_of_another_shape_is_said_to_have_black_beside_it() {
+        let facts = Facts {
+            screen_count: 2,
+            screen_settings: [1, 0, 0],
+            ..Facts::example()
+        };
+        let (_, second) = screens_lines(&facts);
+        assert_eq!(
+            second.as_str(),
+            "HDMI 1 1920 \u{d7} 1080 shows the same picture, with black beside it."
+        );
+    }
 
     #[test]
     fn two_screens_are_listed_for_an_agent_with_their_sizes_and_places() {

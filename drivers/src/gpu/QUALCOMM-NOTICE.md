@@ -111,3 +111,7 @@ GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWE
 ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
 OF THE POSSIBILITY OF SUCH DAMAGE.
+
+HDMI 2.0 scrambling on the MSM8996 (#237): the transmitter's scrambler and data path bits and the
+order of the SCDC writes were learned from the MSM 3.18 kernel's `mdss_hdmi_panel.c`,
+`mdss_hdmi_tx.c` and `mdss_hdmi_util.c` (GPL-2.0); no code was copied.

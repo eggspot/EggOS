@@ -6,6 +6,7 @@
 
 pub use super::hdmi_sink::{
     HdmiSink, SCRAMBLING_ABOVE_KHZ, audio_infoframe, avi_infoframe, hdmi_sink, scdc_tmds_config,
+    sink_takes,
 };
 use crate::io::RegisterIo;
 
@@ -160,19 +161,22 @@ pub fn write_scdc<R: RegisterIo>(
 }
 
 /// The deepest colour (bits a component: 12, 10 or 8) `sink` takes at `pixel_khz` within its
-/// TMDS limit and the source's `source_max_khz`, with its TMDS character rate.
-pub fn deep_colour(sink: &HdmiSink, pixel_khz: u32, source_max_khz: u32) -> (u32, u32) {
-    let limit = sink.max_tmds_khz.min(source_max_khz);
+/// TMDS limit and the source's `source_max_khz`, with its TMDS character rate; `None` when not
+/// even 8 bits fit.
+pub fn deep_colour(sink: &HdmiSink, pixel_khz: u32, source_max_khz: u32) -> Option<(u32, u32)> {
     let fits = |bits: u32| {
         let tmds = pixel_khz * bits / 8;
-        let scrambled_ok = tmds <= SCRAMBLING_ABOVE_KHZ || sink.scdc;
-        (tmds <= limit && scrambled_ok).then_some(tmds)
+        let deep_ok = bits == 8 || tmds <= sink.deep_colour_limit_khz();
+        (tmds <= source_max_khz && deep_ok && sink_takes(sink, tmds)).then_some(tmds)
     };
-    [(12, sink.deep_colour_36), (10, sink.deep_colour_30), (8, true)]
-        .into_iter()
-        .filter(|(_, offered)| *offered)
-        .find_map(|(bits, _)| fits(bits).map(|tmds| (bits, tmds)))
-        .unwrap_or((8, pixel_khz))
+    [
+        (12, sink.deep_colour_36),
+        (10, sink.deep_colour_30),
+        (8, true),
+    ]
+    .into_iter()
+    .filter(|(_, offered)| *offered)
+    .find_map(|(bits, _)| fits(bits).map(|tmds| (bits, tmds)))
 }
 
 /// `frame` as the data island packet registers take it: little-endian words, zero-padded.
@@ -300,13 +304,34 @@ mod tests {
         extension[12..20].copy_from_slice(&[0x67, 0xd8, 0x5d, 0xc4, 0x01, 0x78, 0x80, 0x00]);
         let sink = hdmi_sink(&extension);
         assert!(sink.deep_colour_30 && sink.deep_colour_36 && sink.scdc);
-        assert_eq!(sink.max_tmds_khz, 600_000);
-        assert_eq!(deep_colour(&sink, 297_000, 600_000), (12, 445_500));
-        assert_eq!(deep_colour(&HdmiSink::default(), 148_500, 600_000), (8, 148_500));
+        assert_eq!(sink.max_tmds_khz, Some(600_000));
+        assert_eq!(deep_colour(&sink, 297_000, 600_000), Some((12, 445_500)));
+        let plain = HdmiSink::default();
+        assert_eq!(deep_colour(&plain, 148_500, 600_000), Some((8, 148_500)));
         let avi = avi_infoframe(16);
         assert_eq!(avi.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)), 0);
         assert_eq!(dip_words(&avi)[0] & 0xff_ffff, 0x0d_0282);
     }
+
+    #[test]
+    fn a_4k60_mode_past_a_300_mhz_source_or_on_a_sink_without_scdc_fits_at_no_depth() {
+        let mut sink = HdmiSink {
+            max_tmds_khz: Some(600_000),
+            deep_colour_30: true,
+            deep_colour_36: true,
+            scdc: true,
+            hdmi: true,
+            ..HdmiSink::default()
+        };
+        assert_eq!(deep_colour(&sink, 594_000, 594_000), Some((8, 594_000)));
+        assert_eq!(deep_colour(&sink, 594_000, 300_000), None);
+        assert_eq!(deep_colour(&sink, 148_500, 300_000), Some((12, 222_750)));
+        sink.scdc = false;
+        assert_eq!(deep_colour(&sink, 594_000, 594_000), None);
+        sink.max_tmds_khz = Some(225_000);
+        assert_eq!(deep_colour(&sink, 297_000, 594_000), None);
+    }
+
     use core::cell::RefCell;
     use std::collections::VecDeque;
 

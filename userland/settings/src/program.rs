@@ -35,15 +35,13 @@ use eggos_settings::command::{
 use eggos_settings::components_pane::{ComponentJob, ComponentsRead};
 use eggos_settings::edition_choice::{self, EditionFacts, StoreReach};
 use eggos_settings::facts::Facts;
-use eggos_settings::managed::PolicyFile;
-use eggos_settings_file::policy;
 use eggos_settings::first_run::{self, FirstRunRequest, FirstRunWindow};
 use eggos_settings::grant_prompt::{self as prompt, GrantPrompt, allowed_always};
 use eggos_settings::keys::APPEARANCE_THEME;
 use eggos_settings::keys::{
-    DeviceChange, DeviceField, DisplayChange, InputChange, KeyboardChoice, KeysChange,
-    ReaderChange,
+    DeviceChange, DeviceField, DisplayChange, InputChange, KeyboardChoice, KeysChange, ReaderChange,
 };
+use eggos_settings::managed::PolicyFile;
 use eggos_settings::network_view::NetworkRead;
 use eggos_settings::settings_window::{
     ABOUT, CAPACITY, DATE_AND_TIME, DEFAULT_SIZE, KEYBOARD, MINIMUM_SIZE, NETWORK, POWER, Request,
@@ -54,6 +52,8 @@ use eggos_settings::task_manager::{
 };
 use eggos_settings::wifi_section;
 use eggos_settings_file::clock_sync::{self, Record};
+use eggos_settings_file::placement::{PLACEMENT_CAPACITY, Placement};
+use eggos_settings_file::policy;
 use eggos_settings_file::{
     self as settings_file, DIRECTORIES, DisplayAccessibility, InputPreferences, KeyAccessibility,
     LARGEST, PATH, TEMPORARY_PATH_CAPACITY, TIME_AUTOMATIC,
@@ -464,18 +464,15 @@ fn pem_problem(file: WifiFile, path: &str, bytes: &[u8]) -> Option<alloc::string
             Err(eggos_tls::private_key::KeyError::Unsupported) => Some(
                 alloc::string::String::from("EggOS takes P-256 private keys only for now."),
             ),
-            Err(eggos_tls::private_key::KeyError::Encrypted) => Some(
-                alloc::string::String::from("The private key must not have a passphrase."),
-            ),
+            Err(eggos_tls::private_key::KeyError::Encrypted) => Some(alloc::string::String::from(
+                "The private key must not have a passphrase.",
+            )),
             Err(_) => Some(alloc::format!("{name} is not a PEM private key.")),
         },
     }
 }
 
-fn read_pem_file(
-    file: WifiFile,
-    path: &str,
-) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+fn read_pem_file(file: WifiFile, path: &str) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
     let mut bytes = alloc::vec![0u8; LARGEST_PEM_FILE];
     match read_file(path, &mut bytes) {
         Ok(length) => {
@@ -503,14 +500,8 @@ fn pick_pem(file: WifiFile, current: &str) -> Option<alloc::string::String> {
         .rsplit_once('/')
         .map(|(folder, _)| folder)
         .filter(|folder| !folder.is_empty());
-    let mut arguments: alloc::vec::Vec<&[u8]> = alloc::vec![
-        b"pick",
-        b"open",
-        b"--title",
-        title,
-        b"--filter",
-        PEM_FILTER,
-    ];
+    let mut arguments: alloc::vec::Vec<&[u8]> =
+        alloc::vec![b"pick", b"open", b"--title", title, b"--filter", PEM_FILTER,];
     if let Some(folder) = folder {
         arguments.extend([&b"--folder"[..], folder.as_bytes()]);
     }
@@ -589,8 +580,12 @@ fn save_sign_in(
         path_of(WIFI_CA_COPY),
         sign_in.domain.as_str()
     );
-    write_file_with_mode(c"/var/lib/eggos/wifi.conf", WIFI_SETTINGS_MODE, text.as_bytes())
-        .map_err(|error| (None, errno_words(error)))
+    write_file_with_mode(
+        c"/var/lib/eggos/wifi.conf",
+        WIFI_SETTINGS_MODE,
+        text.as_bytes(),
+    )
+    .map_err(|error| (None, errno_words(error)))
 }
 
 fn wifi_chosen() -> Option<alloc::string::String> {
@@ -860,7 +855,9 @@ fn ownership(path: &str, kind: u32) -> Option<policy::Ownership> {
     )
     .ok()?;
     let owner = u32::from_ne_bytes(record[STATX_OWNER..STATX_OWNER + 4].try_into().ok()?);
-    let mode = u32::from(u16::from_ne_bytes(record[STATX_MODE..STATX_MODE + 2].try_into().ok()?));
+    let mode = u32::from(u16::from_ne_bytes(
+        record[STATX_MODE..STATX_MODE + 2].try_into().ok()?,
+    ));
     Some(policy::Ownership {
         right_kind: mode & FILE_KIND_MASK == kind,
         owner,
@@ -917,7 +914,9 @@ fn policy_file() -> PolicyFile {
     if let Some(why) = policy::distrust(file, folder, &text[..length]) {
         return PolicyFile::Untrusted(why);
     }
-    PolicyFile::Trusted(String::from(core::str::from_utf8(&text[..length]).unwrap_or("")))
+    PolicyFile::Trusted(String::from(
+        core::str::from_utf8(&text[..length]).unwrap_or(""),
+    ))
 }
 
 fn home_is_on_a_disk() -> bool {
@@ -1028,6 +1027,7 @@ fn facts(server: Option<&WindowServer>) -> Facts {
         screens: screens.0,
         screen_count: screens.1,
         screen_settings: screen_settings(&file[..length]),
+        placement: Placement::of_file(&file[..length]),
     }
 }
 
@@ -1043,6 +1043,32 @@ fn screens_key(key: u32) -> (&'static str, &'static [&'static str]) {
             &settings_file::DISPLAY_OTHERS_SIDES,
         ),
     }
+}
+
+fn save_placement(placement: &Placement) -> Result<(), Errno> {
+    let mut text = [0u8; PLACEMENT_CAPACITY];
+    let value = placement.write(&mut text).ok_or(Errno::EINVAL)?;
+    save_through_a_temporary_file(settings_file::placement::DISPLAY_PLACEMENT, value)
+}
+
+fn save_screens_setting(key: u32, index: usize) -> Result<(), Errno> {
+    let (name, values) = screens_key(key);
+    save_through_a_temporary_file(name, values[index.min(values.len() - 1)])?;
+    if key != crate::input_panes::OTHERS_KEY {
+        return Ok(());
+    }
+    let mut file = [0u8; LARGEST + 1];
+    let length = saved_settings(&mut file);
+    let placement = Placement::of_file(&file[..length]);
+    match placement.without_places() {
+        kept if kept == placement => Ok(()),
+        kept => save_placement(&kept),
+    }
+}
+
+fn apply_placement(server: &WindowServer, placement: &Placement) -> Result<(), Errno> {
+    let mut text = [0u8; PLACEMENT_CAPACITY];
+    server.set_screen_placement(placement.write(&mut text).ok_or(Errno::EINVAL)?)
 }
 
 fn screen_settings(file: &[u8]) -> [usize; 3] {
@@ -1468,9 +1494,23 @@ impl command::Machine for Machine {
     }
 
     fn save_screens(&mut self, key: u32, index: usize) -> Result<(), &'static [u8]> {
-        let (name, values) = screens_key(key);
-        save_through_a_temporary_file(name, values[index.min(values.len() - 1)])
-            .map_err(Errno::message)
+        save_screens_setting(key, index).map_err(Errno::message)
+    }
+
+    fn save_placement(&mut self, placement: &Placement) -> Result<(), &'static [u8]> {
+        save_placement(placement).map_err(Errno::message)
+    }
+
+    fn apply_placement(&mut self, placement: &Placement) -> Result<(), &'static [u8]> {
+        let opened;
+        let server = match self.server.as_ref() {
+            Some(server) => server,
+            None => {
+                opened = WindowServer::open().map_err(Errno::message)?;
+                &opened
+            }
+        };
+        apply_placement(server, placement).map_err(Errno::message)
     }
 
     fn apply_screens(&mut self, key: u32, index: usize) -> Result<(), &'static [u8]> {
@@ -1532,9 +1572,8 @@ impl command::Machine for Machine {
             (None, Some(on)) => LinkChange::Wake(on),
             (None, None) => return Ok(()),
         };
-        set_link(change).map_err(|errno| {
-            eggos_settings::network_pane::refusal_words(errno, mtu.is_some())
-        })
+        set_link(change)
+            .map_err(|errno| eggos_settings::network_pane::refusal_words(errno, mtu.is_some()))
     }
 
     fn apply_profile(&mut self, index: usize) -> Result<(), &'static [u8]> {
@@ -1617,11 +1656,7 @@ impl command::Machine for Machine {
         }
     }
 
-    fn save_device_input(
-        &mut self,
-        device: u8,
-        change: DeviceChange,
-    ) -> Result<(), &'static [u8]> {
+    fn save_device_input(&mut self, device: u8, change: DeviceChange) -> Result<(), &'static [u8]> {
         save_device_change(device, change).map_err(Errno::message)
     }
 
@@ -1661,9 +1696,7 @@ impl command::Machine for Machine {
             }
         };
         match server {
-            Some(server) => server
-                .set_lid_action(action as u32)
-                .map_err(Errno::message),
+            Some(server) => server.set_lid_action(action as u32).map_err(Errno::message),
             None => Ok(()),
         }
     }
@@ -2024,9 +2057,7 @@ impl Application<CAPACITY> for Settings {
                 self.window.display_rotation_saved(index, saved, applied);
             }
             Some(Request::SetDisplayScreens(key, index)) => {
-                let (name, values) = screens_key(key);
-                let value = values[index.min(values.len() - 1)];
-                let saved = save_through_a_temporary_file(name, value);
+                let saved = save_screens_setting(key, index);
                 let applied = match (saved, self.server.as_ref()) {
                     (Ok(()), Some(server)) => server.set_screens(key, index as u32),
                     (Ok(()), None) => Err(Errno::EIO),
@@ -2034,6 +2065,16 @@ impl Application<CAPACITY> for Settings {
                 };
                 self.window
                     .display_screens_saved(key, index, saved, applied);
+            }
+            Some(Request::SetScreenPlacement(placement)) => {
+                let saved = save_placement(&placement);
+                let applied = match (saved, self.server.as_ref()) {
+                    (Ok(()), Some(server)) => apply_placement(server, &placement),
+                    (Ok(()), None) => Err(Errno::EIO),
+                    (Err(error), _) => Err(error),
+                };
+                self.window
+                    .screen_placement_saved(placement, saved, applied);
             }
             Some(Request::SetDisplayResolution(size)) => {
                 self.window
@@ -2215,8 +2256,11 @@ impl Application<CAPACITY> for Settings {
                 match pick_pem(file, current.as_str()) {
                     Some(path) => {
                         let problem = read_pem_file(file, &path).err();
-                        self.window
-                            .wifi_file_chosen(file, Some((&path, problem.as_deref())), now_ms);
+                        self.window.wifi_file_chosen(
+                            file,
+                            Some((&path, problem.as_deref())),
+                            now_ms,
+                        );
                     }
                     None => self.window.wifi_file_chosen(file, None, now_ms),
                 }
@@ -2357,8 +2401,11 @@ impl Application<CAPACITY> for Settings {
             .unwrap_or_default();
         let mut file = [0u8; LARGEST + 1];
         let length = saved_settings(&mut file);
-        self.window
-            .screens_changed(screens, screen_settings(&file[..length]));
+        self.window.screens_changed(
+            screens,
+            screen_settings(&file[..length]),
+            Placement::of_file(&file[..length]),
+        );
     }
 
     fn focused(&mut self, _now_ms: u32) {
@@ -2857,7 +2904,14 @@ fn sound_exchange(socket: usize, request: &eggos_soundd::protocol::Request, end:
     while length < reply.len() {
         let read = syscall(
             number::READ,
-            [socket, reply[length..].as_mut_ptr() as usize, reply.len() - length, 0, 0, 0],
+            [
+                socket,
+                reply[length..].as_mut_ptr() as usize,
+                reply.len() - length,
+                0,
+                0,
+                0,
+            ],
         );
         match read {
             Ok(0) | Err(_) => break,
@@ -3014,11 +3068,7 @@ fn edition_facts() -> EditionFacts {
     EditionFacts {
         recorded,
         plans: core::array::from_fn(|at| {
-            edition_choice::plan(
-                &eggos_components::editions::EDITIONS[at],
-                index,
-                &installed,
-            )
+            edition_choice::plan(&eggos_components::editions::EDITIONS[at], index, &installed)
         }),
         free_bytes,
         store: match (store.is_some(), network_up) {

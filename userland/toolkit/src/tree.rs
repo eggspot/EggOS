@@ -10,8 +10,8 @@ use crate::input::{Input, Modifiers, MouseButton, key};
 use crate::text::Text;
 use crate::text_area::Store;
 use crate::text_keys;
-use crate::undo::{self, AreaHistory, EditKind, FieldHistory};
 use crate::theme::{self, Palette};
+use crate::undo::{self, AreaHistory, EditKind, FieldHistory};
 use crate::widget::{
     self, DropMode, Field, FieldKey, FormFactor, Horizontal, Kind, Length, List, Look, Place,
     SortOrder, THUMB, THUMB_X, WHEEL_STEP, card_rect, caret_rect, radio_rect, scroll_bar,
@@ -48,6 +48,9 @@ pub enum Response {
     Edited(WidgetId),
     /// A slider's value changed to this, by a key, a click or a step of a drag (D199).
     Adjusted(WidgetId, i32),
+    /// A box of a picture was dragged, or sent with Shift and an arrow key, to this place in the
+    /// program's units: show the boxes where they end up (#236).
+    Moved(WidgetId, usize, (i32, i32)),
     /// A text field's selection was copied: give [`WidgetTree::copied`] to the clipboard.
     Copied(WidgetId),
     /// A text field's selection was copied, then removed: give [`WidgetTree::copied`] to the
@@ -113,6 +116,8 @@ pub enum PointerShape {
     /// While a drag is in progress (the server's shape 7).
     Hand,
 }
+
+const CARRY_THRESHOLD: i32 = 3;
 
 mod drags;
 mod elements;
@@ -184,6 +189,7 @@ pub struct WidgetTree<const N: usize, const A: usize = 0> {
     key_pressed: Option<WidgetId>,
     drag: Option<Drag>,
     slide: Option<(WidgetId, i32)>,
+    carry: Option<(WidgetId, (i32, i32))>,
     selecting: Option<WidgetId>,
     handles: Option<handles::Handles>,
     popup: Option<WidgetId>,
@@ -252,6 +258,7 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
             key_pressed: None,
             drag: None,
             slide: None,
+            carry: None,
             selecting: None,
             handles: None,
             popup: None,
@@ -553,6 +560,7 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
             Kind::Dropdown(dropdown) => Some(dropdown.selected),
             Kind::Table(table) => Some(table.selected),
             Kind::Outline(outline) => Some(outline.selected),
+            Kind::Boxes(boxes) => Some(boxes.selected),
             Kind::Checkbox { checked, .. } => Some(usize::from(*checked)),
             _ => None,
         }
@@ -585,6 +593,7 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
             Kind::Checkbox { checked, .. } => *checked = index != 0,
             Kind::Table(table) if index < table.rows => table.selected = index,
             Kind::Outline(outline) if index < outline.rows => outline.selected = index,
+            Kind::Boxes(boxes) if index < boxes.boxes().len() => boxes.selected = index,
             _ => {}
         });
         self.keep_selection_visible(id);
@@ -723,7 +732,11 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
             return;
         }
         let previous = canvas.narrow(reach);
-        canvas.lock(cell.x, cell.y, self.palette.get(crate::theme::Token::TextDim));
+        canvas.lock(
+            cell.x,
+            cell.y,
+            self.palette.get(crate::theme::Token::TextDim),
+        );
         canvas.restore(previous);
     }
 
@@ -1365,6 +1378,7 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
             },
             Kind::Table(table) => table.part_at(node.rect, x, y)?,
             Kind::Outline(outline) => outline.part_at(node.rect, x, y)?,
+            Kind::Boxes(boxes) => boxes.box_at(node.rect, x, y)?,
             Kind::MenuBar(bar) => bar.title_at(node.rect, x, y)?,
             Kind::TextArea(_) => match self.bar_of(id, false) {
                 Some((track, _)) if track.contains(x, y) => THUMB,
@@ -1587,6 +1601,10 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
                 if let Some((id, grab)) = self.slide {
                     return self.slide_to(id, x - grab);
                 }
+                if let Some((id, start)) = self.carry {
+                    self.carry_to(id, Some((x - start.0, y - start.1)));
+                    return Response::Nothing;
+                }
                 if self.handles_moved(x, y, time_ms) {
                     return Response::Nothing;
                 }
@@ -1737,6 +1755,7 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
                 }
                 self.pressed_inside = false;
                 self.slide = None;
+                self.cancel_carry();
                 self.selecting = None;
                 self.drag = None;
                 Response::Nothing
@@ -2056,6 +2075,14 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
             }
             Some(Kind::Table(_)) => self.table_pressed(id, target.part, x, y, time_ms, double),
             Some(Kind::Outline(_)) => self.outline_pressed(id, target.part, double),
+            Some(Kind::Boxes(boxes)) => {
+                self.carry = Some((id, (x, y)));
+                if boxes.selected == target.part {
+                    return Response::Nothing;
+                }
+                self.set_selected(id, target.part);
+                Response::Chosen(id, target.part)
+            }
             Some(Kind::TextArea(_)) => {
                 self.area_pressed(id, x, y, time_ms);
                 self.selecting = Some(id);
@@ -2194,6 +2221,77 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
         }
     }
 
+    fn carry_to(&mut self, id: WidgetId, moved: Option<(i32, i32)>) {
+        let far = |(x, y): &(i32, i32)| x.abs().max(y.abs()) >= CARRY_THRESHOLD;
+        self.change(id, |kind| {
+            if let Kind::Boxes(boxes) = kind {
+                boxes.carry(moved.filter(far));
+            }
+        });
+    }
+
+    fn cancel_carry(&mut self) -> bool {
+        match self.carry.take() {
+            Some((id, _)) => {
+                self.carry_to(id, None);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn box_dropped(&mut self, id: WidgetId) -> Response {
+        let (Some(Kind::Boxes(boxes)), Some(rect)) = (self.kind(id).copied(), self.rect(id)) else {
+            return Response::Nothing;
+        };
+        self.carry_to(id, None);
+        match boxes.dropped(rect) {
+            Some(place) => Response::Moved(id, boxes.selected, place),
+            None => Response::Nothing,
+        }
+    }
+
+    fn boxes_key(
+        &mut self,
+        id: WidgetId,
+        boxes: &crate::boxes::Boxes,
+        (code, shift): (u16, bool),
+        unused: Response,
+    ) -> Response {
+        let (over, down) = match code {
+            key::LEFT => (-1, 0),
+            key::RIGHT => (1, 0),
+            key::UP => (0, -1),
+            key::DOWN => (0, 1),
+            _ => return self.default_or(code, unused),
+        };
+        if shift {
+            return match boxes.beside_first(over, down) {
+                Some(place) => Response::Moved(id, boxes.selected, place),
+                None => Response::Nothing,
+            };
+        }
+        let last = boxes.boxes().len().saturating_sub(1);
+        let next = match over + down {
+            -1 => boxes.selected.saturating_sub(1),
+            _ => (boxes.selected + 1).min(last),
+        };
+        if next == boxes.selected {
+            return Response::Nothing;
+        }
+        self.set_selected(id, next);
+        Response::Chosen(id, next)
+    }
+
+    /// Shows `boxes` in picture `id`, the one numbered `first` marked.
+    pub fn show_boxes(&mut self, id: WidgetId, boxes: &[crate::boxes::PlacedBox], first: usize) {
+        self.change(id, |kind| {
+            if let Kind::Boxes(picture) = kind {
+                picture.show(boxes, first);
+            }
+        });
+    }
+
     fn slide_to(&mut self, id: WidgetId, thumb_x: i32) -> Response {
         let (Some(Kind::Slider(slider)), Some(rect)) = (self.kind(id).copied(), self.rect(id))
         else {
@@ -2264,6 +2362,9 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
             self.damage_widget(id);
             self.set_hover(self.hit(x, y));
             return Response::Nothing;
+        }
+        if let Some((id, _)) = self.carry.take() {
+            return self.box_dropped(id);
         }
         if let Some(drag) = self.drag.take() {
             self.damage_widget(drag.widget);
@@ -2346,6 +2447,9 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
         }
         if code == key::ESC && self.pick.is_some() {
             return self.cancel_drag_response();
+        }
+        if code == key::ESC && self.cancel_carry() {
+            return Response::Nothing;
         }
         if let Some(response) = self.menu_key(code, character, time_ms) {
             return response;
@@ -2456,6 +2560,7 @@ impl<const N: usize, const A: usize> WidgetTree<N, A> {
                 _ => unused,
             },
             Kind::List(list) => self.list_key(id, &list, code, unused),
+            Kind::Boxes(boxes) => self.boxes_key(id, &boxes, (code, shift), unused),
             Kind::MenuButton(_) => self.menu_button_key(id, code),
             Kind::Table(table) => self.table_key(id, &table, code, unused),
             Kind::Outline(outline) => {

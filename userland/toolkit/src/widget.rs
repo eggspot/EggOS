@@ -1,6 +1,7 @@
 //! The widgets (docs/ux/toolkit-v0.3.md sections 4 to 8): what each holds, the size it asks
 //! for, where its parts are, and how it is drawn in each state.
 
+use crate::boxes::Boxes;
 use crate::canvas::{Canvas, INSET_R2, INSET_R3, INSET_R4, INSET_R6, INSET_R8, SQUARE};
 use crate::geometry::Rect;
 use crate::input::key;
@@ -401,6 +402,8 @@ pub enum Kind {
     Outline(Outline),
     /// Multi-line text that wraps at words (docs/ux/toolkit-v0.5.md section 5).
     TextArea(TextArea),
+    /// Boxes a person drags into place (docs/ux/displays-multiple-v0.6.md section 9).
+    Boxes(Boxes),
 }
 
 impl Kind {
@@ -680,6 +683,7 @@ impl Kind {
                 | Self::Table(_)
                 | Self::Outline(_)
                 | Self::TextArea(_)
+                | Self::Boxes(_)
                 | Self::Row { .. }
         )
     }
@@ -783,6 +787,7 @@ impl Kind {
             | Self::Column { .. }
             | Self::ScrollView { .. }
             | Self::Custom { .. }
+            | Self::Boxes(_)
             | Self::Row { .. } => (0, 0),
         }
     }
@@ -2175,5 +2180,6 @@ pub fn paint(canvas: &mut Canvas<'_>, kind: &Kind, rect: Rect, look: Look) {
         Kind::MenuButton(button) => paint_menu_button(canvas, button, rect, look),
         Kind::Table(table) => table.paint(canvas, rect, look),
         Kind::Outline(outline) => outline.paint(canvas, rect, look),
+        Kind::Boxes(boxes) => boxes.paint(canvas, rect, look),
     }
 }

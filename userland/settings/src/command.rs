@@ -5,11 +5,11 @@
 //! the registry's examples against example facts.
 
 use crate::facts::Facts;
-use crate::managed::PolicyFile;
 use crate::keys::{
     self, Change, DeviceChange, DisplayChange, InputChange, Key, KeyboardChoice, KeysChange,
     ReaderChange, Refusal,
 };
+use crate::managed::PolicyFile;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -98,6 +98,22 @@ pub trait Machine {
         let _ = (key, index);
         Ok(())
     }
+    /// Saves each screen's own place, scale and rotation as `display.placement` (#236).
+    fn save_placement(
+        &mut self,
+        placement: &eggos_settings_file::placement::Placement,
+    ) -> Result<(), &'static [u8]> {
+        let _ = placement;
+        Ok(())
+    }
+    /// Has the window server lay the screens out as `placement` says now.
+    fn apply_placement(
+        &mut self,
+        placement: &eggos_settings_file::placement::Placement,
+    ) -> Result<(), &'static [u8]> {
+        let _ = placement;
+        Ok(())
+    }
     /// Applies the desktop profile `index` now; the error's text on failure.
     fn apply_profile(&mut self, index: usize) -> Result<(), &'static [u8]>;
     /// Sets the wired adapter's MTU (`Some`) or Wake-on-LAN now, as `ip link set` does (D734);
@@ -154,11 +170,17 @@ pub trait Machine {
     }
 
     /// Saves `power.lid_action` to the settings file (D599).
-    fn save_lid_action(&mut self, _action: eggos_settings_file::LidAction) -> Result<(), &'static [u8]> {
+    fn save_lid_action(
+        &mut self,
+        _action: eggos_settings_file::LidAction,
+    ) -> Result<(), &'static [u8]> {
         Ok(())
     }
     /// Uses `action` from the next lid close on (D599).
-    fn apply_lid_action(&mut self, _action: eggos_settings_file::LidAction) -> Result<(), &'static [u8]> {
+    fn apply_lid_action(
+        &mut self,
+        _action: eggos_settings_file::LidAction,
+    ) -> Result<(), &'static [u8]> {
         Ok(())
     }
     /// Saves one key accessibility setting to the settings file (D205).
@@ -529,7 +551,11 @@ fn more(machine: &mut impl Machine, json: bool, last_key: &str) {
 
 fn list(machine: &mut impl Machine, json: bool, page: &Page) -> i32 {
     let facts = machine.facts();
-    let policy = if json { machine.policy() } else { PolicyFile::NotInstalled };
+    let policy = if json {
+        machine.policy()
+    } else {
+        PolicyFile::NotInstalled
+    };
     let keys = Key::listed(&facts);
     let count = keys.len();
     let after = page.after();
@@ -574,7 +600,11 @@ fn get(machine: &mut impl Machine, json: bool, name: &str) -> i32 {
     let Some(key) = Key::named(name).filter(|key| keys::present(*key, &facts)) else {
         return no_such_setting(machine, json, name);
     };
-    let policy = if json { machine.policy() } else { PolicyFile::NotInstalled };
+    let policy = if json {
+        machine.policy()
+    } else {
+        PolicyFile::NotInstalled
+    };
     match json {
         true => write_record(machine, key, &facts, &policy),
         false => {
@@ -637,7 +667,10 @@ fn set(machine: &mut impl Machine, name: &str, value: &str, dry_run: bool) -> i3
     {
         let mut message = Message::new();
         let max = adapter.max_mtu;
-        let _ = write!(message, "{name}: the MTU must be 68 to {max} on this adapter");
+        let _ = write!(
+            message,
+            "{name}: the MTU must be 68 to {max} on this adapter"
+        );
         report(machine, false, &errors::INVALID_VALUE, message.as_str());
         return INVALID_VALUE_STATUS;
     }
@@ -663,6 +696,7 @@ fn save_and_apply(machine: &mut impl Machine, name: &str, change: Change) -> i32
         Change::OnScreenKeyboard(index) => machine.save_on_screen_keyboard(index),
         Change::DisplayRotation(index) => machine.save_rotation(index),
         Change::DisplayScreens(key, index) => machine.save_screens(key, index),
+        Change::DisplayPlacement(placement) => machine.save_placement(&placement),
         Change::Theme(theme) => machine.save_theme(theme),
         Change::KeyboardLayout(_) | Change::KeyboardLayouts(_) | Change::KeyboardSwitchKey(_) => {
             keyboard.map_or(Ok(()), |choice| machine.save_keyboard(choice))
@@ -691,6 +725,7 @@ fn save_and_apply(machine: &mut impl Machine, name: &str, change: Change) -> i32
         Change::OnScreenKeyboard(index) => machine.apply_on_screen_keyboard(index),
         Change::DisplayRotation(index) => machine.apply_rotation(index),
         Change::DisplayScreens(key, index) => machine.apply_screens(key, index),
+        Change::DisplayPlacement(placement) => machine.apply_placement(&placement),
         Change::Theme(theme) => machine.apply_theme(theme),
         Change::KeyboardLayout(_) | Change::KeyboardLayouts(_) | Change::KeyboardSwitchKey(_) => {
             keyboard.map_or(Ok(()), |choice| machine.apply_keyboard(choice))
@@ -1025,13 +1060,18 @@ mod tests {
         let mut fake = Fake::default();
         assert_eq!(run(&mut fake, &["policy", "--apply"]), 0);
         assert_eq!(String::from_utf8_lossy(&fake.output), "nothing to apply\n");
-        assert_eq!(run(&mut Fake::default(), &["list", "--apply"]), USAGE_STATUS);
+        assert_eq!(
+            run(&mut Fake::default(), &["list", "--apply"]),
+            USAGE_STATUS
+        );
     }
 
     #[test]
     fn a_locked_key_s_record_says_who_manages_it() {
         let mut fake = Fake {
-            policy: PolicyFile::Trusted(String::from("policy.manager=Contoso IT\nshell.profile=macos\n")),
+            policy: PolicyFile::Trusted(String::from(
+                "policy.manager=Contoso IT\nshell.profile=macos\n",
+            )),
             ..Fake::default()
         };
         assert_eq!(run(&mut fake, &["get", "--json", "shell.profile"]), 0);
@@ -1069,10 +1109,15 @@ mod tests {
     #[test]
     fn a_locked_setting_is_refused_with_its_manager_even_on_a_dry_run() {
         let mut fake = Fake {
-            policy: PolicyFile::Trusted(String::from("policy.manager=Contoso IT\nshell.profile=linux\n")),
+            policy: PolicyFile::Trusted(String::from(
+                "policy.manager=Contoso IT\nshell.profile=linux\n",
+            )),
             ..Fake::default()
         };
-        assert_eq!(run(&mut fake, &["set", "--dry-run", "shell.profile", "windows"]), FAILURE);
+        assert_eq!(
+            run(&mut fake, &["set", "--dry-run", "shell.profile", "windows"]),
+            FAILURE
+        );
         assert_eq!(
             String::from_utf8_lossy(&fake.errors),
             "settings: shell.profile: managed by Contoso IT\n  try: settings policy\n"
@@ -1083,8 +1128,17 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(run(&mut fake, &["policy"]), 0);
-        assert!(String::from_utf8_lossy(&fake.output).starts_with("Managed by Contoso IT\n/etc/eggos/policy: 1 setting locked\n"));
-        assert_eq!(run(&mut Fake::default(), &["set", "--dry-run", "shell.profile", "windows"]), 0);
+        assert!(
+            String::from_utf8_lossy(&fake.output)
+                .starts_with("Managed by Contoso IT\n/etc/eggos/policy: 1 setting locked\n")
+        );
+        assert_eq!(
+            run(
+                &mut Fake::default(),
+                &["set", "--dry-run", "shell.profile", "windows"]
+            ),
+            0
+        );
     }
 
     fn settings(fake: &mut Fake, arguments: &[&str]) -> (i32, String, String) {
