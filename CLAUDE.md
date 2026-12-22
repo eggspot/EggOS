@@ -26,6 +26,14 @@ Check each task against these before starting and again before opening the PR.
    separately. No App Store access: macOS apps come from the vendor's own download (`.dmg`,
    `.pkg`, `.zip`), which EggOS opens and installs itself; iOS apps only when they are distributed
    outside the App Store. (D17)
+   **Games made for consoles are foreign apps too** (owner, 2026-12-22: "we want to run any games
+   from xbox, ps, switch, console in our os too"; goal #246, M17): Xbox, PlayStation, Nintendo and
+   older consoles. The same rule holds: their code runs directly where the CPU matches (PlayStation
+   4 and 5, Xbox One and Series on x86_64, Switch on AArch64) and is translated once and cached
+   where it doesn't; code a game writes while running is translated when it first runs. We never
+   ship or write games, console firmware, keys, or anything that breaks copy protection, and code
+   that loads commercial games of consoles with encrypted games waits for the lawyer's check named
+   in the goal.
 3. **Nothing is installed by default beyond the base** (kernel, drivers for the hardware present,
    base userland, the built-in MCP server and the component manager). Every feature and service (each
    compatibility layer, the desktop, system apps, AI services, server roles, ...) is an optional
@@ -70,6 +78,7 @@ Check each task against these before starting and again before opening the PR.
   means our kernel implements the Linux interfaces (system calls, ABI) so Linux software runs on it.
 - **Foreign apps:** Windows, macOS, Android and iOS apps run on EggOS natively (no emulation, see
   important note 2) through compatibility layers we write ourselves, with the same features on each.
+  Console games are part of this (goal #246).
 - **AI-native:** the OS exposes its capabilities, and every installed app's, to AI agents as a
   first-class interface: the built-in MCP server plus the CLI (important notes 4-6).
 - **Hardware: we support everything.** Every CPU architecture, every GPU, every device type (desktop,
