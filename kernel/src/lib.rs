@@ -22,7 +22,6 @@ pub mod console;
 pub mod cpu;
 pub mod devices;
 pub mod display;
-pub mod panic_text;
 pub mod drag_payload;
 pub mod elf;
 pub mod exception;
@@ -35,8 +34,9 @@ pub mod linux;
 pub mod memory;
 pub mod net;
 pub mod orientation;
-pub mod power_policy;
 pub mod paging;
+pub mod panic_text;
+pub mod power_policy;
 pub mod process;
 pub mod random;
 pub mod regions;
@@ -166,6 +166,7 @@ pub fn boot<P: Platform, W: Write>(console: &mut W) -> ExitStatus {
                 devices::start_wifi::<P>();
                 devices::start_gpio::<P>();
                 devices::start_coprocessors::<P>();
+                devices::start_usb::<P>();
                 devices::start_display_firmware::<P>();
                 display::hot_plug::start::<P>();
                 let _ = devices::modules::start::<P>();
@@ -288,7 +289,9 @@ fn mount_disks<P: Platform>(console: &mut impl Write) -> core::fmt::Result {
     let taken = block::take_all().into_iter().enumerate();
     for (index, mut device) in taken.filter_map(|(index, device)| Some((index, device?))) {
         let mut deadline = devices::Deadline::after::<P>(block::WHOLE_DISK_TIMEOUT_MS);
-        if let Some((first, sectors)) = block::eggos_data_partition(&mut *device, &mut deadline, named) {
+        if let Some((first, sectors)) =
+            block::eggos_data_partition(&mut *device, &mut deadline, named)
+        {
             device = alloc::boxed::Box::new(block::Partition::new(device, first, sectors));
         }
         let mut disk = vfs::eggfs::BlockDisk::new(device, devices::Deadline::after::<P>);

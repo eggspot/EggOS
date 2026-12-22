@@ -49,7 +49,8 @@ use eggos_net::ip::IpAddress;
 use eggos_net::ipv4::{Ipv4Address, Subnet};
 use eggos_net::ipv6::{self, Ipv6Address};
 use eggos_net::status::{
-    Dhcp, ETHERNET_NAME, InterfaceName, InterfaceStatus, LOOPBACK_NAME, Neighbour, WIRELESS_NAME,
+    Dhcp, ETHERNET_NAME, InterfaceName, InterfaceStatus, LOOPBACK_NAME, Neighbour, USB_NAME,
+    WIRELESS_NAME,
 };
 use eggos_net::{icmp, ipv4};
 
@@ -177,7 +178,8 @@ fn route6(adapters: &[Box<Adapter>], destination: Ipv6Address, now: u64) -> Opti
     adapters
         .iter()
         .position(|adapter| {
-            adapter.interface.is_link_up() && adapter.interface.ipv6().is_on_link(destination)
+            adapter.interface.is_link_up()
+                && adapter.interface.ipv6().is_on_link(destination)
                 && !destination.is_link_local()
         })
         .or_else(|| {
@@ -315,15 +317,31 @@ pub fn start<P: Platform>(console: &mut impl Write) -> core::fmt::Result {
 /// Lends the stack the Wi-Fi station's `device` after boot as `wlan0`, beside a wired adapter
 /// if there is one (D279, D286). Starts the network's thread if [`start`] did not.
 pub fn attach_wireless<P: Platform>(device: Box<dyn NetDevice>) -> Result<(), &'static str> {
+    attach_named::<P>(WIRELESS_NAME, device)
+}
+
+/// Lends the stack the network over USB with the computer EggOS is plugged into, as `usb0`
+/// beside the other adapters (#239). Its interrupts raise [`DEVICE_EVENTS`].
+pub fn attach_usb<P: Platform>(device: Box<dyn NetDevice>) -> Result<(), &'static str> {
+    if !POLLING.load(Ordering::Acquire) {
+        INTERRUPTING.store(true, Ordering::Release);
+    }
+    attach_named::<P>(USB_NAME, device)
+}
+
+fn attach_named<P: Platform>(
+    name: &'static [u8],
+    device: Box<dyn NetDevice>,
+) -> Result<(), &'static str> {
     {
         let mut adapters = ADAPTERS.lock();
-        if adapters.iter().any(|adapter| adapter.name == WIRELESS_NAME) {
-            return Err("a Wi-Fi adapter is already in use");
+        if adapters.iter().any(|adapter| adapter.name == name) {
+            return Err("an adapter of that kind is already in use");
         }
         if adapters.try_reserve(1).is_err() {
-            return Err("no memory for the Wi-Fi adapter");
+            return Err("no memory for the network adapter");
         }
-        adapters.push(Adapter::new::<P>(WIRELESS_NAME, device));
+        adapters.push(Adapter::new::<P>(name, device));
     }
     publish_indicator::<P>();
     resolv_conf::mount();

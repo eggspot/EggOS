@@ -25,6 +25,8 @@ pub const LOOPBACK_NAME: &[u8] = b"lo";
 pub const ETHERNET_NAME: &[u8] = b"eth0";
 /// The Wi-Fi interface's name (D286).
 pub const WIRELESS_NAME: &[u8] = b"wlan0";
+/// The network over USB with the computer EggOS is plugged into (#239).
+pub const USB_NAME: &[u8] = b"usb0";
 
 /// An interface's name: 1 to [`NAME_BYTES`] printable ASCII bytes without spaces or colons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

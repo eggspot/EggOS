@@ -1,21 +1,29 @@
-//! USB host controllers on PCI (D239): xHCI, with the HID keyboards and mice on its ports
+//! USB host controllers (D239): xHCI on PCI, with the HID keyboards and mice on its ports
 //! installed as one input device ([`crate::input`]) and each USB flash drive as one of the
 //! kernel's disks ([`crate::block`], D264), both sharing the controller behind one lock.
+//! Devices may be plugged in and out at any time (#239): a thread sleeps until a port changes,
+//! detaches what left, attaches what came and has the input device and the disks follow. The
+//! drivers of controllers elsewhere (`qualcomm_usb`) serve theirs through [`UsbHost`] too.
 
 use super::dma::DmaRegion;
+use super::interrupts::DeviceEvents;
 use super::{
     DeviceId, DmaCoherence, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass,
 };
 use crate::block::{BlockDevice, BlockError};
 use crate::devices::Deadline;
 use crate::input::InputDevice;
-use crate::sync::{SleepLock, Sleeping};
+use crate::sync::{LeafSpinLock, SleepLock, SleepLockGuard, Sleeping, SpinLock};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 use eggos_drivers::input::{Capabilities, LockLights, RawEvent};
 use eggos_drivers::io::Mmio;
 use eggos_drivers::pci;
-use eggos_drivers::usb::xhci::{self, Xhci};
+use eggos_drivers::usb::xhci::{self, AttachedDisk, Xhci};
+use eggos_hal::Platform;
 
 const SERIAL_BUS: u8 = 0x0c;
 const USB: u8 = 0x03;
@@ -23,6 +31,10 @@ const XHCI_INTERFACE: u8 = 0x30;
 const START_TIMEOUT_MS: u64 = 2_000;
 const SETTLE_MS: u64 = 300;
 const ATTACH_TIMEOUT_MS: u64 = 5_000;
+const DETACH_TIMEOUT_MS: u64 = 1_000;
+const PLUG_SETTLES: Duration = Duration::from_millis(100);
+const HUB_LOOK_MS: u64 = 1_000;
+const IDLE_LOOK_MS: u64 = 60_000;
 
 /// xHCI controllers (PCI class 0Ch, subclass 03h, interface 30h).
 pub static XHCI_DRIVER: DriverDescriptor = DriverDescriptor {
@@ -35,11 +47,52 @@ pub static XHCI_DRIVER: DriverDescriptor = DriverDescriptor {
     probe: probe_xhci,
 };
 
-type Controller = Arc<SleepLock<Xhci<Mmio, DmaRegion>>>;
+#[derive(Clone, Copy)]
+struct Wakes {
+    ports: fn(),
+    input: fn(),
+}
+
+static WAKES: LeafSpinLock<Option<Wakes>> = LeafSpinLock::new_leaf(None);
+static PORT_EVENTS: DeviceEvents = DeviceEvents::new();
+static PCI_HOSTS: SpinLock<Vec<UsbHost>> = SpinLock::new(Vec::new());
+static IS_SERVING: AtomicBool = AtomicBool::new(false);
+
+fn wake(which: fn(Wakes) -> fn()) {
+    let wakes = *WAKES.lock();
+    if let Some(wakes) = wakes {
+        which(wakes)();
+    }
+}
+
+struct Controller {
+    xhci: SleepLock<Xhci<Mmio, DmaRegion>>,
+}
+
+impl Controller {
+    fn lock(&self) -> SleepLockGuard<'_, Xhci<Mmio, DmaRegion>> {
+        self.xhci.lock()
+    }
+
+    fn transfer(
+        &self,
+        work: impl FnOnce(&mut Xhci<Mmio, DmaRegion>) -> Result<(), xhci::Error>,
+    ) -> Result<(), BlockError> {
+        let mut xhci = self.xhci.lock();
+        let result = work(&mut xhci);
+        let has_reports = xhci.has_pending_reports();
+        drop(xhci);
+        if has_reports {
+            wake(|wakes| wakes.input);
+        }
+        result.map_err(|error| BlockError::Device(error.description()))
+    }
+}
 
 struct UsbInput {
-    controller: Controller,
+    controller: Arc<Controller>,
     capabilities: Capabilities,
+    is_replaced: Arc<AtomicBool>,
 }
 
 impl InputDevice for UsbInput {
@@ -48,26 +101,36 @@ impl InputDevice for UsbInput {
     }
 
     fn poll(&mut self, budget: usize, event: &mut dyn FnMut(RawEvent)) -> usize {
-        match self.controller.try_lock() {
-            Some(mut controller) => controller.poll(budget, event),
-            None => 0,
+        let Some(mut xhci) = self.controller.xhci.try_lock() else {
+            return 0;
+        };
+        let taken = xhci.poll(budget, event);
+        let ports_changed = xhci.ports_changed();
+        drop(xhci);
+        if ports_changed {
+            wake(|wakes| wakes.ports);
         }
+        taken
     }
 
     fn set_lock_lights(&mut self, lights: LockLights) -> bool {
-        match self.controller.try_lock() {
-            Some(mut controller) => {
-                controller.set_lights(lights);
+        match self.controller.xhci.try_lock() {
+            Some(mut xhci) => {
+                xhci.set_lights(lights);
                 true
             }
             None => false,
         }
     }
+
+    fn is_gone(&self) -> bool {
+        self.is_replaced.load(Ordering::Acquire)
+    }
 }
 
 struct UsbDisk {
-    controller: Controller,
-    index: usize,
+    controller: Arc<Controller>,
+    disk: AttachedDisk,
     sectors: u64,
 }
 
@@ -96,10 +159,9 @@ impl BlockDevice for UsbDisk {
         deadline: &mut Deadline,
     ) -> Result<(), BlockError> {
         self.check_range(sector, buffer.len())?;
-        self.controller
-            .lock()
-            .disk_read(self.index, sector, buffer, &mut || deadline.keep_waiting())
-            .map_err(|error| BlockError::Device(error.description()))
+        self.controller.transfer(|xhci| {
+            xhci.disk_read(self.disk, sector, buffer, &mut || deadline.keep_waiting())
+        })
     }
     fn write(
         &mut self,
@@ -108,16 +170,216 @@ impl BlockDevice for UsbDisk {
         deadline: &mut Deadline,
     ) -> Result<(), BlockError> {
         self.check_range(sector, buffer.len())?;
-        self.controller
-            .lock()
-            .disk_write(self.index, sector, buffer, &mut || deadline.keep_waiting())
-            .map_err(|error| BlockError::Device(error.description()))
+        self.controller.transfer(|xhci| {
+            xhci.disk_write(self.disk, sector, buffer, &mut || deadline.keep_waiting())
+        })
     }
     fn flush(&mut self, deadline: &mut Deadline) -> Result<(), BlockError> {
         self.controller
-            .lock()
-            .disk_flush(self.index, &mut || deadline.keep_waiting())
-            .map_err(|error| BlockError::Device(error.description()))
+            .transfer(|xhci| xhci.disk_flush(self.disk, &mut || deadline.keep_waiting()))
+    }
+}
+
+struct ShownInput {
+    capabilities: Capabilities,
+    is_replaced: Arc<AtomicBool>,
+}
+
+/// A host controller with the input device and the disks the kernel has of it.
+pub(super) struct UsbHost {
+    controller: Arc<Controller>,
+    input: Option<ShownInput>,
+    disks: Vec<(AttachedDisk, usize)>,
+    is_interrupting: bool,
+}
+
+impl UsbHost {
+    /// Installs what is attached to `xhci`; `is_interrupting` says its interrupts raise
+    /// [`crate::input::DEVICE_EVENTS`].
+    pub(super) fn new(xhci: Xhci<Mmio, DmaRegion>, is_interrupting: bool) -> Self {
+        let mut host = Self {
+            controller: Arc::new(Controller {
+                xhci: SleepLock::new(xhci, Sleeping::spinning()),
+            }),
+            input: None,
+            disks: Vec::new(),
+            is_interrupting,
+        };
+        host.follow_devices();
+        host
+    }
+
+    fn follow_devices(&mut self) {
+        let (capabilities, attached) = {
+            let xhci = self.controller.lock();
+            (xhci.capabilities(), xhci.disks().collect::<Vec<_>>())
+        };
+        self.disks.retain(|&(disk, place)| {
+            let is_attached = attached.iter().any(|&(attached, _)| attached == disk);
+            if !is_attached {
+                crate::block::remove(place);
+            }
+            is_attached
+        });
+        for (disk, sectors) in attached {
+            if self.disks.iter().any(|&(known, _)| known == disk) {
+                continue;
+            }
+            let device = Box::new(UsbDisk {
+                controller: self.controller.clone(),
+                disk,
+                sectors,
+            });
+            if let Ok(place) = crate::block::install(device, crate::block::DiskKind::Scsi) {
+                self.disks.push((disk, place));
+            }
+        }
+        if self
+            .input
+            .as_ref()
+            .is_none_or(|shown| shown.capabilities != capabilities)
+        {
+            self.replace_input(capabilities);
+        }
+    }
+
+    fn replace_input(&mut self, capabilities: Capabilities) {
+        if let Some(shown) = self.input.take() {
+            shown.is_replaced.store(true, Ordering::Release);
+        }
+        let is_replaced = Arc::new(AtomicBool::new(false));
+        let device = Box::new(UsbInput {
+            controller: self.controller.clone(),
+            capabilities,
+            is_replaced: is_replaced.clone(),
+        });
+        let installed = match self.is_interrupting {
+            true => crate::input::install_interrupting(device),
+            false => crate::input::install(device),
+        };
+        self.input = installed.is_ok().then_some(ShownInput {
+            capabilities,
+            is_replaced,
+        });
+    }
+
+    /// Whether a hub is attached, whose ports only [`Self::service`] with `look_at_hubs` sees
+    /// change.
+    pub(super) fn has_hubs(&self) -> bool {
+        self.controller.lock().has_hubs()
+    }
+
+    /// Whether a file system is mounted from one of the disks.
+    pub(super) fn has_mounted_disk(&self) -> bool {
+        self.disks
+            .iter()
+            .any(|&(_, place)| crate::block::facts(place).mounted_on.is_some())
+    }
+
+    /// Attaches and detaches what was plugged in and out since the last call, waiting until new
+    /// plugs settled: whether the controller is still there. Call it from a thread with no lock
+    /// held.
+    pub(super) fn service<P: Platform>(&mut self, look_at_hubs: bool) -> bool {
+        let (is_gone, changes) = {
+            let mut xhci = self.controller.lock();
+            let mut deadline = Deadline::after::<P>(DETACH_TIMEOUT_MS);
+            match xhci.is_gone() {
+                true => {
+                    xhci.stop(&mut || false);
+                    (true, xhci::PortChanges::default())
+                }
+                false => (
+                    false,
+                    xhci.note_port_changes(look_at_hubs, &mut || deadline.keep_waiting()),
+                ),
+            }
+        };
+        if is_gone {
+            self.forget_devices();
+            return false;
+        }
+        if changes.arrived {
+            crate::thread::sleep::<P>(PLUG_SETTLES);
+            let mut deadline = Deadline::after::<P>(ATTACH_TIMEOUT_MS);
+            self.controller
+                .lock()
+                .attach_waiting(&mut || deadline.keep_waiting());
+        }
+        if changes.left || changes.arrived {
+            self.follow_devices();
+            crate::input::DEVICE_EVENTS.raise::<P>();
+        }
+        true
+    }
+
+    fn forget_devices(&mut self) {
+        for (_, place) in self.disks.drain(..) {
+            crate::block::remove(place);
+        }
+        if let Some(shown) = self.input.take() {
+            shown.is_replaced.store(true, Ordering::Release);
+        }
+    }
+
+    /// Halts the controller, whose devices are then gone: whether it halted.
+    pub(super) fn stop<P: Platform>(&mut self) -> bool {
+        let mut deadline = Deadline::after::<P>(DETACH_TIMEOUT_MS);
+        let halted = self.controller.lock().stop(&mut || deadline.keep_waiting());
+        self.forget_devices();
+        crate::input::DEVICE_EVENTS.raise::<P>();
+        halted
+    }
+
+    /// Starts the controller again after [`Self::stop`]. Its devices come as port changes.
+    pub(super) fn restart<P: Platform>(&mut self) -> Result<(), &'static str> {
+        {
+            let mut deadline = Deadline::after::<P>(START_TIMEOUT_MS);
+            let mut xhci = self.controller.lock();
+            xhci.restart(&mut || deadline.keep_waiting())
+                .map_err(|error| error.description())?;
+            if self.is_interrupting {
+                xhci.enable_interrupts();
+            }
+        }
+        self.follow_devices();
+        Ok(())
+    }
+}
+
+/// Lets the input devices and disks of USB controllers wake the threads that serve them on
+/// platform `P`.
+pub(super) fn set_wakes<P: Platform>() {
+    *WAKES.lock() = Some(Wakes {
+        ports: || PORT_EVENTS.raise::<P>(),
+        input: || crate::input::DEVICE_EVENTS.raise::<P>(),
+    });
+}
+
+/// Starts the thread that serves the PCI controllers' ports once there is one, or has it look
+/// at one plugged in since.
+pub fn start<P: Platform>() {
+    if PCI_HOSTS.lock().is_empty() {
+        return;
+    }
+    if IS_SERVING.swap(true, Ordering::AcqRel) {
+        PORT_EVENTS.raise::<P>();
+        return;
+    }
+    set_wakes::<P>();
+    if crate::thread::spawn::<P, _>(serve_ports::<P>).is_err() {
+        IS_SERVING.store(false, Ordering::Release);
+    }
+}
+
+fn serve_ports<P: Platform>() {
+    let mut hosts: Vec<UsbHost> = Vec::new();
+    loop {
+        let mut seen = PORT_EVENTS.raised();
+        hosts.append(&mut PCI_HOSTS.lock());
+        hosts.retain_mut(|host| host.service::<P>(true));
+        let has_hubs = hosts.iter().any(UsbHost::has_hubs);
+        let look_after = if has_hubs { HUB_LOOK_MS } else { IDLE_LOOK_MS };
+        Deadline::after::<P>(look_after).sleep_until_raised(&PORT_EVENTS, &mut seen);
     }
 }
 
@@ -165,38 +427,14 @@ fn probe_xhci(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
         })?;
     let mut settle = probe.deadline(SETTLE_MS);
     let mut attach = probe.deadline(ATTACH_TIMEOUT_MS);
-    let attached =
-        controller.attach_devices(&mut || settle.keep_waiting(), &mut || attach.keep_waiting());
-    if attached == 0 {
-        return Err(ProbeError::Refused(
-            "no USB keyboard, mouse or disk on its ports",
-        ));
-    }
-    let capabilities = controller.capabilities();
+    controller.attach_devices(&mut || settle.keep_waiting(), &mut || attach.keep_waiting());
     let interrupting =
         super::message_interrupts::connect(probe, id, &crate::input::DEVICE_EVENTS).is_ok();
     if interrupting {
         controller.enable_interrupts();
     }
-    let disks: alloc::vec::Vec<(usize, u64)> = controller.disks().collect();
-    let controller: Controller = Arc::new(SleepLock::new(controller, Sleeping::spinning()));
-    for (index, sectors) in disks {
-        let disk = Box::new(UsbDisk {
-            controller: controller.clone(),
-            index,
-            sectors,
-        });
-        if crate::block::install(disk, crate::block::DiskKind::Scsi).is_err() {
-            break;
-        }
-    }
-    let device = Box::new(UsbInput {
-        controller,
-        capabilities,
-    });
-    match interrupting {
-        true => crate::input::install_interrupting(device),
-        false => crate::input::install(device),
-    }
-    .map_err(|_| ProbeError::Refused("no room for another input device"))
+    PCI_HOSTS
+        .lock()
+        .push(UsbHost::new(controller, interrupting));
+    Ok(())
 }

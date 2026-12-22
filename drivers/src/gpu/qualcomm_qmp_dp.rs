@@ -28,19 +28,19 @@ pub const COMPATIBLE: [&[u8]; 8] = [
 /// The link rates the PHY reaches, in kHz of symbol rate.
 pub const RATES: [u32; 4] = [162_000, 270_000, 540_000, 810_000];
 
-const PHY_MODE: usize = 0x00;
-const USB3_MODE: u32 = 1 << 0;
-const DP_MODE: u32 = 1 << 1;
-const SOFTWARE_RESET: usize = 0x04;
-const POWER_DOWN_CONTROL: usize = 0x08;
-const SOFTWARE_POWER_DOWN: u32 = 1 << 0;
-const SWI_CONTROL: usize = 0x0c;
-const TYPEC_CONTROL: usize = 0x10;
-const PORT_SELECT_REVERSED: u32 = 1 << 0;
-const PORT_SELECT_BY_SOFTWARE: u32 = 1 << 1;
-const RESET_OVERRIDE: usize = 0x1c;
-const DP_RESET: u32 = 1 << 0 | 1 << 1;
-const USB3_RESET: u32 = 1 << 2 | 1 << 3;
+pub(crate) const PHY_MODE: usize = 0x00;
+pub(crate) const USB3_MODE: u32 = 1 << 0;
+pub(crate) const DP_MODE: u32 = 1 << 1;
+pub(crate) const SOFTWARE_RESET: usize = 0x04;
+pub(crate) const POWER_DOWN_CONTROL: usize = 0x08;
+pub(crate) const SOFTWARE_POWER_DOWN: u32 = 1 << 0;
+pub(crate) const SWI_CONTROL: usize = 0x0c;
+pub(crate) const TYPEC_CONTROL: usize = 0x10;
+pub(crate) const PORT_SELECT_REVERSED: u32 = 1 << 0;
+pub(crate) const PORT_SELECT_BY_SOFTWARE: u32 = 1 << 1;
+pub(crate) const RESET_OVERRIDE: usize = 0x1c;
+pub(crate) const DP_RESET: u32 = 1 << 0 | 1 << 1;
+pub(crate) const USB3_RESET: u32 = 1 << 2 | 1 << 3;
 const USB3_IN_RESET: u32 = 1 << 2;
 
 const CONFIG: usize = 0x10;
@@ -769,10 +769,7 @@ impl<R: RegisterIo> QmpDpPhy<R> {
                 self.dp_phy(POWER_CONTROL, down);
                 self.serdes(layout.bias, 0x1b);
                 self.dp_phy(POWER_CONTROL, PSR_POWERED);
-                self.dp_phy(
-                    POWER_CONTROL,
-                    down | LANES_0_1_POWERED | LANES_2_3_POWERED,
-                );
+                self.dp_phy(POWER_CONTROL, down | LANES_0_1_POWERED | LANES_2_3_POWERED);
                 self.serdes(layout.bias, 0x3f);
             }
             _ => {
@@ -890,8 +887,8 @@ impl<R: RegisterIo> QmpDpPhy<R> {
         }
         if let Some(status) = layout.common_status {
             let common = layout.serdes + status;
-            let settled = self.poll(common, 1 << 0, keep_waiting)
-                && self.poll(common, 1 << 1, keep_waiting);
+            let settled =
+                self.poll(common, 1 << 0, keep_waiting) && self.poll(common, 1 << 1, keep_waiting);
             if !settled {
                 return false;
             }
@@ -1012,7 +1009,11 @@ mod tests {
         phy.power_up_aux(&mut |_| {});
         let writes = phy.regs.writes();
         assert!(writes.contains(&(PHY_MODE, USB3_MODE | DP_MODE)));
-        assert!(!writes.iter().any(|&(register, _)| register == TYPEC_CONTROL));
+        assert!(
+            !writes
+                .iter()
+                .any(|&(register, _)| register == TYPEC_CONTROL)
+        );
         assert!(writes.contains(&(0x2000 + 0x0dc, 0x17)));
         assert!(writes.contains(&(0x2200 + AUX_CONFIGS + 8 * 4, 0xb7)));
     }

@@ -30,7 +30,7 @@ const SMD_CHANNELS: &[u8] = b"qcom,smd-channels";
 
 /// The device tree `compatible` string of the shared memory node.
 pub const SMEM_COMPATIBLE: &[u8] = b"qcom,smem";
-const SUPPLIES: [&[u8]; 14] = [
+const SUPPLIES: [&[u8]; 22] = [
     b"vddio-supply",
     b"vdd-supply",
     b"vci-supply",
@@ -45,6 +45,14 @@ const SUPPLIES: [&[u8]; 14] = [
     b"vcc-supply",
     b"vsp-supply",
     b"vsn-supply",
+    b"vdda-phy-supply",
+    b"vdda-pll-supply",
+    b"vdda12-supply",
+    b"vdda18-supply",
+    b"vdda33-supply",
+    b"vdda-phy-dpdm-supply",
+    b"vdd18-supply",
+    b"vdd3-supply",
 ];
 
 /// RPMh's command database and the application processor's RSC.
@@ -335,6 +343,38 @@ fn arbiter_of(tree: &fdt::Fdt<'static>, pmic: usize) -> Option<(usize, usize)> {
     }
 }
 
+/// The SPMI arbiter PMIC `pmic` hangs from, mapped.
+pub fn pmic_arbiter(
+    probe: &mut dyn Probe,
+    tree: &fdt::Fdt<'static>,
+    pmic: usize,
+) -> Option<PmicArbiter<Mmio>> {
+    let (top, bus) = arbiter_of(tree, pmic)?;
+    let block =
+        |wanted: &[u8]| named_block(tree, bus, wanted).or_else(|| named_block(tree, top, wanted));
+    let core = block(b"core")?;
+    let (channels, observer, config) = (
+        block(b"chnls").unwrap_or(core),
+        block(b"obsrvr").unwrap_or(core),
+        block(b"cnfg")?,
+    );
+    let place = match block(b"chnls") {
+        Some(_) => b"qcom,ee".as_slice(),
+        None => b"qcom,channel".as_slice(),
+    };
+    let environment = tree
+        .property(top, place)
+        .and_then(|value| device_tree::cell(value, 0))
+        .unwrap_or(0) as usize;
+    PmicArbiter::new(
+        map(probe, core)?,
+        map(probe, channels)?,
+        map(probe, observer)?,
+        map(probe, config)?,
+        environment,
+    )
+}
+
 /// The WLED that `panel`'s `backlight` names, with its PMIC's SPMI arbiter mapped.
 pub fn backlight(
     probe: &mut dyn Probe,
@@ -351,32 +391,7 @@ pub fn backlight(
     let sink = device_tree::cell(reg, 1).map_or(control, |sink| sink as u16);
     let pmic = tree.parent(node)?;
     let slave = device_tree::cell(tree.property(pmic, b"reg")?, 0)? as u8;
-    let (top, bus) = arbiter_of(tree, pmic)?;
-    let block =
-        |wanted: &[u8]| named_block(tree, bus, wanted).or_else(|| named_block(tree, top, wanted));
-    let core = block(b"core")?;
-    let (channels, observer, config) = (
-        block(b"chnls").unwrap_or(core),
-        block(b"obsrvr").unwrap_or(core),
-        block(b"cnfg")?,
-    );
-    let single_channel = block(b"chnls").is_none();
-    let place = if single_channel {
-        b"qcom,channel".as_slice()
-    } else {
-        b"qcom,ee".as_slice()
-    };
-    let environment = tree
-        .property(top, place)
-        .and_then(|value| device_tree::cell(value, 0))
-        .unwrap_or(0) as usize;
-    let arbiter = PmicArbiter::new(
-        map(probe, core)?,
-        map(probe, channels)?,
-        map(probe, observer)?,
-        map(probe, config)?,
-        environment,
-    )?;
+    let arbiter = pmic_arbiter(probe, tree, pmic)?;
     let strings = match tree.property(node, b"qcom,enabled-strings") {
         Some(list) => (0..list.len() / 4)
             .filter_map(|index| device_tree::cell(list, index))

@@ -119,6 +119,7 @@ struct Port {
     number: u8,
     phy_start: u64,
     plug: Option<TypeCPlug>,
+    reversed: Option<bool>,
     hot_plug: bool,
     status: Option<ConnectorStatus>,
 }
@@ -131,6 +132,7 @@ pub(super) static ADSP_EVENTS: DeviceEvents = DeviceEvents::new();
 static RSC_EVENTS: DeviceEvents = DeviceEvents::new();
 static ADSP_INTERRUPTS: AtomicBool = AtomicBool::new(false);
 static RSC_INTERRUPT: AtomicBool = AtomicBool::new(false);
+static CONNECTOR_WATCHER: SpinLock<Option<&'static DeviceEvents>> = SpinLock::new(None);
 static LAST_CRASH: SpinLock<String> = SpinLock::new(String::new());
 
 pub(super) fn set_status(words: &'static str) {
@@ -162,6 +164,41 @@ pub fn display_port_hot_plug(phy_start: u64) -> Option<bool> {
         .map(|port| port.hot_plug)
 }
 
+/// A USB-C connector as the ADSP last reported it: UCSI's status, whether the plug is reversed
+/// and how many lanes DisplayPort has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connector {
+    pub status: Option<ConnectorStatus>,
+    pub reversed: Option<bool>,
+    pub display_port_lanes: Option<u32>,
+}
+
+/// The USB-C connector behind the PHY whose registers start at `phy_start` (#239), when the
+/// ADSP serves it.
+pub fn connector(phy_start: u64) -> Option<Connector> {
+    PORTS
+        .lock()
+        .iter()
+        .find(|port| port.phy_start == phy_start)
+        .map(|port| Connector {
+            status: port.status,
+            reversed: port.reversed,
+            display_port_lanes: port.plug.map(|plug| plug.lanes),
+        })
+}
+
+/// Has `events` raised each time a connector's state changes.
+pub fn watch_connectors(events: &'static DeviceEvents) {
+    *CONNECTOR_WATCHER.lock() = Some(events);
+}
+
+fn connectors_changed<P: Platform>() {
+    let watcher = *CONNECTOR_WATCHER.lock();
+    if let Some(events) = watcher {
+        events.raise::<P>();
+    }
+}
+
 /// Why the ADSP last crashed, as its firmware wrote it in SMEM; empty when it has not.
 pub fn last_crash() -> String {
     LAST_CRASH.lock().clone()
@@ -186,7 +223,7 @@ fn refused(words: &'static str) -> ProbeError {
     ProbeError::Refused(words)
 }
 
-fn map(probe: &mut dyn Probe, (start, bytes): (u64, u64)) -> Result<Mmio, ProbeError> {
+pub(super) fn map(probe: &mut dyn Probe, (start, bytes): (u64, u64)) -> Result<Mmio, ProbeError> {
     let virt = probe.map_window(PhysicalRange::from_start_length(start, bytes))?;
     // SAFETY: `map_window` mapped the block as device memory for good, for this driver alone.
     Ok(unsafe { Mmio::new(virt, bytes as usize) })
@@ -307,13 +344,18 @@ fn note_ports(tree: &fdt::Fdt<'static>) {
             number,
             phy_start,
             plug: None,
+            reversed: None,
             hot_plug: false,
             status: None,
         });
     }
 }
 
-fn node_ordinal(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>, id: DeviceId) -> Option<usize> {
+pub(super) fn node_ordinal(
+    probe: &mut dyn Probe,
+    tree: &fdt::Fdt<'static>,
+    id: DeviceId,
+) -> Option<usize> {
     let Identity::DeviceTree { name, .. } = probe.table().get(id)?.identity else {
         return None;
     };
@@ -417,7 +459,11 @@ fn smp2p_place(
     })
 }
 
-fn interrupt_of(tree: &fdt::Fdt<'static>, node: usize, index: usize) -> Option<InterruptSpecifier> {
+pub(super) fn interrupt_of(
+    tree: &fdt::Fdt<'static>,
+    node: usize,
+    index: usize,
+) -> Option<InterruptSpecifier> {
     let cells_of = |phandle: u32| {
         tree.with_phandle(phandle)
             .and_then(|parent| tree.property(parent, b"#interrupt-cells"))
@@ -438,7 +484,7 @@ fn acknowledge_ipcc(context: usize) {
     glink::take_ipcc_signals(&regs);
 }
 
-fn connect_line(
+pub(super) fn connect_line(
     probe: &mut dyn Probe,
     line: DeviceLine,
     (acknowledge, context): (fn(usize), usize),
@@ -663,6 +709,7 @@ fn record_port(report: &PortReport) {
         HOT_PLUG_EVENTS.fetch_add(1, Ordering::Release);
     }
     port.plug = report.plug();
+    port.reversed = report.reversed;
     port.hot_plug = hot_plug;
 }
 
@@ -670,6 +717,7 @@ fn answer<P: Platform>(message: &[u8], outgoing: &mut VecDeque<Vec<u8>>, full_ch
     match pmic_glink::parse(message) {
         Some(Report::Port(report)) => {
             record_port(&report);
+            connectors_changed::<P>();
             outgoing.push_back(pmic_glink::acknowledge_port(report.port).to_vec());
         }
         Some(Report::BatteryFull(full)) => {
@@ -853,6 +901,7 @@ fn serve_pmic<P: Platform>(
                             outgoing.extend(replies);
                             if ucsi.take_changed() {
                                 record_connectors(&ucsi);
+                                connectors_changed::<P>();
                             }
                         }
                         None => answer::<P>(&message, &mut outgoing, &mut full_charge),

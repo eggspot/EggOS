@@ -7,8 +7,8 @@
 
 use super::window;
 use super::{
-    Binding, Deadline, DeviceId, DeviceNode, DeviceTable, DmaCoherence, Identity, Probe,
-    ProbeError, BUILTIN, DEVICES,
+    BUILTIN, Binding, DEVICES, Deadline, DeviceId, DeviceNode, DeviceTable, DmaCoherence, Identity,
+    Probe, ProbeError,
 };
 use crate::memory::Memory;
 use crate::sync::LeafSpinLock;
@@ -124,6 +124,7 @@ fn look<P: Platform>() {
         };
         if arrived {
             arrive::<P>(config, index);
+            super::start_usb::<P>();
         }
         if left {
             leave(index);
@@ -212,7 +213,9 @@ impl<P: Platform> Probe for HotProbe<'_, P> {
             .flatten()
             .find(|window| window.start <= region.start && region.end <= window.end)
             .map(|window| window.virt + (region.start - window.start) as usize)
-            .ok_or(ProbeError::Refused("the registers lie outside the port's mapped windows"))
+            .ok_or(ProbeError::Refused(
+                "the registers lie outside the port's mapped windows",
+            ))
     }
 
     fn pci_config(&self) -> Option<&dyn ConfigSpace> {

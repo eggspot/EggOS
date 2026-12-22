@@ -52,6 +52,8 @@ pub mod qualcomm_adsp;
 mod qualcomm_adsp_audio;
 #[cfg(any(test, feature = "qualcomm-adsp", feature = "soc-display"))]
 pub mod qualcomm_pmic;
+#[cfg(any(test, feature = "qualcomm-usb"))]
+pub mod qualcomm_usb;
 #[cfg(any(test, feature = "rtc"))]
 pub mod rtc;
 pub(crate) mod selftest;
@@ -397,6 +399,8 @@ pub const BUILTIN: &[&DriverDescriptor] = &[
     &i2c::I2C_HID_DRIVER,
     #[cfg(any(test, feature = "qualcomm-adsp"))]
     &qualcomm_adsp::QUALCOMM_ADSP_DRIVER,
+    #[cfg(any(test, feature = "qualcomm-usb"))]
+    &qualcomm_usb::QUALCOMM_USB_DRIVER,
 ];
 
 /// Lets the network adapter whose Wake-on-LAN is on signal a wake from the bus, whether a
@@ -473,6 +477,24 @@ pub fn screen_changed<P: eggos_hal::Platform>(name: &str) {
 pub fn start_coprocessors<P: eggos_hal::Platform>() {
     #[cfg(any(test, feature = "qualcomm-adsp"))]
     let _ = qualcomm_adsp::start::<P>();
+}
+
+/// What the USB ports of a system on a chip reached, for `/proc/driver/usb` (#239): a line
+/// each, and one for the coprocessor that serves their USB-C connectors.
+pub fn usb_text() -> alloc::string::String {
+    #[cfg(any(test, feature = "qualcomm-usb"))]
+    return qualcomm_usb::status_text();
+    #[cfg(not(any(test, feature = "qualcomm-usb")))]
+    return alloc::string::String::new();
+}
+
+/// Starts the threads that serve USB devices plugged in and out (#239), once the file systems
+/// are mounted, and again after a controller was plugged in.
+pub fn start_usb<P: eggos_hal::Platform>() {
+    #[cfg(any(test, feature = "xhci"))]
+    usb::start::<P>();
+    #[cfg(any(test, feature = "qualcomm-usb"))]
+    qualcomm_usb::start::<P>();
 }
 
 /// Starts the GPIO controllers' interrupt threads (D789).

@@ -3,8 +3,11 @@
 //! shared memory the processors talk through, GLINK on top of it, and the PMIC GLINK services
 //! that report USB-C plugs and the battery on Snapdragon laptops; the SPMI arbiter to the
 //! PMICs, their WLED backlight, and RPMh's regulators for a panel's supplies (#232); SMD and
-//! the RPM's regulators on older Snapdragons (#234); SMP2P and UCSI over PMIC GLINK (#235).
+//! the RPM's regulators on older Snapdragons (#234); SMP2P and UCSI over PMIC GLINK (#235);
+//! the USB ports' clocks, resets and PHYs (#239).
 
+pub mod gcc;
+mod gcc_tables;
 pub mod glink;
 pub mod mdt;
 pub mod pmic_glink;
@@ -16,6 +19,10 @@ pub mod smem;
 pub mod smp2p;
 pub mod spmi;
 pub mod ucsi_glink;
+pub mod usb2_phy;
+pub mod usb3_phy;
+mod usb3_phy_tables;
+pub mod usb_port;
 pub mod wled;
 
 /// The device tree `compatible` strings of the audio DSPs (ADSP) EggOS starts, with the PAS

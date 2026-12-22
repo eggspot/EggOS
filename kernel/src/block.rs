@@ -142,19 +142,7 @@ fn letters(number: usize) -> [u8; 2] {
 
 fn name_for(kind: DiskKind, facts: &[DiskFacts; MAX_DISKS]) -> DiskName {
     let mut name = DiskName::EMPTY;
-    let same_bus = |wanted: DiskKind| {
-        facts
-            .iter()
-            .filter(|facts| facts.present)
-            .filter(|facts| {
-                matches!(
-                    (facts.kind, wanted),
-                    (DiskKind::Virtio, DiskKind::Virtio) | (DiskKind::Scsi, DiskKind::Scsi)
-                )
-            })
-            .count()
-    };
-    let (prefix, number) = match kind {
+    let prefix = match kind {
         DiskKind::Nvme {
             controller,
             namespace,
@@ -162,16 +150,25 @@ fn name_for(kind: DiskKind, facts: &[DiskFacts; MAX_DISKS]) -> DiskName {
             let _ = write!(name, "nvme{controller}n{namespace}");
             return name;
         }
-        DiskKind::Virtio => ("vd", same_bus(kind)),
-        DiskKind::Scsi => ("sd", same_bus(kind)),
+        DiskKind::Virtio => "vd",
+        DiskKind::Scsi => "sd",
     };
-    let suffix = letters(number);
-    let length = if suffix[1] == 0 { 1 } else { 2 };
-    let _ = write!(
-        name,
-        "{prefix}{}",
-        core::str::from_utf8(&suffix[..length]).unwrap_or("?")
-    );
+    for number in 0..=MAX_DISKS {
+        let suffix = letters(number);
+        let length = if suffix[1] == 0 { 1 } else { 2 };
+        name = DiskName::EMPTY;
+        let _ = write!(
+            name,
+            "{prefix}{}",
+            core::str::from_utf8(&suffix[..length]).unwrap_or("?")
+        );
+        if !facts
+            .iter()
+            .any(|facts| facts.present && facts.name == name)
+        {
+            break;
+        }
+    }
     name
 }
 
@@ -191,6 +188,11 @@ pub struct DiskFacts {
     /// Its bus, and its name in `/dev` (D613).
     pub kind: DiskKind,
     pub name: DiskName,
+    /// Whether it was unplugged while a file system or a transfer had it.
+    pub is_unplugged: bool,
+    /// How many disks were unplugged from this place, which is given out again only when the
+    /// others were too: a program's open file of an unplugged disk should not reach another.
+    pub unplugged_before: u32,
 }
 
 const NO_DISK: DiskFacts = DiskFacts {
@@ -201,6 +203,8 @@ const NO_DISK: DiskFacts = DiskFacts {
     mounted_on: None,
     kind: DiskKind::Virtio,
     name: DiskName::EMPTY,
+    is_unplugged: false,
+    unplugged_before: 0,
 };
 
 static DISKS: LeafSpinLock<[Option<Box<dyn BlockDevice>>; MAX_DISKS]> =
@@ -213,8 +217,8 @@ type NewDeadline = fn(u64) -> Deadline;
 static NEW_DEADLINE: LeafSpinLock<Option<NewDeadline>> = LeafSpinLock::new_leaf(None);
 
 /// Installs `disk`, on bus `kind`, for a file system to take, at the first free place, named
-/// as Linux names it; gives it back when [`MAX_DISKS`] are installed.
-pub fn install(disk: Box<dyn BlockDevice>, kind: DiskKind) -> Result<(), Box<dyn BlockDevice>> {
+/// as Linux names it: that place; gives it back when [`MAX_DISKS`] are installed.
+pub fn install(disk: Box<dyn BlockDevice>, kind: DiskKind) -> Result<usize, Box<dyn BlockDevice>> {
     let mut facts = FACTS.lock();
     let installed = DiskFacts {
         present: true,
@@ -224,24 +228,66 @@ pub fn install(disk: Box<dyn BlockDevice>, kind: DiskKind) -> Result<(), Box<dyn
         label: [0; 64],
         kind,
         name: name_for(kind, &facts),
+        ..NO_DISK
     };
     let mut disks = DISKS.lock();
-    let free = (0..MAX_DISKS).find(|&index| !facts[index].present && disks[index].is_none());
+    let free = (0..MAX_DISKS)
+        .filter(|&index| !facts[index].present && disks[index].is_none())
+        .min_by_key(|&index| facts[index].unplugged_before);
     match free {
         Some(index) => {
-            facts[index] = installed;
+            facts[index] = DiskFacts {
+                unplugged_before: facts[index].unplugged_before,
+                ..installed
+            };
             disks[index] = Some(disk);
-            Ok(())
+            Ok(index)
         }
         None => Err(disk),
     }
 }
 
 /// Gives back disk `index` [`take_all`] took, which no file system kept, to its place.
+/// One unplugged meanwhile is dropped.
 pub fn put_back(index: usize, disk: Box<dyn BlockDevice>) {
-    if let Some(slot) = DISKS.lock().get_mut(index) {
-        *slot = Some(disk);
-    }
+    let unplugged = {
+        let mut facts = FACTS.lock();
+        let Some(facts) = facts.get_mut(index) else {
+            return;
+        };
+        if facts.is_unplugged {
+            forget(facts);
+            Some(disk)
+        } else {
+            DISKS.lock()[index].replace(disk)
+        }
+    };
+    drop(unplugged);
+}
+
+fn forget(facts: &mut DiskFacts) {
+    *facts = DiskFacts {
+        unplugged_before: facts.unplugged_before.saturating_add(1),
+        ..NO_DISK
+    };
+}
+
+/// Forgets disk `index`, which was unplugged: its place is free again, unless a file system or
+/// a transfer has the disk, whose requests then fail until it gives the disk back.
+pub fn remove(index: usize) {
+    let unplugged = {
+        let mut facts = FACTS.lock();
+        let Some(facts) = facts.get_mut(index).filter(|facts| facts.present) else {
+            return;
+        };
+        let disk = DISKS.lock()[index].take();
+        match disk.is_some() {
+            true => forget(facts),
+            false => facts.is_unplugged = true,
+        }
+        disk
+    };
+    drop(unplugged);
 }
 
 /// Records that the file system mounted on `place` holds disk `index`, which [`take_all`]
@@ -409,7 +455,11 @@ pub fn disks_text() -> Option<Vec<u8>> {
         let access = if facts.read_only { "ro" } else { "rw" };
         let place = facts.mounted_on.unwrap_or("-");
         write!(text, "{name} {} {access} {place}", facts.sectors).ok()?;
-        let length = facts.label.iter().position(|&byte| byte == 0).unwrap_or(facts.label.len());
+        let length = facts
+            .label
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(facts.label.len());
         if length > 0 {
             let label = core::str::from_utf8(&facts.label[..length]).unwrap_or("?");
             write!(text, " {label}").ok()?;
@@ -489,11 +539,10 @@ pub fn eggos_data_partition(
         deadline,
     )
     .ok()?;
-    let partition = eggos_gpt::partitions(&header, &entries)?
-        .find(|partition| {
-            partition.kind == eggos_gpt::EGGOS_DATA_PARTITION
-                && named.is_none_or(|unique| partition.unique == unique)
-        })?;
+    let partition = eggos_gpt::partitions(&header, &entries)?.find(|partition| {
+        partition.kind == eggos_gpt::EGGOS_DATA_PARTITION
+            && named.is_none_or(|unique| partition.unique == unique)
+    })?;
     let first = partition.first.checked_mul(per_block)?;
     let sectors = partition.blocks().checked_mul(per_block)?;
     (first.checked_add(sectors)? <= disk.sectors()).then_some((first, sectors))
@@ -584,8 +633,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_disk_takes_the_first_letter_of_its_bus_no_disk_has() {
+        let mut facts = [NO_DISK; MAX_DISKS];
+        for index in [0, 2] {
+            facts[index] = DiskFacts {
+                present: true,
+                kind: DiskKind::Scsi,
+                name: name_for(DiskKind::Scsi, &facts),
+                ..NO_DISK
+            };
+        }
+        assert_eq!(facts[2].name.as_str(), "sdb");
+        forget(&mut facts[0]);
+        assert_eq!(name_for(DiskKind::Scsi, &facts).as_str(), "sda");
+        assert_eq!(name_for(DiskKind::Virtio, &facts).as_str(), "vda");
+        assert_eq!(facts[0].unplugged_before, 1);
+    }
+
+    #[test]
     fn the_command_line_names_the_data_partition_by_its_guid() {
-        let named = named_data_partition(b"eggos.mcp_allow=write eggos.data=c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
+        let named = named_data_partition(
+            b"eggos.mcp_allow=write eggos.data=c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+        );
         assert_eq!(named, Some(eggos_gpt::EFI_SYSTEM_PARTITION));
         assert_eq!(named_data_partition(b"eggos.data=not-a-guid"), None);
         assert_eq!(named_data_partition(b"quiet"), None);

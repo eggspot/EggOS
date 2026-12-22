@@ -1,6 +1,12 @@
 //! USB (D239): standard requests and descriptors (USB 2.0, chapter 9), the HID class's boot
-//! interfaces, and the xHCI host controller driver.
+//! interfaces, and the xHCI host controller driver; DesignWare USB3
+//! controllers in either role, and the network adapter EggOS is to a computer it is plugged
+//! into (#239).
 
+pub mod dwc3;
+pub mod dwc3_device;
+pub mod network_function;
+mod shared_memory;
 pub mod xhci;
 
 /// A setup packet's fields.

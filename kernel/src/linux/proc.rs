@@ -33,6 +33,8 @@
 //!   read it.
 //! - `driver/disks`: EggOS's own, one line per disk in `/dev` ([`crate::block::disks_text`]);
 //!   `disk list`, `disk_list` and Settings' Storage pane read it (D192).
+//! - `driver/usb`: EggOS's own, what each USB port of a system on a chip reached, one line per
+//!   port, and the coprocessor behind its USB-C connectors ([`crate::devices::usb_text`]).
 //! - `version`, `sys/kernel/osrelease`, `sys/kernel/ostype` and `sys/kernel/hostname`: what
 //!   `uname` reports ([`super::identity`]), each a line as Linux writes it.
 //! - `sys/eggos/keyboard_layout`, `sys/eggos/keyboard_layouts` and
@@ -131,6 +133,7 @@ const DRIVER_POINTERS: u64 = 36;
 const DRIVER_SOUND: u64 = 37;
 const DRIVER_MODULES: u64 = 38;
 const DRIVER_BOOT_MODULES: u64 = 39;
+const DRIVER_USB: u64 = 40;
 
 const SYS_EGGOS: u64 = 23;
 
@@ -161,7 +164,7 @@ const NET_FILES: [(&[u8], u64); 4] = [
     (b"route", NET_ROUTE),
 ];
 
-const DRIVER_FILES: [(&[u8], u64); 13] = [
+const DRIVER_FILES: [(&[u8], u64); 14] = [
     (b"boot", DRIVER_BOOT),
     (b"boot-kernel", DRIVER_BOOT_KERNEL),
     (b"boot-loader", DRIVER_BOOT_LOADER),
@@ -174,10 +177,11 @@ const DRIVER_FILES: [(&[u8], u64); 13] = [
     (b"power", DRIVER_POWER),
     (b"rtc", DRIVER_RTC),
     (b"sound", DRIVER_SOUND),
+    (b"usb", DRIVER_USB),
     (b"wifi", DRIVER_WIFI),
 ];
 
-const DRIVER_FILES_WITHOUT_CLOCK: [(&[u8], u64); 12] = [
+const DRIVER_FILES_WITHOUT_CLOCK: [(&[u8], u64); 13] = [
     (b"boot", DRIVER_BOOT),
     (b"boot-kernel", DRIVER_BOOT_KERNEL),
     (b"boot-loader", DRIVER_BOOT_LOADER),
@@ -189,6 +193,7 @@ const DRIVER_FILES_WITHOUT_CLOCK: [(&[u8], u64); 12] = [
     (b"pointers", DRIVER_POINTERS),
     (b"power", DRIVER_POWER),
     (b"sound", DRIVER_SOUND),
+    (b"usb", DRIVER_USB),
     (b"wifi", DRIVER_WIFI),
 ];
 
@@ -360,8 +365,14 @@ impl ProcessNode {
 
 fn is_directory(node: u64) -> bool {
     match ProcessNode::of(node) {
-        Some(node) => matches!(node.part, part::DIRECTORY | part::FD | part::TASK | part::TASK_ENTRY),
-        None => matches!(node, ROOT | NET | DRIVER | SYS | SYS_KERNEL | SYS_EGGOS | SYS_VM),
+        Some(node) => matches!(
+            node.part,
+            part::DIRECTORY | part::FD | part::TASK | part::TASK_ENTRY
+        ),
+        None => matches!(
+            node,
+            ROOT | NET | DRIVER | SYS | SYS_KERNEL | SYS_EGGOS | SYS_VM
+        ),
     }
 }
 
@@ -589,9 +600,7 @@ pub fn mounts_text() -> Option<Vec<u8>> {
             .bytes(kind.as_bytes())
             .and_then(|()| text.bytes(b" "))
             .and_then(|()| text.bytes(&path[start..]))
-            .and_then(|()| {
-                writeln!(text, " {kind} {access}{set_ids},{access_times} 0 0").ok()
-            });
+            .and_then(|()| writeln!(text, " {kind} {access}{set_ids},{access_times} 0 0").ok());
         complete &= written.is_some();
     });
     complete.then_some(text.0)
@@ -884,8 +893,7 @@ fn process_status<P: Platform>(pid: u32) -> Option<Vec<u8>> {
         text,
         "\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\n\
          PPid:\t{}\nTracerPid:\t0\n",
-        umask,
-        listed.parent
+        umask, listed.parent
     )
     .ok()?;
     if let Some(process) = &process {
@@ -1285,6 +1293,7 @@ impl<P: Platform> FileSystem for Proc<P> {
             DRIVER_BOOT => boot_text::<P>(),
             DRIVER_WIFI => line(crate::devices::wifi_status().as_bytes()),
             DRIVER_DISPLAY => line(crate::display::status_text().as_bytes()),
+            DRIVER_USB => Some(crate::devices::usb_text().into_bytes()),
             DRIVER_SOUND => line(crate::sound::status_text().as_bytes()),
             DRIVER_POWER => line(crate::devices::acpi_namespace::power_text().as_bytes()),
             DRIVER_POINTERS => line(crate::input::pointing_devices_text().as_bytes()),

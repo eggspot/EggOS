@@ -2,8 +2,11 @@
 //! firmware and reset, its command and event rings, and every HID boot keyboard and mouse on its
 //! ports addressed, configured and polled through its interrupt endpoint, through up to five tiers
 //! of USB 2.0 and 3.x hubs (D254), and every USB flash drive read and written through its
-//! bulk endpoints with SCSI commands (D264).
+//! bulk endpoints with SCSI commands (D264). Devices come and go while the controller runs
+//! (#239): the caller looks at the changed ports, waits until a new plug settled and has it
+//! attached.
 
+use super::shared_memory::{copy_in, copy_out, read32, write32, write64, zero};
 use super::{
     BootDevice, BootInterface, DESCRIPTOR_CONFIGURATION, DESCRIPTOR_DEVICE, Setup,
     StorageInterface, boot_interface, command_block, scsi_read_write_10, status_passed,
@@ -14,9 +17,8 @@ use crate::input::hid::{BootKeyboard, BootMouse, lights_report};
 use crate::input::hid_report::{Decoder, Layout};
 use crate::input::{Capabilities, LockLights, RawEvent};
 use crate::io::RegisterIo;
-use crate::storage::{
-    Covering, SECTOR_SIZE, copy_in, copy_out, covering, read32, write32, write64, zero,
-};
+use crate::storage::{Covering, SECTOR_SIZE, covering};
+use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 const CAPABILITY_LENGTH: usize = 0x00;
@@ -37,12 +39,15 @@ const PORT_STRIDE: usize = 0x10;
 const COMMAND_RUN: u32 = 1;
 const COMMAND_RESET: u32 = 1 << 1;
 const STATUS_HALTED: u32 = 1;
+const STATUS_PORT_CHANGE: u32 = 1 << 4;
 const STATUS_NOT_READY: u32 = 1 << 11;
+const REMOVED: u32 = u32::MAX;
 
 const PORT_CONNECTED: u32 = 1;
 const PORT_ENABLED: u32 = 1 << 1;
 const PORT_RESET: u32 = 1 << 4;
 const PORT_POWER: u32 = 1 << 9;
+const PORT_CONNECT_CHANGE: u32 = 1 << 17;
 const PORT_RESET_CHANGE: u32 = 1 << 21;
 const PORT_CHANGE_BITS: u32 = 0x00fe_0000;
 const PORT_WRITE_PRESERVE: u32 = !(PORT_CHANGE_BITS | PORT_ENABLED);
@@ -68,6 +73,7 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_EVALUATE_CONTEXT: u32 = 13;
@@ -84,7 +90,6 @@ const TRB_DIRECTION_IN: u32 = 1 << 16;
 const TRANSFER_TYPE_IN: u32 = 3 << 16;
 const TRANSFER_TYPE_OUT: u32 = 2 << 16;
 const COMPLETION_SUCCESS: u32 = 1;
-const COMPLETION_STALL: u32 = 6;
 const COMPLETION_SHORT_PACKET: u32 = 13;
 
 const ENDPOINT_CONTROL: u32 = 4;
@@ -240,7 +245,9 @@ const HUB_DESCRIPTOR_USB2: u8 = 0x29;
 const HUB_DESCRIPTOR_USB3: u8 = 0x2a;
 const PORT_FEATURE_RESET: u16 = 4;
 const PORT_FEATURE_POWER: u16 = 8;
+const PORT_FEATURE_CONNECT_CHANGE: u16 = 16;
 const PORT_FEATURE_RESET_CHANGE: u16 = 20;
+const HUB_CHANGE_CONNECT: u16 = 1;
 const HUB_PORT_CONNECTED: u16 = 1;
 const HUB_PORT_LOW_SPEED: u16 = 1 << 9;
 const HUB_PORT_HIGH_SPEED: u16 = 1 << 10;
@@ -279,8 +286,47 @@ pub fn child_location(hub: &Location, hub_slot: u8, port: u8, speed: u32) -> Loc
     }
 }
 
+/// Whether a device at `location` hangs from `port` of the hub at `hub`.
+pub fn is_behind(hub: &Location, port: u8, location: &Location) -> bool {
+    let shift = 4 * u32::from(hub.depth);
+    let mask = (1u32 << (shift + 4)) - 1;
+    location.root_port == hub.root_port
+        && location.depth > hub.depth
+        && location.route & mask == hub.route | (u32::from(port.min(15)) << shift)
+}
+
+/// Whether a device is connected to a root port of the running controller at `regs`.
+pub fn is_any_port_connected<R: RegisterIo>(regs: &R) -> bool {
+    let ports = (regs.read32(STRUCTURAL_PARAMETERS_1) >> 24) as usize;
+    let first = usize::from(regs.read8(CAPABILITY_LENGTH)) + PORTS;
+    (0..ports).any(|port| regs.read32(first + port * PORT_STRIDE) & PORT_CONNECTED != 0)
+}
+
+/// A USB disk attached to a controller. A disk plugged in later never has the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachedDisk {
+    index: usize,
+    attachment: u32,
+}
+
+/// What [`Xhci::note_port_changes`] found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PortChanges {
+    /// A device was unplugged and detached.
+    pub left: bool,
+    /// A device was plugged in and waits for [`Xhci::attach_waiting`].
+    pub arrived: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitingPort {
+    Root(usize),
+    Hub { attachment: u32, port: u8 },
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Device {
+    attachment: u32,
     slot: u8,
     area: usize,
     interface: BootInterface,
@@ -308,6 +354,9 @@ pub struct Xhci<R: RegisterIo, M: DmaMemory> {
     lights: Option<LockLights>,
     pending: [RawEvent; PENDING_EVENTS],
     pending_count: usize,
+    waiting: Vec<WaitingPort>,
+    attachments: u32,
+    is_running: bool,
 }
 
 impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
@@ -348,6 +397,9 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
             lights: None,
             pending: [RawEvent::default(); PENDING_EVENTS],
             pending_count: 0,
+            waiting: Vec::new(),
+            attachments: 0,
+            is_running: true,
             regs,
             memory,
         };
@@ -360,6 +412,28 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
                 Err((error, halted.then_some(controller.memory)))
             }
         }
+    }
+
+    /// Halts the controller and forgets its devices: whether it halted. Its registers are not
+    /// touched again before [`Self::restart`].
+    pub fn stop(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        self.is_running = false;
+        self.devices = [None; MAX_DEVICES];
+        self.waiting.clear();
+        self.pending_count = 0;
+        self.lights = None;
+        self.halt(keep_waiting)
+    }
+
+    /// Starts the controller again after [`Self::stop`], with no devices: its ports report
+    /// theirs as changes.
+    pub fn restart(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> Result<(), Error> {
+        self.commands = Ring::new(COMMAND_RING_AT, RING_TRBS);
+        self.events = Ring::new(EVENT_RING_AT, EVENT_TRBS);
+        let structure = self.regs.read32(STRUCTURAL_PARAMETERS_1);
+        self.start(structure, keep_waiting)?;
+        self.is_running = true;
+        Ok(())
     }
 
     fn op(&self, offset: usize) -> usize {
@@ -658,11 +732,8 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         self.ring_doorbell(device.slot, 1);
         let event = self.wait_for(TRB_TRANSFER_EVENT, status, keep_waiting)?;
         let code = event[2] >> 24;
-        if code == COMPLETION_STALL {
-            self.recover_control(device, keep_waiting)?;
-            return Err(Error::TransferFailed);
-        }
         if code != COMPLETION_SUCCESS && code != COMPLETION_SHORT_PACKET {
+            let _ = self.recover_control(device, keep_waiting);
             return Err(Error::TransferFailed);
         }
         Ok(length as usize)
@@ -700,21 +771,193 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         while settle() {
             core::hint::spin_loop();
         }
+        self.regs.write32(self.op(USB_STATUS), STATUS_PORT_CHANGE);
         let mut attached = 0;
         for port in 1..=self.ports {
-            let Ok(speed) = self.reset_port(port, keep_waiting) else {
-                continue;
-            };
-            let location = Location {
-                root_port: port,
-                route: 0,
-                speed,
-                translator: None,
-                depth: 0,
-            };
-            attached += self.attach_at(location, keep_waiting);
+            self.take_changes(port);
+            attached += self.attach_root_port(port, keep_waiting);
         }
         attached
+    }
+
+    fn take_changes(&self, port: usize) -> u32 {
+        let status = self.regs.read32(self.port(port));
+        let changes = status & PORT_CHANGE_BITS;
+        if changes != 0 {
+            self.regs
+                .write32(self.port(port), (status & PORT_WRITE_PRESERVE) | changes);
+        }
+        status
+    }
+
+    fn attach_root_port(&mut self, port: usize, keep_waiting: &mut dyn FnMut() -> bool) -> usize {
+        let Ok(speed) = self.reset_port(port, keep_waiting) else {
+            return 0;
+        };
+        let location = Location {
+            root_port: port,
+            route: 0,
+            speed,
+            translator: None,
+            depth: 0,
+        };
+        self.attach_at(location, keep_waiting)
+    }
+
+    fn attach_hub_port(
+        &mut self,
+        index: usize,
+        port: u8,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> usize {
+        let Some(mut hub) = self.devices[index] else {
+            return 0;
+        };
+        let speed = self.reset_hub_port(&mut hub, port, keep_waiting);
+        self.devices[index] = Some(hub);
+        match speed {
+            Some(speed) if hub.location.depth < MAX_HUB_DEPTH => self.attach_at(
+                child_location(&hub.location, hub.slot, port, speed),
+                keep_waiting,
+            ),
+            _ => 0,
+        }
+    }
+
+    /// Whether the controller is gone from its bus.
+    pub fn is_gone(&self) -> bool {
+        self.is_running && self.regs.read32(self.op(USB_STATUS)) == REMOVED
+    }
+
+    /// Whether a root port changed since [`Self::note_port_changes`] last looked.
+    pub fn ports_changed(&self) -> bool {
+        self.is_running && self.regs.read32(self.op(USB_STATUS)) & STATUS_PORT_CHANGE != 0
+    }
+
+    /// Whether a hub is attached, whose ports are looked at only when asked to.
+    pub fn has_hubs(&self) -> bool {
+        self.devices
+            .iter()
+            .flatten()
+            .any(|device| matches!(device.handler, Handler::Hub { .. }))
+    }
+
+    /// Looks at the root ports that changed, and with `look_at_hubs` at every hub's ports:
+    /// detaches the devices that left and notes the ports with new ones, which
+    /// [`Self::attach_waiting`] attaches once their plugs settled.
+    pub fn note_port_changes(
+        &mut self,
+        look_at_hubs: bool,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> PortChanges {
+        let mut left = false;
+        if self.ports_changed() {
+            self.regs.write32(self.op(USB_STATUS), STATUS_PORT_CHANGE);
+            for port in 1..=self.ports {
+                let status = self.take_changes(port);
+                if status & PORT_CONNECT_CHANGE == 0 {
+                    continue;
+                }
+                left |= self.detach_where(&|location| location.root_port == port, keep_waiting);
+                let place = WaitingPort::Root(port);
+                self.waiting.retain(|waiting| *waiting != place);
+                if status & PORT_CONNECTED != 0 {
+                    self.waiting.push(place);
+                }
+            }
+        }
+        if look_at_hubs && self.is_running {
+            left |= self.note_hub_changes(keep_waiting);
+        }
+        PortChanges {
+            left,
+            arrived: !self.waiting.is_empty(),
+        }
+    }
+
+    fn note_hub_changes(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        let mut left = false;
+        for index in 0..MAX_DEVICES {
+            let Some(mut hub) = self.devices[index] else {
+                continue;
+            };
+            let Handler::Hub { ports } = hub.handler else {
+                continue;
+            };
+            for port in 1..=ports {
+                let Some((status, change)) = self.hub_port_status(&mut hub, port, keep_waiting)
+                else {
+                    break;
+                };
+                if change & HUB_CHANGE_CONNECT == 0 {
+                    continue;
+                }
+                let feature = PORT_FEATURE_CONNECT_CHANGE;
+                let _ = self.hub_request(&mut hub, 1, feature, port, keep_waiting);
+                let place = hub.location;
+                left |=
+                    self.detach_where(&|location| is_behind(&place, port, location), keep_waiting);
+                let place = WaitingPort::Hub {
+                    attachment: hub.attachment,
+                    port,
+                };
+                self.waiting.retain(|waiting| *waiting != place);
+                if status & HUB_PORT_CONNECTED != 0 {
+                    self.waiting.push(place);
+                }
+            }
+            self.devices[index] = Some(hub);
+        }
+        left
+    }
+
+    /// Attaches the devices on the ports [`Self::note_port_changes`] noted: how many.
+    pub fn attach_waiting(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> usize {
+        let waiting = core::mem::take(&mut self.waiting);
+        let mut attached = 0;
+        for place in waiting {
+            attached += match place {
+                WaitingPort::Root(port) => self.attach_root_port(port, keep_waiting),
+                WaitingPort::Hub { attachment, port } => {
+                    let hub = self.devices.iter().position(|device| {
+                        device.is_some_and(|device| device.attachment == attachment)
+                    });
+                    hub.map_or(0, |index| self.attach_hub_port(index, port, keep_waiting))
+                }
+            };
+        }
+        attached
+    }
+
+    fn detach_where(
+        &mut self,
+        is_leaving: &dyn Fn(&Location) -> bool,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let mut left = false;
+        for index in 0..MAX_DEVICES {
+            let Some(device) = self.devices[index] else {
+                continue;
+            };
+            if is_leaving(&device.location) {
+                self.devices[index] = None;
+                self.disable_slot(device.slot, keep_waiting);
+                left = true;
+            }
+        }
+        left
+    }
+
+    fn disable_slot(&mut self, slot: u8, keep_waiting: &mut dyn FnMut() -> bool) {
+        let control = (TRB_DISABLE_SLOT << 10) | (u32::from(slot) << 24);
+        let _ = self.command(0, control, keep_waiting);
+        if usize::from(slot) <= MAX_DEVICES {
+            write64(
+                &self.memory,
+                DEVICE_CONTEXT_ARRAY_AT + usize::from(slot) * 8,
+                0,
+            );
+        }
     }
 
     fn attach_at(&mut self, location: Location, keep_waiting: &mut dyn FnMut() -> bool) -> usize {
@@ -731,21 +974,9 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         if location.depth >= MAX_HUB_DEPTH {
             return 0;
         }
-        let mut attached = 0;
-        for port in 1..=ports {
-            let Some(mut hub) = self.devices[index] else {
-                break;
-            };
-            let speed = self.reset_hub_port(&mut hub, port, keep_waiting);
-            self.devices[index] = Some(hub);
-            if let Some(speed) = speed {
-                attached += self.attach_at(
-                    child_location(&location, hub.slot, port, speed),
-                    keep_waiting,
-                );
-            }
-        }
-        attached
+        (1..=ports)
+            .map(|port| self.attach_hub_port(index, port, keep_waiting))
+            .sum()
     }
 
     fn hub_request(
@@ -796,6 +1027,8 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         port: u8,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Option<u32> {
+        let feature = PORT_FEATURE_CONNECT_CHANGE;
+        let _ = self.hub_request(hub, 1, feature, port, keep_waiting);
         let connected = (0..HUB_STATUS_POLLS).find_map(|_| {
             let (status, _) = self.hub_port_status(hub, port, keep_waiting)?;
             (status & HUB_PORT_CONNECTED != 0).then_some(())
@@ -879,17 +1112,33 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         index: usize,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<Device, Error> {
-        let speed = location.speed;
         let slot = self.command(0, TRB_ENABLE_SLOT << 10, keep_waiting)?;
-        if slot == 0 || usize::from(slot) > MAX_DEVICES {
-            return Err(Error::Unsupported(
+        let result = match (1..=MAX_DEVICES).contains(&usize::from(slot)) {
+            true => self.set_up_device(slot, location, index, keep_waiting),
+            false => Err(Error::Unsupported(
                 "the controller gave a slot past its configured ones",
-            ));
+            )),
+        };
+        if result.is_err() {
+            self.disable_slot(slot, keep_waiting);
         }
+        result
+    }
+
+    fn set_up_device(
+        &mut self,
+        slot: u8,
+        location: Location,
+        index: usize,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<Device, Error> {
+        let speed = location.speed;
         let base = self.memory.dma_addr().get();
         let area = DEVICES_AT + index * DEVICE_BYTES;
         zero(&self.memory, area, DEVICE_BYTES);
+        self.attachments = self.attachments.wrapping_add(1);
         let mut device = Device {
+            attachment: self.attachments,
             slot,
             area,
             interface: BootInterface {
@@ -1219,8 +1468,8 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
             .ok_or(Error::TransferFailed)
     }
 
-    /// The USB disks attached: each one's device index and size in 512-byte sectors.
-    pub fn disks(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+    /// The USB disks attached: each one and its size in 512-byte sectors.
+    pub fn disks(&self) -> impl Iterator<Item = (AttachedDisk, u64)> + '_ {
         self.devices
             .iter()
             .enumerate()
@@ -1230,49 +1479,55 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
                     blocks,
                     ..
                 } => Some((
-                    index,
+                    AttachedDisk {
+                        index,
+                        attachment: device.as_ref()?.attachment,
+                    },
                     blocks.saturating_mul(u64::from(block_bytes / SECTOR_SIZE as u32)),
                 )),
                 _ => None,
             })
     }
 
-    /// Reads whole 512-byte sectors from `sector` on of USB disk `index` into `buffer`.
+    /// Reads whole 512-byte sectors from `sector` on of `disk` into `buffer`.
     pub fn disk_read(
         &mut self,
-        index: usize,
+        disk: AttachedDisk,
         sector: u64,
         buffer: &mut [u8],
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), Error> {
-        self.disk_transfer(index, sector, DiskBuffer::Read(buffer), keep_waiting)
+        self.disk_transfer(disk, sector, DiskBuffer::Read(buffer), keep_waiting)
     }
 
-    /// Writes `buffer`, whole 512-byte sectors, to the sectors from `sector` on of USB disk
-    /// `index`.
+    /// Writes `buffer`, whole 512-byte sectors, to the sectors from `sector` on of `disk`.
     pub fn disk_write(
         &mut self,
-        index: usize,
+        disk: AttachedDisk,
         sector: u64,
         buffer: &[u8],
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), Error> {
-        self.disk_transfer(index, sector, DiskBuffer::Write(buffer), keep_waiting)
+        self.disk_transfer(disk, sector, DiskBuffer::Write(buffer), keep_waiting)
+    }
+
+    fn device_of(&self, disk: AttachedDisk) -> Result<Device, Error> {
+        self.devices
+            .get(disk.index)
+            .copied()
+            .flatten()
+            .filter(|device| device.attachment == disk.attachment)
+            .ok_or(Error::Unsupported("the USB disk was unplugged"))
     }
 
     fn disk_transfer(
         &mut self,
-        index: usize,
+        disk: AttachedDisk,
         sector: u64,
         mut buffer: DiskBuffer<'_>,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), Error> {
-        let mut device = self
-            .devices
-            .get(index)
-            .copied()
-            .flatten()
-            .ok_or(Error::Unsupported("no such USB disk"))?;
+        let mut device = self.device_of(disk)?;
         let Handler::Storage {
             block_bytes,
             blocks: disk_blocks,
@@ -1324,7 +1579,7 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
             };
             done += count;
         }
-        self.devices[index] = Some(device);
+        self.devices[disk.index] = Some(device);
         result
     }
 
@@ -1384,18 +1639,13 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         Ok(())
     }
 
-    /// Asks USB disk `index` to write its cache out.
+    /// Asks `disk` to write its cache out.
     pub fn disk_flush(
         &mut self,
-        index: usize,
+        disk: AttachedDisk,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), Error> {
-        let mut device = self
-            .devices
-            .get(index)
-            .copied()
-            .flatten()
-            .ok_or(Error::Unsupported("no such USB disk"))?;
+        let mut device = self.device_of(disk)?;
         let result = self.scsi(
             &mut device,
             &SCSI_SYNCHRONIZE_CACHE_10,
@@ -1403,7 +1653,7 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
             0,
             keep_waiting,
         );
-        self.devices[index] = Some(device);
+        self.devices[disk.index] = Some(device);
         result
     }
 
@@ -1559,6 +1809,9 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
     /// Hands `emit` the reports the devices sent, at most `budget` events' worth of reports;
     /// returns how many reports it took.
     pub fn poll(&mut self, budget: usize, emit: &mut dyn FnMut(RawEvent)) -> usize {
+        if !self.is_running {
+            return 0;
+        }
         self.clear_interrupt();
         for raw in &self.pending[..self.pending_count] {
             emit(*raw);
@@ -1605,6 +1858,11 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
             self.ring_doorbell(device.slot, 1);
             self.devices[index] = Some(device);
         }
+    }
+
+    /// Whether reports arrived during another transfer, which only [`Self::poll`] hands out.
+    pub fn has_pending_reports(&self) -> bool {
+        self.pending_count > 0
     }
 
     /// Asks every keyboard to show `lights`, at the next poll.
@@ -1692,6 +1950,28 @@ mod tests {
         );
         assert_eq!(grandchild.route, 0x42);
         assert_eq!(grandchild.translator, None);
+    }
+
+    #[test]
+    fn only_what_hangs_from_the_unplugged_hub_port_is_behind_it() {
+        let hub = Location {
+            root_port: 2,
+            route: 0x3,
+            speed: SPEED_HIGH,
+            translator: None,
+            depth: 1,
+        };
+        let child = child_location(&hub, 4, 5, SPEED_HIGH);
+        let grandchild = child_location(&child, 5, 1, SPEED_FULL);
+        assert!(is_behind(&hub, 5, &child));
+        assert!(is_behind(&hub, 5, &grandchild));
+        assert!(!is_behind(&hub, 1, &grandchild));
+        assert!(!is_behind(&hub, 5, &hub));
+        let elsewhere = Location {
+            root_port: 1,
+            ..child
+        };
+        assert!(!is_behind(&hub, 5, &elsewhere));
     }
 
     #[test]

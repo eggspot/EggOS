@@ -140,7 +140,9 @@ fn probe_mmio(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     match MmioTransport::new(regs) {
         Ok(transport) => {
             if transport.device_type() == virtio::device_type::GPU {
-                crate::vfs::sysfs::register_gpu(crate::vfs::sysfs::GpuLocation::Platform { slot: 0 });
+                crate::vfs::sysfs::register_gpu(crate::vfs::sysfs::GpuLocation::Platform {
+                    slot: 0,
+                });
                 if let Some((base, length)) =
                     transport.shared_memory(eggos_drivers::virtio::gpu::three_d::SHM_HOST_VISIBLE)
                 {
@@ -765,7 +767,8 @@ mod gpu {
                 Some(spare) if eggos_drivers::dma::DmaMemory::len(&spare) >= mode.bytes() => spare,
                 spare => {
                     self.spare = spare;
-                    DmaRegion::allocate(mode.bytes()).map_err(|_| "no memory for the framebuffer")?
+                    DmaRegion::allocate(mode.bytes())
+                        .map_err(|_| "no memory for the framebuffer")?
                 }
             };
             let replaced = self
@@ -1321,7 +1324,8 @@ mod disk {
             Box::new(VirtioDisk { disk, events }),
             crate::block::DiskKind::Virtio,
         )
-            .map_err(|_| ProbeError::Refused("no room for another disk"))
+        .map(|_| ())
+        .map_err(|_| ProbeError::Refused("no room for another disk"))
     }
 }
 
@@ -1582,7 +1586,8 @@ mod network {
             }
         }
         let mut deadline = probe.deadline(ANSWER_TIMEOUT_MS);
-        let mut net = match VirtioNet::new(transport, memory, more, &mut || deadline.keep_waiting()) {
+        let mut net = match VirtioNet::new(transport, memory, more, &mut || deadline.keep_waiting())
+        {
             Ok(net) => net,
             Err((error, transport, memory)) => {
                 if let Some(memory) = memory {
@@ -2030,10 +2035,9 @@ mod translation {
             let requester = u32::from(address.bus) << 8
                 | u32::from(address.device) << 3
                 | u32::from(address.function);
-            if let Some(&(base, first, _)) = maps
-                .iter()
-                .find(|&&(base, _, length)| (base..base.saturating_add(length)).contains(&requester))
-            {
+            if let Some(&(base, first, _)) = maps.iter().find(|&&(base, _, length)| {
+                (base..base.saturating_add(length)).contains(&requester)
+            }) {
                 endpoints.push(first + (requester - base));
             }
         }
