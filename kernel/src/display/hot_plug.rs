@@ -137,6 +137,7 @@ fn poll<P: Platform>() -> Polled {
                 let name = entry.connector.name();
                 entry.screen = super::add_screen::<P>(&name, entry.connector.kind(), scanout);
                 if let Some(id) = entry.screen {
+                    crate::devices::screen_changed::<P>(&name);
                     said = Some(connected_notice(&name, id));
                 }
             }
@@ -145,10 +146,10 @@ fn poll<P: Platform>() -> Polled {
                 entry.screen = None;
                 entry.failed_tries = 0;
                 if let Some(scanout) = super::remove_screen::<P>(id) {
+                    let name = entry.connector.name();
+                    crate::devices::screen_changed::<P>(&name);
                     entry.connector.dark(scanout);
-                    said = Some(
-                        alloc::format!("{} disconnected", entry.connector.name()).into_bytes(),
-                    );
+                    said = Some(alloc::format!("{name} disconnected").into_bytes());
                 }
             }
             (true, Some(_)) => {}

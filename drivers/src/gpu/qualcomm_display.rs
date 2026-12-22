@@ -14,7 +14,7 @@
 //! panel lights on the MDP5's second route ([`LateMsm8996Hdmi`], #236).
 
 use super::adv7533::{self, Adv7533};
-use super::hdmi_sink;
+use super::hdmi_sink::{self, HdmiSink};
 use super::late_output::{LateEngine, LateOutput};
 use super::mipi_dsi::Step;
 use super::qualcomm_dsi::{self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
@@ -26,6 +26,7 @@ use super::qualcomm_mdp5::{
     DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Output, SECOND_DSI_INTERFACE, Scanout,
 };
 use super::qualcomm_mmcc::Mmcc;
+use crate::edid::Edid;
 use crate::i2c::qup::QupI2c;
 use crate::io::RegisterIo;
 use alloc::boxed::Box;
@@ -62,13 +63,8 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
         if !self.mmcc.ungate_hdmi(keep_waiting) {
             return None;
         }
-        let mut block = [0u8; crate::edid::BLOCK_BYTES];
-        self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
-        let preferred = crate::edid::Edid::parse(&block)?.preferred;
-        let sink = hdmi_sink::sink_behind(&block, |extension| {
-            self.hdmi.read_edid(1, extension, keep_waiting).is_ok()
-        });
-        hdmi_sink::mode_for(preferred, |timing| {
+        let (edid, sink) = self.screen(keep_waiting)?;
+        hdmi_sink::mode_for(edid.preferred, |timing| {
             timing.width <= widest
                 && timing.height <= LARGEST_HEIGHT
                 && timing.clock_khz <= HDMI_FASTEST_KHZ
@@ -77,8 +73,19 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
         })
     }
 
+    fn screen(&self, keep_waiting: &mut dyn FnMut() -> bool) -> Option<(Edid, HdmiSink)> {
+        let mut block = [0u8; crate::edid::BLOCK_BYTES];
+        self.hdmi.read_edid(0, &mut block, keep_waiting).ok()?;
+        let edid = Edid::parse(&block)?;
+        let sink = hdmi_sink::sink_behind(&block, |extension| {
+            self.hdmi.read_edid(1, extension, keep_waiting).is_ok()
+        });
+        Some((edid, sink))
+    }
+
     /// Shows the frame at `address` (below 4 GiB, rows `stride` bytes apart) on HDMI at
-    /// `timing` through `mdp`: the scanout to flip. `pause` waits the microseconds it is given.
+    /// `timing` through `mdp`, with sound's packets when the screen takes HDMI and not only
+    /// DVI (#238): the scanout to flip. `pause` waits the microseconds it is given.
     pub fn light<M: RegisterIo>(
         &self,
         mdp: &Mdp5<M>,
@@ -114,7 +121,13 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
         };
         let scanout = scanout.ok_or("the MDP5 does not reach the mode")?;
         if !hdmi_sink::needs_scrambling(timing.clock_khz) {
-            self.hdmi.enable_dvi();
+            match self.screen(keep_waiting) {
+                Some((_, sink)) if sink.hdmi => {
+                    self.hdmi.enable_hdmi();
+                    self.hdmi.start_packets(timing);
+                }
+                _ => self.hdmi.enable_dvi(),
+            }
             return Ok(scanout);
         }
         let mut write = |register: u8, value: u8| {
@@ -126,6 +139,7 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
             return Err("the HDMI screen did not take scrambling over SCDC");
         }
         self.hdmi.enable_scrambled();
+        self.hdmi.start_packets(timing);
         Ok(scanout)
     }
 }

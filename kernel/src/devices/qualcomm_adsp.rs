@@ -16,10 +16,15 @@
 //! crashed, the driver reads why from SMEM, asks it to stop, has TrustZone shut it down, frees
 //! the SMEM mutex it may hold and starts it again. UCSI over the same channel reports each
 //! USB-C connector's partner, data role and power role.
+//!
+//! The MSM8996's ADSP (#238) is started, watched and restarted the same way, its core rail
+//! voted up through the RPM. Its firmware has no PMIC services; it plays the sound, over SMD
+//! (`qualcomm_adsp_audio`).
 
 use super::dma::DmaRegion;
 use super::interrupts::{self, DeviceEvents, Handler};
-use super::qualcomm_pmic::{Rails, SMEM_COMPATIBLE, mailbox, rails, shared_memory};
+use super::qualcomm_adsp_audio::{self, AudioPlace};
+use super::qualcomm_pmic::{self, Rails, SMEM_COMPATIBLE, mailbox, rails, shared_memory};
 use super::{Deadline, DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
@@ -36,10 +41,11 @@ use eggos_drivers::qualcomm::glink::{self, Event, Glink, Mailbox};
 use eggos_drivers::qualcomm::pmic_glink::{self, PortReport, Report};
 use eggos_drivers::qualcomm::rpmh;
 use eggos_drivers::qualcomm::scm::{Scm, SecureMonitor};
+use eggos_drivers::qualcomm::smd::SmdEdge;
 use eggos_drivers::qualcomm::smem::{self, HardwareMutex, Smem};
 use eggos_drivers::qualcomm::smp2p::{self, Smp2p, q6};
 use eggos_drivers::qualcomm::ucsi_glink::{ConnectorStatus, Ucsi};
-use eggos_drivers::qualcomm::{ADSP_COMPATIBLE, ADSP_RAILS, mdt};
+use eggos_drivers::qualcomm::{ADSP_COMPATIBLE, ADSP_RAILS, MSM8996_ADSP, mdt};
 use eggos_hal::fdt::InterruptSpecifier;
 use eggos_hal::{DeviceLine, PhysicalRange, Platform, fdt};
 
@@ -49,6 +55,7 @@ pub static QUALCOMM_ADSP_DRIVER: DriverDescriptor = DriverDescriptor {
     matches: &[
         Match::Compatible(ADSP_COMPATIBLE[0].0),
         Match::Compatible(ADSP_COMPATIBLE[1].0),
+        Match::Compatible(ADSP_COMPATIBLE[2].0),
     ],
     probe,
 };
@@ -61,6 +68,7 @@ const VOTE_TIMEOUT_MS: u64 = 100;
 const LOCK_TIMEOUT_MS: u64 = 1000;
 const PARTITION_TRIES: u32 = 50;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const NAP: Duration = Duration::from_millis(1);
 const STATUS_EVERY_POLLS: u32 = 600;
 const STATUS_EVERY_MS: u64 = 30_000;
 const STOP_TIMEOUT_MS: u64 = 5_000;
@@ -91,7 +99,13 @@ struct Smp2pPlace {
     mailbox: Mailbox<Mmio>,
 }
 
+enum Services {
+    PmicOverGlink,
+    AudioOverSmd(AudioPlace),
+}
+
 struct Found {
+    services: Services,
     images: Vec<Image>,
     rails: Option<Rails>,
     smem: Smem<Mmio>,
@@ -113,13 +127,13 @@ static FOUND: SpinLock<Option<Found>> = SpinLock::new(None);
 static PORTS: SpinLock<Vec<Port>> = SpinLock::new(Vec::new());
 static STATUS: SpinLock<&'static str> = SpinLock::new("no ADSP");
 static HOT_PLUG_EVENTS: AtomicU32 = AtomicU32::new(0);
-static ADSP_EVENTS: DeviceEvents = DeviceEvents::new();
+pub(super) static ADSP_EVENTS: DeviceEvents = DeviceEvents::new();
 static RSC_EVENTS: DeviceEvents = DeviceEvents::new();
 static ADSP_INTERRUPTS: AtomicBool = AtomicBool::new(false);
 static RSC_INTERRUPT: AtomicBool = AtomicBool::new(false);
 static LAST_CRASH: SpinLock<String> = SpinLock::new(String::new());
 
-fn set_status(words: &'static str) {
+pub(super) fn set_status(words: &'static str) {
     *STATUS.lock() = words;
 }
 
@@ -317,14 +331,33 @@ fn probe(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
         .find(|(compatible, _, _)| device_tree::is_compatible(&tree, node, compatible))
         .copied()
         .ok_or(refused("not an ADSP this driver knows"))?;
-    let edge = tree
-        .child(node, b"glink-edge")
-        .ok_or(refused("the ADSP has no GLINK edge"))?;
-    let remote = tree
-        .property(edge, b"qcom,remote-pid")
-        .and_then(|value| device_tree::cell(value, 0))
-        .ok_or(refused("the GLINK edge names no remote processor"))? as u16;
+    let plays_sound = device_tree::is_compatible(&tree, node, MSM8996_ADSP);
+    let edge = match plays_sound {
+        true => tree.child(node, b"smd-edge"),
+        false => tree.child(node, b"glink-edge"),
+    }
+    .ok_or(refused("the ADSP has no edge to talk over"))?;
+    let number_of = |name: &[u8]| {
+        tree.property(edge, name)
+            .and_then(|value| device_tree::cell(value, 0))
+    };
+    let remote = number_of(b"qcom,remote-pid")
+        .ok_or(refused("the ADSP's edge names no remote processor"))? as u16;
+    let services = match plays_sound {
+        true => {
+            let number =
+                number_of(b"qcom,smd-edge").ok_or(refused("the ADSP's SMD edge has no number"))?;
+            let edge = SmdEdge {
+                number,
+                remote: Some(remote),
+            };
+            qualcomm_pmic::open_smd_rails(probe, &tree);
+            Services::AudioOverSmd(qualcomm_adsp_audio::place(probe, &tree, edge).map_err(refused)?)
+        }
+        false => Services::PmicOverGlink,
+    };
     let found = Found {
+        services,
         images: images(probe, &tree, node, (peripheral, dtb_peripheral))?,
         rails: rails(probe, &tree),
         smem: shared_memory(probe, &tree).map_err(refused)?,
@@ -674,7 +707,7 @@ fn record_connectors(ucsi: &Ucsi) {
     }
 }
 
-struct Signals {
+pub(super) struct Signals {
     smp2p: Option<Smp2p<Mmio, Mailbox<Mmio>>>,
     stop_entry: Option<usize>,
     handed_over: bool,
@@ -728,6 +761,11 @@ impl Signals {
             .unwrap_or(0)
     }
 
+    /// Whether the ADSP said it crashed.
+    pub(super) fn crashed(&self) -> bool {
+        self.remote() & q6::FATAL != 0
+    }
+
     fn set_stop(&mut self, stop: bool) {
         if let (Some(smp2p), Some(entry)) = (self.smp2p.as_mut(), self.stop_entry) {
             smp2p.update(entry, q6::STOP, if stop { q6::STOP } else { 0 });
@@ -735,12 +773,27 @@ impl Signals {
     }
 }
 
-enum Ended {
-    Crashed(Glink<Mmio, Mailbox<Mmio>>),
+/// How serving the ADSP ended: it crashed, the shared memory and the doorbell given back for
+/// its next start, or it can't be served.
+pub(super) enum Ended {
+    Crashed(Smem<Mmio>, Mailbox<Mmio>),
     Failed,
 }
 
-fn wait_for_signal<P: Platform>(seen: &mut u64) -> bool {
+/// Sleeps until the ADSP signals or, where it does not interrupt, for a moment: whether
+/// `deadline` was still ahead.
+pub(super) fn nap<P: Platform>(deadline: &mut Deadline, seen: &mut u64) -> bool {
+    match ADSP_INTERRUPTS.load(Ordering::Acquire) {
+        true => deadline.sleep_until_raised(&ADSP_EVENTS, seen),
+        false => {
+            crate::thread::sleep::<P>(NAP);
+            deadline.keep_waiting()
+        }
+    }
+}
+
+/// Sleeps until the ADSP signals or it is time to look at it anyway: whether time ran out.
+pub(super) fn wait_for_signal<P: Platform>(seen: &mut u64) -> bool {
     match ADSP_INTERRUPTS.load(Ordering::Acquire) {
         true => {
             let before = *seen;
@@ -755,7 +808,7 @@ fn wait_for_signal<P: Platform>(seen: &mut u64) -> bool {
     }
 }
 
-fn serve<P: Platform>(
+fn serve_pmic<P: Platform>(
     mut edge: Glink<Mmio, Mailbox<Mmio>>,
     signals: &mut Signals,
     rails: &Option<Rails>,
@@ -773,8 +826,9 @@ fn serve<P: Platform>(
     let mut seen = ADSP_EVENTS.raised();
     loop {
         let remote = signals.remote();
-        if remote & q6::FATAL != 0 {
-            return Ended::Crashed(edge);
+        if signals.crashed() {
+            let (smem, mailbox) = edge.into_parts();
+            return Ended::Crashed(smem, mailbox);
         }
         if remote & q6::HANDOVER != 0 && !signals.handed_over {
             signals.handed_over = true;
@@ -831,10 +885,7 @@ fn serve<P: Platform>(
 }
 
 fn note_crash_reason(smem: &Smem<Mmio>, remote: u16) {
-    let Some(partition) = smem.partition(remote) else {
-        return;
-    };
-    let Ok(Some(item)) = smem.get(&partition, CRASH_REASON_ITEM) else {
+    let Some(item) = smem.shared_item(Some(remote), CRASH_REASON_ITEM) else {
         return;
     };
     let mut reason = [0u8; CRASH_REASON_BYTES];
@@ -888,6 +939,7 @@ fn boot<P: Platform>(
 
 fn bring_up<P: Platform>(found: Found) {
     let Found {
+        mut services,
         images,
         rails,
         smem,
@@ -901,19 +953,29 @@ fn bring_up<P: Platform>(found: Found) {
     let mut parts = (smem, mailbox);
     let peripheral = images.first().map_or(0, |image| image.peripheral);
     loop {
+        if matches!(services, Services::AudioOverSmd(_))
+            && !qualcomm_pmic::vote_smd_core_rail(&Deadline::after::<P>(0))
+        {
+            set_status("the RPM did not take the ADSP's power vote");
+        }
         if let Err(reason) = boot::<P>(&mut scm, &images, &rails) {
             return set_status(reason);
         }
-        let edge = match open_edge::<P>(parts.0, &mutex, remote, parts.1) {
-            Ok(edge) => edge,
-            Err(reason) => return set_status(reason),
+        let (smem, mailbox) = parts;
+        let ended = match &mut services {
+            Services::PmicOverGlink => match open_edge::<P>(smem, &mutex, remote, mailbox) {
+                Ok(edge) => serve_pmic::<P>(edge, &mut signals, &rails),
+                Err(reason) => return set_status(reason),
+            },
+            Services::AudioOverSmd(audio) => {
+                qualcomm_adsp_audio::serve::<P>(smem, mailbox, &signals, audio)
+            }
         };
-        let edge = match serve::<P>(edge, &mut signals, &rails) {
-            Ended::Crashed(edge) => edge,
-            Ended::Failed => return,
+        let Ended::Crashed(smem, mailbox) = ended else {
+            return;
         };
         set_status("the ADSP crashed: restarting it");
-        parts = edge.into_parts();
+        parts = (smem, mailbox);
         note_crash_reason(&parts.0, remote);
         stop::<P>(&mut scm, &mut signals, peripheral);
         if let Some((mutex, lock)) = &mutex {

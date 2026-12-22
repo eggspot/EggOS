@@ -831,17 +831,16 @@ fn light_mdp5_dsi(
             if let Some(backlight) = &backlight {
                 backlight.light(&probe.deadline(0));
             }
+            let mut deadline = probe.deadline(MODE_SET_MS);
+            let channels = qualcomm_lpass::FORMAT.channels;
             if hdmi
+                && output
+                    .start_bridge_audio(&timing, channels, &mut || deadline.keep_waiting())
+                    .is_ok()
                 && !crate::sound::is_present()
                 && let Some(sound) = lpass_output(probe)
             {
-                let mut deadline = probe.deadline(MODE_SET_MS);
-                let channels = qualcomm_lpass::FORMAT.channels;
-                let started =
-                    output.start_bridge_audio(&timing, channels, &mut || deadline.keep_waiting());
-                if started.is_ok() {
-                    let _ = crate::sound::install(alloc::boxed::Box::new(sound));
-                }
+                let _ = crate::sound::install(alloc::boxed::Box::new(sound));
             }
             Ok((timing.width, timing.height, stride, buffers, scanout))
         })(),
@@ -942,8 +941,8 @@ fn mdp5_panel_power(probe: &mut dyn Probe) -> Option<super::qualcomm_pmic::Backl
         .map_while(Result::ok)
         .position(|node| node.enabled && node.is_compatible(qualcomm_dsi::HOST_COMPATIBLE))?;
     let panel = panel::panel_of(&tree, host)?;
-    if let Some(mut rails) = super::qualcomm_pmic::smd_rails(probe, &tree) {
-        super::qualcomm_pmic::enable_smd_supplies(&mut rails, &tree, panel, &probe.deadline(0));
+    if super::qualcomm_pmic::open_smd_rails(probe, &tree) {
+        super::qualcomm_pmic::enable_smd_supplies(&tree, panel, &probe.deadline(0));
     }
     super::qualcomm_pmic::backlight(probe, &tree, panel)
 }

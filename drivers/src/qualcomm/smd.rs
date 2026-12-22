@@ -1,6 +1,7 @@
 //! Qualcomm's shared memory driver (SMD, #234), the channel protocol older Snapdragons (the
-//! MSM8916, MSM8974 and MSM8996) speak with their RPM. The RPM lists its channels in one of two
-//! allocation tables in SMEM's global items: a name, a channel number and flags holding the
+//! MSM8916, MSM8974 and MSM8996) speak with their RPM and their audio DSP (#238). The other
+//! side lists its channels in one of two allocation tables in SMEM, in the partition the two
+//! processors share or among the global items: a name, a channel number and flags holding the
 //! edge it talks over and whether it carries packets. Each channel has an info item (the state,
 //! the flow-control flags and the head and tail of both directions' rings, byte or word wide)
 //! and a FIFO item split in two, our transmit half first. A packet is a 20-byte header whose
@@ -14,6 +15,14 @@ use alloc::vec::Vec;
 
 /// The RPM's edge number.
 pub const RPM_EDGE: u32 = 15;
+
+/// The edge to one remote processor: its number in the channels' flags, and the remote's SMEM
+/// host number when the two may share a partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmdEdge {
+    pub number: u32,
+    pub remote: Option<u16>,
+}
 
 const TABLES: [(u16, u16, u16); 2] = [(13, 14, 338), (266, 138, 202)];
 const TABLE_ENTRIES: usize = 64;
@@ -92,9 +101,13 @@ fn named(memory: &impl RegisterIo, entry: usize, name: &[u8]) -> bool {
 }
 
 /// The info and FIFO items of the channel `name` on `edge` that the remote allocated.
-pub fn find_channel<R: RegisterIo>(smem: &Smem<R>, edge: u32, name: &[u8]) -> Option<(Item, Item)> {
+pub fn find_channel<R: RegisterIo>(
+    smem: &Smem<R>,
+    edge: SmdEdge,
+    name: &[u8],
+) -> Option<(Item, Item)> {
     TABLES.iter().find_map(|&(table, info_base, fifo_base)| {
-        let table = smem.global(table)?;
+        let table = smem.shared_item(edge.remote, table)?;
         (0..TABLE_ENTRIES)
             .map(|index| table.at + index * ENTRY_BYTES)
             .filter(|&entry| entry + ENTRY_BYTES <= table.at + table.bytes)
@@ -105,14 +118,14 @@ pub fn find_channel<R: RegisterIo>(smem: &Smem<R>, edge: u32, name: &[u8]) -> Op
                 let referenced = memory.read32(entry + NAME_BYTES + 8) != 0;
                 let ours = referenced
                     && flags & PACKET_CHANNEL != 0
-                    && flags & EDGE_MASK == edge
+                    && flags & EDGE_MASK == edge.number
                     && named(memory, entry, name);
                 if !ours {
                     return None;
                 }
                 let channel = u16::try_from(channel).ok()?;
-                let info = smem.global(info_base.checked_add(channel)?)?;
-                let fifo = smem.global(fifo_base.checked_add(channel)?)?;
+                let info = smem.shared_item(edge.remote, info_base.checked_add(channel)?)?;
+                let fifo = smem.shared_item(edge.remote, fifo_base.checked_add(channel)?)?;
                 Some((info, fifo))
             })
     })
@@ -124,7 +137,7 @@ impl<R: RegisterIo, D: Doorbell> SmdChannel<R, D> {
     pub fn open(
         smem: Smem<R>,
         doorbell: D,
-        edge: u32,
+        edge: SmdEdge,
         name: &[u8],
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<Self, SmdError> {
@@ -153,6 +166,14 @@ impl<R: RegisterIo, D: Doorbell> SmdChannel<R, D> {
         channel.set_state(OPENED);
         channel.wait_for_remote(&[OPENED], keep_waiting)?;
         Ok(channel)
+    }
+
+    /// Gives the shared memory and the doorbell back after the remote crashed, its end marked
+    /// closed so that the next open waits for the restarted remote.
+    pub fn into_parts_after_crash(self) -> (Smem<R>, D) {
+        self.memory()
+            .write32(self.field_at(self.receive, 0), CLOSED);
+        (self.smem, self.doorbell)
     }
 
     fn memory(&self) -> &R {
@@ -395,8 +416,12 @@ mod tests {
             memory: &memory,
             bytes: 0x8000,
         };
+        let edge = SmdEdge {
+            number: RPM_EDGE,
+            remote: None,
+        };
         let mut channel =
-            SmdChannel::open(smem, &mut rings, RPM_EDGE, b"rpm_requests", &mut || false).unwrap();
+            SmdChannel::open(smem, &mut rings, edge, b"rpm_requests", &mut || false).unwrap();
         assert_eq!((&memory).read32(0x3000), OPENED);
         channel.send(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         assert_eq!((&memory).read32(0x4000), 8);
@@ -409,7 +434,8 @@ mod tests {
         assert_eq!(channel.receive(), Some(vec![0xef, 0xbe, 0xad, 0xde]));
         assert_eq!((&memory).read32(0x3000 + 44 + 36), 24);
         assert_eq!(channel.receive(), None);
-        drop(channel);
+        let (smem, _) = channel.into_parts_after_crash();
+        assert_eq!(smem.memory.read32(0x3000 + 44), CLOSED);
         assert!(rings.0 >= 4);
     }
 }

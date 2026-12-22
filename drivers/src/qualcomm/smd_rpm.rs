@@ -4,7 +4,7 @@
 //! of a key, a length of 4 and a value. The RPM answers with a `req` header around messages,
 //! `msg#` with the request's number and `err` with why it failed. A regulator is the resource
 //! type `smpa`, `ldoa`, `vsa` and so on (the letter is the PMIC's) and its number, switched on
-//! with `swen` and set with `uv`.
+//! with `swen` and set with `uv`; the chip's core rail is voted on by corner, with `corn` (#238).
 
 use super::glink::Doorbell;
 use super::smd::{SmdChannel, SmdError};
@@ -19,6 +19,7 @@ const MESSAGE_ERROR: u32 = 0x0072_7265;
 const ACTIVE_SET: u32 = 0;
 const KEY_SWITCH_ENABLE: u32 = 0x6e65_7773;
 const KEY_MICROVOLTS: u32 = 0x0000_7675;
+const KEY_CORNER: u32 = 0x6e72_6f63;
 const VALUE_BYTES: u32 = 4;
 const SWITCHING: [u8; 3] = *b"smp";
 const LINEAR: [u8; 3] = *b"ldo";
@@ -47,6 +48,14 @@ pub struct RpmRegulator {
     pub kind: u32,
     pub number: u32,
 }
+
+/// The MSM8996's core rail, which its audio DSP needs up.
+pub const MSM8996_CORE_RAIL: RpmRegulator = RpmRegulator {
+    kind: 0x6170_6d73,
+    number: 1,
+};
+/// The highest corner the MSM8996's core rail is voted to.
+pub const MSM8996_HIGHEST_CORNER: u32 = 6;
 
 fn resource_type(prefix: [u8; 3], pmic: u8) -> u32 {
     u32::from_le_bytes([prefix[0], prefix[1], prefix[2], pmic])
@@ -165,6 +174,21 @@ impl<R: RegisterIo, D: Doorbell> SmdRpm<R, D> {
         }
     }
 
+    /// Votes `rail` to `corner`.
+    pub fn vote_corner(
+        &mut self,
+        rail: RpmRegulator,
+        corner: u32,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), RpmError> {
+        self.write(
+            rail.kind,
+            rail.number,
+            &[(KEY_CORNER, corner)],
+            keep_waiting,
+        )
+    }
+
     /// Switches `regulator` on at `microvolts` (left as it is when 0).
     pub fn enable_regulator(
         &mut self,
@@ -204,6 +228,8 @@ mod tests {
         );
         assert_eq!(regulator(b"lvs2", pm8916).unwrap().kind, 0x0061_7376);
         assert_eq!(regulator(b"bob", pm8916), None);
+        assert_eq!(regulator(b"s1", pm8916), Some(MSM8996_CORE_RAIL));
+        assert_eq!(KEY_CORNER.to_le_bytes(), *b"corn");
     }
 
     #[test]

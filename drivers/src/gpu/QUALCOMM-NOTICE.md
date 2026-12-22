@@ -115,3 +115,8 @@ OF THE POSSIBILITY OF SUCH DAMAGE.
 HDMI 2.0 scrambling on the MSM8996 (#237): the transmitter's scrambler and data path bits and the
 order of the SCDC writes were learned from the MSM 3.18 kernel's `mdss_hdmi_panel.c`,
 `mdss_hdmi_tx.c` and `mdss_hdmi_util.c` (GPL-2.0); no code was copied.
+
+The transmitter's HDMI mode with infoframes and audio packets (`qualcomm_hdmi.rs`, #238): the packet,
+clock regeneration and infoframe registers and how the infoframes are laid out in them were learned from
+Linux 6.6's `drivers/gpu/drm/msm/hdmi/hdmi_audio.c`, `hdmi_bridge.c` and `hdmi.xml.h` (GPL-2.0 and MIT); no
+code was copied.

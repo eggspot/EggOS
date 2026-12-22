@@ -31,8 +31,8 @@ mod channel_bus;
 pub mod dma;
 #[cfg(any(test, feature = "ethernet"))]
 pub mod ethernet;
-pub mod gic_its;
 mod fdt_bus;
+pub mod gic_its;
 #[cfg(any(test, feature = "gpio"))]
 pub mod gpio;
 #[cfg(any(test, feature = "i2c-hid"))]
@@ -48,6 +48,8 @@ mod pci_bus;
 pub mod pci_hotplug;
 #[cfg(any(test, feature = "qualcomm-adsp"))]
 pub mod qualcomm_adsp;
+#[cfg(any(test, feature = "qualcomm-adsp"))]
+mod qualcomm_adsp_audio;
 #[cfg(any(test, feature = "qualcomm-adsp", feature = "soc-display"))]
 pub mod qualcomm_pmic;
 #[cfg(any(test, feature = "rtc"))]
@@ -118,7 +120,11 @@ pub enum Match {
     /// A PCI function's class and subclass.
     PciClass { class: u8, subclass: u8 },
     /// A PCI function of a vendor, of a class and subclass (#221).
-    PciVendorClass { vendor: u16, class: u8, subclass: u8 },
+    PciVendorClass {
+        vendor: u16,
+        class: u8,
+        subclass: u8,
+    },
     /// An ACPI `_HID` or `_CID` (D252).
     AcpiHid(&'static [u8]),
     /// A virtio device type, behind any transport.
@@ -213,7 +219,8 @@ pub trait Probe {
     /// pieces (D580): larger than one DMA block when the kernel can map several contiguously
     /// for the CPU ([`dma::DmaRegion::allocate_mapped`]), else one block.
     fn allocate_framebuffer(&mut self, bytes: usize) -> Result<dma::DmaRegion, ProbeError> {
-        dma::DmaRegion::allocate(bytes).map_err(|_| ProbeError::Refused("no memory for the framebuffer"))
+        dma::DmaRegion::allocate(bytes)
+            .map_err(|_| ProbeError::Refused("no memory for the framebuffer"))
     }
     /// The framebuffer the firmware lit and the loader passed on (D236), if any. None by
     /// default.
@@ -453,8 +460,16 @@ pub fn start_wifi<P: eggos_hal::Platform>() {
     let _ = intel_wifi::start::<P>();
 }
 
+/// Tells the drivers that follow a screen that the one named `name` was lit or went dark: the
+/// MSM8996's sound, whose HDMI port runs only beside its screen (#238).
+#[cfg_attr(not(any(test, feature = "qualcomm-adsp")), expect(unused_variables))]
+pub fn screen_changed<P: eggos_hal::Platform>(name: &str) {
+    #[cfg(any(test, feature = "qualcomm-adsp"))]
+    qualcomm_adsp_audio::screen_changed::<P>(name);
+}
+
 /// Starts the coprocessors whose firmware the file systems hold (#230): a Snapdragon laptop's
-/// ADSP, which reports USB-C plugs and the battery.
+/// ADSP, which reports USB-C plugs and the battery, and the MSM8996's, which plays the sound.
 pub fn start_coprocessors<P: eggos_hal::Platform>() {
     #[cfg(any(test, feature = "qualcomm-adsp"))]
     let _ = qualcomm_adsp::start::<P>();
@@ -721,7 +736,10 @@ impl<P: Platform> Probe for BootProbe<'_, P> {
     fn map_window(&mut self, region: PhysicalRange) -> Result<usize, ProbeError> {
         let address = window::map::<P>(self.memory, region)
             .map_err(|error| ProbeError::Refused(error.description()))?;
-        let _ = self.mapped.try_reserve(1).map(|()| self.mapped.push(address));
+        let _ = self
+            .mapped
+            .try_reserve(1)
+            .map(|()| self.mapped.push(address));
         Ok(address)
     }
 
@@ -783,11 +801,10 @@ impl<P: Platform> Probe for BootProbe<'_, P> {
         &mut self,
         requester: u32,
     ) -> Result<(DeviceLine, InterruptMessage), ProbeError> {
-        let routed = gic_its::message_for(
-            requester,
-            &mut |id| P::route_lpi(id),
-            &mut |milliseconds| self.deadline(milliseconds),
-        );
+        let routed =
+            gic_its::message_for(requester, &mut |id| P::route_lpi(id), &mut |milliseconds| {
+                self.deadline(milliseconds)
+            });
         match routed {
             Some(result) => result,
             None => self.message_interrupt(),
@@ -897,7 +914,9 @@ pub fn discover_and_probe<P: Platform>(memory: &mut Memory<P>) -> Report {
         }
     }
     match (probe.ecam.take(), probe.firmware) {
-        (Some(ecam), _) => interrupts::keep_configuration(alloc::boxed::Box::leak(alloc::boxed::Box::new(ecam))),
+        (Some(ecam), _) => {
+            interrupts::keep_configuration(alloc::boxed::Box::leak(alloc::boxed::Box::new(ecam)))
+        }
         (None, Some(firmware)) => interrupts::keep_configuration(firmware),
         (None, None) => {}
     }

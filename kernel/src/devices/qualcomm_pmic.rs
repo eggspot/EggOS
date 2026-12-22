@@ -2,14 +2,17 @@
 //! and the application processor's RSC, through which a coprocessor's rails and a panel's
 //! supplies are voted on, and the SPMI PMIC arbiter with the WLED that lights a panel's
 //! backlight. Older Snapdragons (the MSM8916, MSM8974 and MSM8996) vote their panels' supplies
-//! through the RPM over SMD and reach older SPMI arbiters and the PM8941's WLED (#234).
+//! through the RPM over SMD and reach older SPMI arbiters and the PM8941's WLED (#234). The
+//! RPM's channel is opened once and shared, the MSM8996's audio DSP voting through it too
+//! (#238).
 
 use super::{Deadline, Probe};
+use crate::sync::SpinLock;
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::io::Mmio;
 use eggos_drivers::qualcomm::glink::{self, Mailbox};
 use eggos_drivers::qualcomm::rpmh::{self, CommandDatabase, Rsc};
-use eggos_drivers::qualcomm::smd::{self, SmdChannel};
+use eggos_drivers::qualcomm::smd::{self, SmdChannel, SmdEdge};
 use eggos_drivers::qualcomm::smd_rpm::{self, SmdRpm};
 use eggos_drivers::qualcomm::smem::Smem;
 use eggos_drivers::qualcomm::spmi::PmicArbiter;
@@ -144,13 +147,45 @@ pub fn shared_memory(
     })
 }
 
-/// The RPM's request channel over SMD, on chips whose RPM takes requests that way.
-pub struct SmdRails {
-    rpm: SmdRpm<Mmio, Mailbox<Mmio>>,
+type SharedRpm = SmdRpm<Mmio, Mailbox<Mmio>>;
+
+static SHARED_RPM: SpinLock<Option<SharedRpm>> = SpinLock::new(None);
+
+/// Opens the RPM's request channel over SMD, on chips whose RPM takes requests that way, once
+/// for every driver that asks: whether it is open.
+pub fn open_smd_rails(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>) -> bool {
+    if SHARED_RPM.lock().is_some() {
+        return true;
+    }
+    let opened = smd_rpm_channel(probe, tree);
+    let open = opened.is_some();
+    *SHARED_RPM.lock() = opened;
+    open
 }
 
-/// Opens the RPM's request channel the device tree's `rpm_requests` node names.
-pub fn smd_rails(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>) -> Option<SmdRails> {
+fn with_shared_rpm<T>(work: impl FnOnce(&mut SharedRpm) -> T) -> Option<T> {
+    let mut rpm = SHARED_RPM.lock().take()?;
+    let result = work(&mut rpm);
+    *SHARED_RPM.lock() = Some(rpm);
+    Some(result)
+}
+
+/// Votes the MSM8996's core rail to its highest corner, as its audio DSP needs: whether the
+/// RPM took the vote.
+pub fn vote_smd_core_rail(deadline: &Deadline) -> bool {
+    let mut wait = deadline.again_after(VOTE_TIMEOUT_MS);
+    with_shared_rpm(|rpm| {
+        rpm.vote_corner(
+            smd_rpm::MSM8996_CORE_RAIL,
+            smd_rpm::MSM8996_HIGHEST_CORNER,
+            &mut || wait.keep_waiting(),
+        )
+        .is_ok()
+    })
+    .unwrap_or(false)
+}
+
+fn smd_rpm_channel(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>) -> Option<SharedRpm> {
     let (requests, _) = tree
         .nodes()
         .map_while(Result::ok)
@@ -167,19 +202,25 @@ pub fn smd_rails(probe: &mut dyn Probe, tree: &fdt::Fdt<'static>) -> Option<SmdR
     let smem = shared_memory(probe, tree).ok()?;
     let doorbell = mailbox(probe, tree, edge).ok()?;
     let mut wait = probe.deadline(SMD_OPEN_TIMEOUT_MS);
-    let channel = SmdChannel::open(smem, doorbell, number, smd_rpm::CHANNEL, &mut || {
+    let edge = SmdEdge {
+        number,
+        remote: None,
+    };
+    let channel = SmdChannel::open(smem, doorbell, edge, smd_rpm::CHANNEL, &mut || {
         wait.keep_waiting()
     })
     .ok()?;
-    Some(SmdRails {
-        rpm: SmdRpm::new(channel),
-    })
+    Some(SmdRpm::new(channel))
 }
 
 /// Switches on the RPM regulators `node`'s supply properties name, each at its
 /// `regulator-min-microvolt`: how many the RPM took.
-pub fn enable_smd_supplies(
-    rails: &mut SmdRails,
+pub fn enable_smd_supplies(tree: &fdt::Fdt<'static>, node: usize, deadline: &Deadline) -> usize {
+    with_shared_rpm(|rpm| enable_supplies_through(rpm, tree, node, deadline)).unwrap_or(0)
+}
+
+fn enable_supplies_through(
+    rpm: &mut SharedRpm,
     tree: &fdt::Fdt<'static>,
     node: usize,
     deadline: &Deadline,
@@ -200,8 +241,7 @@ pub fn enable_smd_supplies(
             .and_then(|value| device_tree::cell(value, 0))
             .unwrap_or(0);
         let mut wait = deadline.again_after(VOTE_TIMEOUT_MS);
-        if rails
-            .rpm
+        if rpm
             .enable_regulator(resource, microvolts, &mut || wait.keep_waiting())
             .is_ok()
         {

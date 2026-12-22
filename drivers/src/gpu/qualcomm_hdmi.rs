@@ -3,8 +3,11 @@
 //! DDC engine queues up to four transactions with their bytes in one data buffer, runs them on
 //! `GO` and raises `SW_DONE`; a read's bytes are then read back from the buffer at the index
 //! after the transaction's address byte. Above 340 MHz the transmitter runs its newer data path
-//! with the scrambler on, in HDMI mode, once the screen took scrambling over SCDC (#237).
+//! with the scrambler on, in HDMI mode, once the screen took scrambling over SCDC (#237). A
+//! screen that takes HDMI gets the picture's infoframe and the audio packets too: 48 kHz stereo
+//! from the audio DSP's HDMI port, with its clock regeneration values and infoframe (#238).
 
+use super::hdmi_sink;
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` string of the MSM8996's transmitter.
@@ -57,6 +60,39 @@ const VSYNC_LOW: u32 = 1 << 28;
 const HSYNC_LOW: u32 = 1 << 29;
 const EDID_ADDRESS: u32 = 0x50;
 const SCDC_ADDRESS: u32 = 0x54;
+const AUDIO_PACKETS: usize = 0x020;
+const SEND_SAMPLES: u32 = 1 << 0;
+const CLOCK_REGENERATION: usize = 0x024;
+const REGENERATION_CONTINUOUS: u32 = 1 << 0;
+const REGENERATION_SEND: u32 = 1 << 1;
+const REGENERATION_FOR_48_KHZ: u32 = 3 << 4;
+const REGENERATION_FROM_REGISTERS: u32 = 1 << 8;
+const REGENERATION_MULTIPLIER_1: u32 = 1 << 16;
+const REGENERATION_AUDIO_FIRST: u32 = 1 << 31;
+const BLANKING_PACKETS: usize = 0x028;
+const GENERAL_CONTROL_EVERY_FRAME: u32 = 1 << 4 | 1 << 5;
+const INFOFRAMES: usize = 0x02c;
+const AVI_EVERY_FRAME: u32 = 1 << 0 | 1 << 1;
+const AUDIO_INFOFRAME_EVERY_FRAME: u32 = 1 << 4 | 1 << 5;
+const AUDIO_INFOFRAME_FROM_REGISTERS: u32 = 1 << 6;
+const AUDIO_INFOFRAME_UPDATE: u32 = 1 << 7;
+const INFOFRAME_LINES: usize = 0x030;
+const AVI_LINE_2: u32 = 2;
+const GENERAL_CONTROL: usize = 0x040;
+const AUDIO_LAYOUT: usize = 0x044;
+const LAYOUT_STEREO: u32 = 1 << 0;
+const AVI_INFO: usize = 0x06c;
+const CTS_FOR_48_KHZ: usize = 0x0d4;
+const CTS_SHIFT: u32 = 12;
+const N_FOR_48_KHZ: usize = 0x0d8;
+const N_AT_48_KHZ: u32 = 6144;
+const AUDIO_INFO: usize = 0x0e4;
+const AUDIO_CONFIG: usize = 0x1d0;
+const AUDIO_ENGINE_ON: u32 = 1 << 0;
+const FIFO_WATERMARK_4: u32 = 4 << 4;
+const AUDIO_INTERRUPTS: usize = 0x2cc;
+const ACKNOWLEDGE_UNDERRUN_AND_DROP: u32 = 1 << 0 | 1 << 2;
+const STEREO: u8 = 2;
 const SCRAMBLER_ON: u32 = 1 << 28;
 const NEW_DATA_PATH: u32 = 1 << 31;
 
@@ -232,6 +268,68 @@ impl<R: RegisterIo> QualcommHdmi<R> {
         self.regs.write32(CONTROL, ENABLED);
     }
 
+    /// Switches the transmitter on in HDMI mode, for a link up to 340 MHz to a screen that takes
+    /// HDMI.
+    pub fn enable_hdmi(&self) {
+        self.regs.write32(CONTROL, ENABLED | HDMI_MODE);
+    }
+
+    /// Sends the infoframes for the picture at `timing` and the packets of 48 kHz stereo sound
+    /// with every frame, the transmitter on in HDMI mode.
+    pub fn start_packets(&self, timing: &crate::edid::Timing) {
+        let avi = hdmi_sink::avi_infoframe(hdmi_sink::vic_of(timing));
+        let mut avi_words = [0u8; 16];
+        avi_words[..avi.len() - 3].copy_from_slice(&avi[3..]);
+        avi_words[15] = avi[1];
+        for (index, word) in avi_words.chunks_exact(4).enumerate() {
+            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            self.regs.write32(AVI_INFO + 4 * index, word);
+        }
+        let audio = hdmi_sink::audio_infoframe(STEREO);
+        let first = u32::from_le_bytes([audio[3], audio[4], audio[5], audio[6]]);
+        let second = u32::from(audio[7]) | u32::from(audio[8]) << 8;
+        let writes = [
+            (INFOFRAME_LINES, AVI_LINE_2),
+            (AUDIO_INFO, first),
+            (AUDIO_INFO + 4, second),
+            (GENERAL_CONTROL, 0),
+            (CTS_FOR_48_KHZ, timing.clock_khz << CTS_SHIFT),
+            (N_FOR_48_KHZ, N_AT_48_KHZ),
+            (AUDIO_LAYOUT, LAYOUT_STEREO),
+            (
+                CLOCK_REGENERATION,
+                REGENERATION_CONTINUOUS
+                    | REGENERATION_SEND
+                    | REGENERATION_FOR_48_KHZ
+                    | REGENERATION_FROM_REGISTERS
+                    | REGENERATION_MULTIPLIER_1
+                    | REGENERATION_AUDIO_FIRST,
+            ),
+            (BLANKING_PACKETS, GENERAL_CONTROL_EVERY_FRAME),
+            (AUDIO_PACKETS, SEND_SAMPLES),
+            (
+                INFOFRAMES,
+                AVI_EVERY_FRAME
+                    | AUDIO_INFOFRAME_EVERY_FRAME
+                    | AUDIO_INFOFRAME_FROM_REGISTERS
+                    | AUDIO_INFOFRAME_UPDATE,
+            ),
+            (AUDIO_INTERRUPTS, ACKNOWLEDGE_UNDERRUN_AND_DROP),
+            (AUDIO_CONFIG, FIFO_WATERMARK_4 | AUDIO_ENGINE_ON),
+        ];
+        for (register, value) in writes {
+            self.regs.write32(register, value);
+        }
+    }
+
+    /// Whether the transmitter sends sound to the screen, its clocks on: it is on in HDMI mode
+    /// with its audio engine running.
+    pub fn carries_audio(&self) -> bool {
+        let on = ENABLED | HDMI_MODE;
+        self.regs.read32(CONTROL) & on == on
+            && self.regs.read32(AUDIO_CONFIG) & AUDIO_ENGINE_ON != 0
+    }
+
     /// Switches the transmitter on in HDMI mode with its scrambler, as a link above 340 MHz
     /// needs, the sink told over SCDC first.
     pub fn enable_scrambled(&self) {
@@ -284,6 +382,33 @@ mod tests {
         assert!(writes.contains(&(DDC_DATA, 0xa1 << 8)));
         assert!(writes.contains(&(TRANSACTIONS + 4, 128 << 16 | 1 | 1 << 12 | 1 << 13)));
         assert!(writes.contains(&(DDC_DATA, DATA_READ | 3 << 16 | DATA_INDEX_WRITE)));
+    }
+
+    #[test]
+    fn a_full_hd_picture_goes_out_with_its_infoframes_and_48_khz_clock_values() {
+        let timing = hdmi_sink::vic_timing(16).unwrap();
+        let hdmi = QualcommHdmi::new(FakeRegs::default());
+        hdmi.enable_hdmi();
+        hdmi.start_packets(&timing);
+        let writes = hdmi.regs.writes();
+        let written = |register: usize| {
+            let found = writes.iter().rfind(|(at, _)| *at == register);
+            found.map(|&(_, value)| value)
+        };
+        let avi = hdmi_sink::avi_infoframe(16);
+        assert_eq!(written(CONTROL), Some(3));
+        assert_eq!(written(0x06c).map(|word| word as u8), Some(avi[3]));
+        assert_eq!(written(0x070), Some(16));
+        assert_eq!(written(0x078), Some(u32::from(avi[1]) << 24));
+        assert_eq!(written(0x0d4), Some(148_500 << 12));
+        assert_eq!(written(0x0d8), Some(6144));
+        assert_eq!(written(0x0e4).map(|word| word >> 8 & 0xff), Some(1));
+        assert_eq!(written(0x024), Some(0x8001_0133));
+        assert_eq!(writes.last(), Some(&(0x1d0, 0x41)));
+        hdmi.regs.script_reads(CONTROL, &[3, 1]);
+        hdmi.regs.script_reads(AUDIO_CONFIG, &[0x41]);
+        assert!(hdmi.carries_audio());
+        assert!(!hdmi.carries_audio());
     }
 
     #[test]

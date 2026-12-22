@@ -236,6 +236,7 @@ enum VopScreen {
 }
 
 const PANEL_MS: u64 = 2000;
+const BRIDGE_AUDIO_CHANNELS: u8 = 2;
 
 static PANEL_TAKEN: AtomicBool = AtomicBool::new(false);
 static WIDEST_LINE: AtomicU32 = AtomicU32::new(rockchip_vop2::WIDEST_SPLIT);
@@ -600,14 +601,22 @@ extern "C" fn light(context: usize, address: u64) -> bool {
                         address: commands.physical,
                         write_back: &mut write_back,
                     };
-                    screen.output.light(
+                    let lit = screen.output.light(
                         mdp,
                         (&screen.timing, screen.hdmi),
                         (address, stride),
                         Some(&mut buffer),
                         &mut waiting(PANEL_MS),
                         &mut pause,
-                    )
+                    );
+                    if lit.is_ok() && screen.hdmi {
+                        let _ = screen.output.start_bridge_audio(
+                            &screen.timing,
+                            BRIDGE_AUDIO_CHANNELS,
+                            &mut waiting(MODE_SET_MS),
+                        );
+                    }
+                    lit
                 }
             };
             lit.map(|lit_scanout| *scanout = lit_scanout).is_ok()

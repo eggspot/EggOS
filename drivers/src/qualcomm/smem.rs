@@ -161,6 +161,15 @@ impl<R: RegisterIo> Smem<R> {
         })
     }
 
+    /// Item `item` shared with host `remote`: in the partition of the two where the boot
+    /// firmware made one and the item is there, else among the global items (#238).
+    pub fn shared_item(&self, remote: Option<u16>, item: u16) -> Option<Item> {
+        remote
+            .and_then(|remote| self.partition(remote))
+            .and_then(|partition| self.get(&partition, item).ok().flatten())
+            .or_else(|| self.global(item))
+    }
+
     fn common_partition(&self) -> Option<Partition> {
         let table = self.table()?;
         let count = self.memory.read32(table + 8) as usize;
@@ -394,6 +403,29 @@ pub(crate) mod tests {
         assert_eq!(smem.allocate(&partition, 478, 32), Ok(descriptor));
         memory.0.borrow_mut()[PARTITION_START + 32] = 0;
         assert_eq!(smem.get(&partition, 479), Err(SmemError::Damaged));
+    }
+
+    #[test]
+    fn a_shared_item_comes_from_the_hosts_partition_before_the_global_heap() {
+        let memory = region(2);
+        let global = GLOBAL_TABLE_AT + 13 * GLOBAL_ENTRY_BYTES;
+        (&memory).write32(global, 1);
+        (&memory).write32(global + 4, 0x800);
+        (&memory).write32(global + 8, 0x40);
+        let smem = Smem {
+            memory: &memory,
+            bytes: REGION_BYTES,
+        };
+        let heap = Item {
+            at: 0x800,
+            bytes: 0x40,
+        };
+        assert_eq!(smem.shared_item(None, 13), Some(heap));
+        assert_eq!(smem.shared_item(Some(2), 13), Some(heap));
+        let partition = smem.partition(2).unwrap();
+        let ours = smem.allocate(&partition, 13, 32).unwrap();
+        assert_eq!(smem.shared_item(Some(2), 13), Some(ours));
+        assert_eq!(smem.shared_item(None, 13), Some(heap));
     }
 
     #[test]
