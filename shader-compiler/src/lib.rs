@@ -1,0 +1,22 @@
+//! The shader compiler (#240): every shader language a program brings goes into one form of
+//! ours ([`ir`]), is made smaller by [`passes`], and leaves as a GPU's own machine code, or as
+//! SPIR-V for a virtual GPU. [`evaluate`] runs the form on the CPU: the software device's base,
+//! and the proof in tests that a front end and a pass kept a shader's meaning.
+//!
+//! A front end writes what it reads through a [`builder::Builder`], registers and variables as
+//! local arrays, and control flow with [`structure`] when its language has jumps; then
+//! [`passes::optimise`] makes values of them.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+pub mod builder;
+pub mod check;
+pub mod evaluate;
+pub mod fold;
+pub mod formulas;
+pub mod ir;
+pub mod passes;
+pub mod spirv;
+pub mod structure;
