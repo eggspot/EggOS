@@ -31,9 +31,9 @@ Check each task against these before starting and again before opening the PR.
    older consoles. The same rule holds: their code runs directly where the CPU matches (PlayStation
    4 and 5, Xbox One and Series on x86_64, Switch on AArch64) and is translated once and cached
    where it doesn't; code a game writes while running is translated when it first runs. We never
-   ship or write games, console firmware, keys, or anything that breaks copy protection, and code
-   that loads commercial games of consoles with encrypted games waits for the lawyer's check named
-   in the goal.
+   ship or write games, console firmware, keys, or anything that breaks copy protection. The
+   lawyer's check for consoles with encrypted games is done (owner, 2026-12-22): EggOS loads the
+   games users own in an unencrypted form and refuses a protected file with a clear message.
 3. **Nothing is installed by default beyond the base** (kernel, drivers for the hardware present,
    base userland, the built-in MCP server and the component manager). Every feature and service (each
    compatibility layer, the desktop, system apps, AI services, server roles, ...) is an optional
