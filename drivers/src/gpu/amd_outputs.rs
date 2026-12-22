@@ -1,15 +1,24 @@
 //! The outputs of AMD's DCN 3.x beside the first screen's (#236): one for every DisplayPort,
-//! USB-C and Mini DisplayPort connector the video BIOS lists and the first screen leaves free.
-//! Each senses its hot-plug pin, reads its sink over AUX through the display microcontroller once
-//! that runs, and is lit on a pipe of its own (`super::amd_pipe`) from two frames in video
-//! memory, at the sink's preferred mode when the display's clocks and the link carry it.
+//! USB-C, HDMI and DVI connector the video BIOS lists and the first screen leaves free. Each
+//! senses its hot-plug pin, reads its sink once the display microcontroller runs (over AUX, or
+//! over I2C for HDMI, DVI and a DisplayPort connector's passive adapter), and is lit on a pipe of
+//! its own (`super::amd_pipe`) from two frames in video memory, at the sink's preferred mode when
+//! the link carries it and the display's clocks do or can be raised to (`super::amd_clock`).
 
 use super::amd_atom::{Connector, DisplayPath, MOST_PATHS};
+use super::amd_clock::SharedClock;
 use super::amd_dcn::{DisplayEngine, PITCH_ALIGNMENT_PIXELS, Refusal, SURFACE_ALIGNMENT};
-use super::amd_dmcub::{Dmcub, Mailbox};
-use super::amd_dmub_command::{Transmitter, TransmitterAction};
+use super::amd_dmcub::{Command, Dmcub, DmcubError, Mailbox};
+use super::amd_dmub_command::{
+    PixelClock, Transmitter, TransmitterAction, set_pixel_clock, stream_setup, transmitter_control,
+};
 use super::amd_dp::{self, AuxChannel, Wait};
-use super::amd_pipe::{Place, Segments, Source, Wiring, pipes_of, reference_hz};
+use super::amd_i2c::DdcLine;
+use super::amd_pipe::{Place, Segments, Signal, Source, Wiring, pipes_of, reference_hz};
+use super::hdmi_sink::{
+    HD_60, HdmiSink, SCDC_ADDRESS, needs_scrambling, scdc_tmds_config, sink_behind, sink_takes,
+    start_sink_scrambling, vic_timing,
+};
 use super::late_output::{FULL_HD_60, FrameMemory, LateEngine, LateOutput, OwnFrame};
 use super::shared::Shared;
 use crate::edid::{BLOCK_BYTES, Edid, Timing};
@@ -42,6 +51,23 @@ const SINK_ASLEEP: u8 = 2;
 const DDC_1_DATA: u32 = 0x28d1;
 const DDC_STRIDE: u32 = 4;
 const MOST_CHANNELS: u32 = 6;
+const DDC_POLLS: u32 = 1_000_000;
+const EDID_TARGET: u8 = 0x50;
+const ADAPTER_TARGET: u8 = 0x40;
+const ADAPTER_BYTES: usize = 32;
+const ADAPTER_NAME: &[u8; 16] = b"DP-HDMI ADAPTOR\x04";
+const ADAPTER_KIND: usize = 0x10;
+const ADAPTER_KIND_MASK: u8 = 0xf0;
+const ADAPTER_KIND_2: u8 = 0xa0;
+const ADAPTER_CLOCK: usize = 0x1d;
+const ADAPTER_CLOCK_STEP_KHZ: u32 = 2_500;
+const ADAPTER_MOST_KHZ: u32 = 300_000;
+const HDMI_MOST_KHZ: u32 = 600_000;
+const SINGLE_LINK_KHZ: u32 = 165_000;
+const DUAL_LINK_KHZ: u32 = 330_000;
+const SINGLE_LINK_LANES: u8 = 4;
+const DUAL_LINK_LANES: u8 = 8;
+const DUAL_LINK_DVI: [u8; 2] = [2, 4];
 
 /// The display microcontroller and, once it runs, its mailbox.
 #[derive(Debug)]
@@ -189,11 +215,107 @@ impl Sink {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Port {
+    DisplayPort { takes_adapters: bool },
+    Hdmi,
+    Dvi { dual_link: bool },
+}
+
+impl Port {
+    fn of(path: &DisplayPath) -> Option<Self> {
+        match path.connector {
+            Connector::DisplayPort => Some(Self::DisplayPort {
+                takes_adapters: true,
+            }),
+            Connector::UsbC => Some(Self::DisplayPort {
+                takes_adapters: false,
+            }),
+            Connector::Hdmi => Some(Self::Hdmi),
+            Connector::Dvi => Some(Self::Dvi {
+                dual_link: DUAL_LINK_DVI.contains(&path.connector_id),
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn adapter_most_khz(described: Option<&[u8; ADAPTER_BYTES]>) -> u32 {
+    described
+        .filter(|bytes| {
+            bytes.starts_with(ADAPTER_NAME)
+                && bytes[ADAPTER_KIND] & ADAPTER_KIND_MASK == ADAPTER_KIND_2
+        })
+        .map_or(SINGLE_LINK_KHZ, |bytes| {
+            let stated = u32::from(bytes[ADAPTER_CLOCK]) * ADAPTER_CLOCK_STEP_KHZ;
+            stated.clamp(SINGLE_LINK_KHZ, ADAPTER_MOST_KHZ)
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TmdsSink {
+    sink: HdmiSink,
+    signal: Signal,
+    most_khz: u32,
+}
+
+impl TmdsSink {
+    fn on(port: Port, sink: HdmiSink, adapter_khz: u32) -> Self {
+        let (signal, most_khz) = match port {
+            Port::Dvi { dual_link: true } => (Signal::Dvi, DUAL_LINK_KHZ),
+            Port::Hdmi if sink.hdmi => (Signal::Hdmi, HDMI_MOST_KHZ),
+            Port::DisplayPort { .. } if sink.hdmi => (Signal::Hdmi, adapter_khz),
+            _ => (Signal::Dvi, SINGLE_LINK_KHZ),
+        };
+        Self {
+            sink,
+            signal,
+            most_khz,
+        }
+    }
+
+    fn carries(&self, timing: &Timing) -> bool {
+        timing.clock_khz <= self.most_khz
+            && (self.signal == Signal::Dvi || sink_takes(&self.sink, timing.clock_khz))
+    }
+
+    fn lanes(&self, timing: &Timing) -> u8 {
+        match self.signal == Signal::Dvi && timing.clock_khz > SINGLE_LINK_KHZ {
+            true => DUAL_LINK_LANES,
+            false => SINGLE_LINK_LANES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    DisplayPort(Sink),
+    Tmds(TmdsSink),
+}
+
+impl Link {
+    fn signal(&self) -> Signal {
+        match self {
+            Self::DisplayPort(_) => Signal::DisplayPort,
+            Self::Tmds(sink) => sink.signal,
+        }
+    }
+
+    fn carries(&self, timing: &Timing) -> bool {
+        match self {
+            Self::DisplayPort(sink) => sink.rates_for(*timing).next().is_some(),
+            Self::Tmds(sink) => sink.carries(timing),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Plan {
     source: Source,
-    sink: Sink,
+    link: Link,
 }
+
+type FoundSink = (Link, [Option<Timing>; 2]);
 
 /// One connector that can be lit beside the first screen.
 #[derive(Debug)]
@@ -202,9 +324,13 @@ pub struct PortOutput<R: RegisterIo, M> {
     firmware: Arc<SharedFirmware<R, M>>,
     frames: Arc<FramePool>,
     slot: Option<u64>,
+    clock: Option<SharedClock<R>>,
+    index: usize,
+    port: Port,
     wiring: Wiring,
     channel: u8,
     connector: u8,
+    encoder: u8,
     pipes: (usize, usize),
     reference_hz: u32,
     firmware_pixel_hz: u32,
@@ -231,16 +357,76 @@ impl<R: RegisterIo + Clone, M: Mailbox> PortOutput<R, M> {
         self.firmware_pixel_hz.max(source.pixel_hz)
     }
 
-    fn fits(&self, timing: Timing, plan: Plan) -> bool {
+    fn frame_holds(&self, timing: &Timing) -> bool {
         let pitch = timing.width.next_multiple_of(PITCH_ALIGNMENT_PIXELS);
         let bytes = u64::from(pitch * BYTES_PER_PIXEL) * u64::from(timing.height);
-        let pixel_hz = u64::from(timing.clock_khz) * 1000;
         bytes <= self.frames.frame_bytes
-            && pixel_hz <= u64::from(self.ceiling_hz(plan.source))
-            && plan.sink.rates_for(timing).next().is_some()
     }
 
-    fn read_sink(&self, clock: &mut Clocked<'_>) -> Option<(Sink, Option<Timing>)> {
+    fn clocks_carry(&self, source: Source, timing: &Timing, pause: &mut dyn FnMut(u32)) -> bool {
+        let ceiling_hz = self.ceiling_hz(source);
+        match &self.clock {
+            None => u64::from(timing.clock_khz) * 1000 <= u64::from(ceiling_hz),
+            Some(clock) => clock.with(|clock| {
+                clock.already_carries(ceiling_hz.div_ceil(1000));
+                clock.carry(self.index, timing.clock_khz, pause)
+            }),
+        }
+    }
+
+    fn release_clocks(&self, pause: &mut dyn FnMut(u32)) {
+        if let Some(clock) = &self.clock {
+            clock.with(|clock| clock.release(self.index, pause));
+        }
+    }
+
+    fn with_ddc<T>(
+        &self,
+        pause: &mut dyn FnMut(u32),
+        use_it: impl FnOnce(&mut DdcLine<'_, R>) -> T,
+    ) -> Option<T> {
+        self.firmware.with(|_| {
+            let mut polls = Polls(DDC_POLLS);
+            let mut wait = Clocked {
+                keep_waiting: &mut || polls.keep_waiting(),
+                pause: &mut *pause,
+            };
+            let mut line = DdcLine::open(&self.engine, self.channel, &mut wait)?;
+            Some(use_it(&mut line))
+        })
+    }
+
+    fn read_tmds_sink(&self, pause: &mut dyn FnMut(u32)) -> Option<FoundSink> {
+        self.with_ddc(pause, |line| {
+            let mut block = [0u8; BLOCK_BYTES];
+            if !line.read(EDID_TARGET, 0, &mut block) {
+                return None;
+            }
+            let edid = Edid::parse(&block)?;
+            let sink = sink_behind(&block, |extension| {
+                line.read(EDID_TARGET, BLOCK_BYTES as u8, extension)
+            });
+            let mut described = [0u8; ADAPTER_BYTES];
+            let answers = matches!(self.port, Port::DisplayPort { .. })
+                && line.read(ADAPTER_TARGET, 0, &mut described);
+            let adapter_khz = adapter_most_khz(answers.then_some(&described));
+            let link = Link::Tmds(TmdsSink::on(self.port, sink, adapter_khz));
+            Some((link, [vic_timing(sink.preferred_vic), edid.preferred]))
+        })
+        .flatten()
+    }
+
+    fn read_sink(&self, clock: &mut Clocked<'_>) -> Option<FoundSink> {
+        if let Port::DisplayPort { takes_adapters } = self.port {
+            let found = self.read_aux_sink(clock);
+            if found.is_some() || !takes_adapters {
+                return found;
+            }
+        }
+        self.read_tmds_sink(&mut *clock.pause)
+    }
+
+    fn read_aux_sink(&self, clock: &mut Clocked<'_>) -> Option<FoundSink> {
         with_aux(&self.firmware, self.channel, clock, |aux| {
             let mut capabilities = [0u8; RECEIVER_BYTES];
             aux.read_dpcd(0, &mut capabilities).ok()?;
@@ -249,7 +435,8 @@ impl<R: RegisterIo + Clone, M: Mailbox> PortOutput<R, M> {
             let preferred = edid
                 .and_then(|()| Edid::parse(&block))
                 .and_then(|edid| edid.preferred);
-            Some((Sink::of(&capabilities), preferred))
+            let link = Link::DisplayPort(Sink::of(&capabilities));
+            Some((link, [preferred, None]))
         })
         .flatten()
     }
@@ -264,6 +451,113 @@ impl<R: RegisterIo + Clone, M: Mailbox> PortOutput<R, M> {
         }
     }
 
+    fn send(&self, command: &Command, wait: &mut dyn Wait) -> Result<(), &'static str> {
+        self.firmware.with(|FirmwareLink { dmcub, mailbox }| {
+            let mailbox = mailbox
+                .as_mut()
+                .ok_or("the display microcontroller does not run")?;
+            dmcub
+                .send(mailbox, command, &mut || wait.keep_waiting())
+                .map_err(DmcubError::description)
+        })
+    }
+
+    fn wait_for_clocks(&self, place: Place, wait: &mut dyn Wait) -> Result<(), &'static str> {
+        match self.engine.clocks_run(place, &mut || wait.keep_waiting()) {
+            true => Ok(()),
+            false => Err("the pipe's clocks did not start"),
+        }
+    }
+
+    fn train(
+        &mut self,
+        sink: Sink,
+        place: Place,
+        timing: &Timing,
+        clock: &mut Clocked<'_>,
+    ) -> Result<u32, &'static str> {
+        self.wait_for_clocks(place, clock)?;
+        let transmitter = self.transmitter(place.stream, sink.lanes);
+        let engine = &mut self.engine;
+        with_aux(&self.firmware, self.channel, clock, |aux| {
+            let _ = aux.write_dpcd(SINK_POWER, &[SINK_AWAKE]);
+            sink.rates_for(*timing).find(|&rate| {
+                amd_dp::train_dark(engine, aux, transmitter, rate, sink.lanes).is_ok()
+            })
+        })
+        .flatten()
+        .map(amd_dp::rate_khz)
+        .ok_or("the link could not be trained")
+    }
+
+    fn start_tmds(
+        &mut self,
+        sink: TmdsSink,
+        place: Place,
+        timing: &Timing,
+        clock: &mut Clocked<'_>,
+    ) -> Result<(), &'static str> {
+        let (mode, lanes) = (sink.signal.mode(), sink.lanes(timing));
+        let pixel_clock = PixelClock {
+            phy: self.wiring.back_end as u8,
+            encoder: self.encoder,
+            mode,
+            generator: place.index as u8,
+            khz: timing.clock_khz,
+        };
+        self.send(&set_pixel_clock(&pixel_clock), clock)?;
+        self.wait_for_clocks(place, clock)?;
+        self.engine.pass_phy_clock(self.wiring.back_end);
+        let setup = stream_setup(place.stream as u8, mode, lanes, timing.clock_khz);
+        self.send(&setup, clock)?;
+        self.engine.send_tmds(place.stream, sink.signal, timing);
+        if let Some(output) = self.engine.output.as_mut() {
+            output.lanes = usize::from(lanes);
+        }
+        Ok(())
+    }
+
+    fn tell_sink_scrambling(&self, sink: HdmiSink, khz: u32, pause: &mut dyn FnMut(u32)) -> bool {
+        if !sink.scdc {
+            return !needs_scrambling(khz);
+        }
+        let told = self.with_ddc(pause, |line| {
+            let mut write = |register, value| line.write(SCDC_ADDRESS, &[register, value]);
+            match needs_scrambling(khz) {
+                true => start_sink_scrambling(&mut write),
+                false => {
+                    let (register, value) = scdc_tmds_config(false);
+                    let _ = write(register, value);
+                    true
+                }
+            }
+        });
+        told.unwrap_or(!needs_scrambling(khz))
+    }
+
+    fn drive_tmds(
+        &self,
+        sink: TmdsSink,
+        place: Place,
+        timing: &Timing,
+        clock: &mut Clocked<'_>,
+    ) -> Result<(), &'static str> {
+        let is_hdmi = sink.signal == Signal::Hdmi;
+        if is_hdmi && !self.tell_sink_scrambling(sink.sink, timing.clock_khz, &mut *clock.pause) {
+            return Err("the screen did not turn its descrambler on");
+        }
+        let transmitter = self.transmitter(place.stream, self.engine.lanes());
+        let enable = TransmitterAction::Enable {
+            mode: sink.signal.mode(),
+            link_khz: timing.clock_khz,
+        };
+        self.send(&transmitter_control(&transmitter, enable), clock)?;
+        if is_hdmi {
+            self.engine.describe_picture(place.stream, timing);
+        }
+        Ok(())
+    }
+
     fn light_opened(
         &mut self,
         (plan, place): (Plan, Place),
@@ -271,32 +565,50 @@ impl<R: RegisterIo + Clone, M: Mailbox> PortOutput<R, M> {
         (address, stride): (u64, u32),
         clock: &mut Clocked<'_>,
     ) -> Result<(), &'static str> {
-        if !self.engine.clocks_run(place, &mut || clock.keep_waiting()) {
-            return Err("the pipe's clocks did not start");
+        if !self.clocks_carry(plan.source, timing, &mut *clock.pause) {
+            return Err("the display's clock could not be raised for the mode");
         }
-        let transmitter = self.transmitter(place.stream, plan.sink.lanes);
-        let engine = &mut self.engine;
-        let trained = with_aux(&self.firmware, self.channel, clock, |aux| {
-            let _ = aux.write_dpcd(SINK_POWER, &[SINK_AWAKE]);
-            plan.sink.rates_for(*timing).find(|&rate| {
-                amd_dp::train_dark(engine, aux, transmitter, rate, plan.sink.lanes).is_ok()
-            })
-        })
-        .flatten()
-        .ok_or("the link could not be trained")?;
+        let link_khz = match plan.link {
+            Link::DisplayPort(sink) => self.train(sink, place, timing, clock)?,
+            Link::Tmds(sink) => {
+                self.start_tmds(sink, place, timing, clock)?;
+                0
+            }
+        };
         let ceiling_hz = self.ceiling_hz(plan.source);
         self.engine.fit_beside(
             place,
             (timing.width, timing.vertical_blank),
-            amd_dp::rate_khz(trained),
-            ceiling_hz,
+            link_khz,
+            ceiling_hz.max(timing.clock_khz.saturating_mul(1000)),
         );
         let pitch = stride / BYTES_PER_PIXEL;
         self.engine
             .set_mode(timing, address, pitch, &mut || clock.keep_waiting())
             .map_err(Refusal::description)?;
+        if let Link::Tmds(sink) = plan.link {
+            self.drive_tmds(sink, place, timing, clock)?;
+        }
         self.engine.unblank_beside(place);
         Ok(())
+    }
+
+    fn stop_link(&self, place: Place) {
+        let mut polls = Polls(DARKEN_POLLS);
+        let signal = self.engine.signal;
+        let transmitter = self.transmitter(place.stream, self.engine.lanes());
+        let disable = TransmitterAction::Disable {
+            mode: signal.mode(),
+        };
+        if signal != Signal::DisplayPort {
+            let _ = self.send(&transmitter_control(&transmitter, disable), &mut polls);
+            return;
+        }
+        let _ = self.engine.run_stream(false, &mut || polls.keep_waiting());
+        let _ = with_aux(&self.firmware, self.channel, &mut polls, |aux| {
+            let _ = aux.write_dpcd(SINK_POWER, &[SINK_ASLEEP]);
+            let _ = aux.control(&transmitter, disable);
+        });
     }
 }
 
@@ -315,22 +627,29 @@ where
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> Option<Timing> {
-        let (sink, preferred) = self.read_sink(&mut Clocked {
+        let (link, [first, second]) = self.read_sink(&mut Clocked {
             keep_waiting,
             pause: &mut *pause,
         })?;
         let source = self.engine.source(self.pipes.0, pause)?;
-        let plan = Plan { source, sink };
-        self.plan = Some(plan);
-        [
-            preferred,
+        self.plan = Some(Plan { source, link });
+        let chosen = [
+            first,
+            second,
             Some(FULL_HD_60),
             Timing::reduced_blanking(1920, 1080, REFRESH_HZ),
+            Some(HD_60),
             Timing::reduced_blanking(1280, 720, REFRESH_HZ),
         ]
         .into_iter()
         .flatten()
-        .find(|&timing| self.fits(timing, plan))
+        .find(|timing| {
+            self.frame_holds(timing)
+                && link.carries(timing)
+                && self.clocks_carry(source, timing, &mut *pause)
+        });
+        self.release_clocks(pause);
+        chosen
     }
 
     fn light(
@@ -344,6 +663,7 @@ where
         let place = self.engine.open_beside(
             plan.source,
             self.wiring,
+            plan.link.signal(),
             self.pipes,
             self.reference_hz,
             keep_waiting,
@@ -361,18 +681,12 @@ where
     }
 
     fn darken(&mut self) {
-        let mut polls = Polls(DARKEN_POLLS);
         if let Some(place) = self.place.take() {
-            let engine = &self.engine;
-            let _ = engine.run_stream(false, &mut || polls.keep_waiting());
-            let transmitter = self.transmitter(place.stream, self.engine.lanes());
-            let _ = with_aux(&self.firmware, self.channel, &mut polls, |aux| {
-                let _ = aux.write_dpcd(SINK_POWER, &[SINK_ASLEEP]);
-                let _ = aux.control(&transmitter, TransmitterAction::Disable);
-            });
+            self.stop_link(place);
             let mut polls = Polls(DARKEN_POLLS);
             self.engine
                 .close_beside(place, self.wiring, &mut || polls.keep_waiting());
+            self.release_clocks(&mut |microseconds| polls.pause(microseconds));
         }
         if let Some(slot) = self.slot.take() {
             self.frames.give_back(slot);
@@ -413,6 +727,8 @@ pub struct Board<'a, R: RegisterIo, M> {
     /// The first screen's pixel clock as the firmware set it, 0 when that is not known.
     pub firmware_pixel_hz: u32,
     pub firmware: Arc<SharedFirmware<R, M>>,
+    /// The display's clocks, where they can be raised.
+    pub clock: Option<SharedClock<R>>,
     pub frames: Arc<FramePool>,
 }
 
@@ -481,13 +797,11 @@ impl<R: RegisterIo + Clone, M: Mailbox> Board<'_, R, M> {
                 first = (name, built_in);
                 continue;
             }
-            if !matches!(path.connector, Connector::DisplayPort | Connector::UsbC)
-                || self.segments.blender == 0
-                || self.frames.screens == 0
-            {
+            if self.segments.blender == 0 || self.frames.screens == 0 {
                 continue;
             }
-            let (Some(engine), Some(back_end), Some(hot_plug), Some(channel)) = (
+            let (Some(port), Some(engine), Some(back_end), Some(hot_plug), Some(channel)) = (
+                Port::of(&path),
                 engine.clone(),
                 path.phy(),
                 path.hot_plug,
@@ -501,9 +815,13 @@ impl<R: RegisterIo + Clone, M: Mailbox> Board<'_, R, M> {
                 firmware: Arc::clone(&self.firmware),
                 frames: Arc::clone(&self.frames),
                 slot: None,
+                clock: self.clock.clone(),
+                index: outputs.len(),
+                port,
                 wiring: Wiring { back_end, hot_plug },
                 channel,
                 connector: path.connector_id,
+                encoder: (path.encoder & 0xff) as u8,
                 pipes: (pipes_of(self.version), streams_of(self.version)),
                 reference_hz: reference_hz(self.version),
                 firmware_pixel_hz: self.firmware_pixel_hz,
@@ -582,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn free_displayport_connectors_become_outputs_and_the_lit_one_names_the_screen() {
+    fn free_connectors_become_outputs_and_the_lit_one_names_the_screen() {
         let mut paths = [None; MOST_PATHS];
         paths[0] = Some(path(Connector::EmbeddedDisplayPort, 0x211e, 0));
         paths[1] = Some(path(Connector::UsbC, 0x221e, 1));
@@ -603,6 +921,7 @@ mod tests {
                 dmcub: Dmcub::new(Arc::clone(&regs), 0x34c0),
                 mailbox: None::<NoMailbox>,
             })),
+            clock: None,
             frames: Arc::new(FramePool::new(1 << 30, 0, 0)),
         };
         let (first, outputs) = board.outputs(&regs);
@@ -611,6 +930,61 @@ mod tests {
             .iter()
             .map(|(name, output)| (name.as_str(), output.wiring.back_end, output.channel))
             .collect();
-        assert_eq!(named, [("USB-C 1", 1, 1), ("DisplayPort 1", 3, 3)]);
+        assert_eq!(
+            named,
+            [("USB-C 1", 1, 1), ("HDMI 1", 2, 2), ("DisplayPort 1", 3, 3)]
+        );
+        let slots: Vec<_> = outputs.iter().map(|(_, output)| output.index).collect();
+        assert_eq!(slots, [0, 1, 2]);
+    }
+
+    fn hdmi_sink(max_tmds_khz: u32, scdc: bool) -> HdmiSink {
+        HdmiSink {
+            max_tmds_khz: Some(max_tmds_khz),
+            scdc,
+            hdmi: true,
+            ..HdmiSink::default()
+        }
+    }
+
+    #[test]
+    fn a_4k60_mode_needs_a_fast_source_and_a_sink_that_descrambles() {
+        let uhd_60 = vic_timing(97).unwrap();
+        let on = |port, sink| TmdsSink::on(port, sink, ADAPTER_MOST_KHZ);
+        assert!(on(Port::Hdmi, hdmi_sink(600_000, true)).carries(&uhd_60));
+        assert!(!on(Port::Hdmi, hdmi_sink(600_000, false)).carries(&uhd_60));
+        assert!(!on(Port::Hdmi, hdmi_sink(300_000, true)).carries(&uhd_60));
+        let adapted = Port::DisplayPort {
+            takes_adapters: true,
+        };
+        assert!(!on(adapted, hdmi_sink(600_000, true)).carries(&uhd_60));
+    }
+
+    #[test]
+    fn a_dvi_sink_takes_one_link_s_clock_or_two_on_a_dual_link_connector() {
+        let wqhd = Timing::reduced_blanking(2560, 1440, REFRESH_HZ).unwrap();
+        let single = TmdsSink::on(Port::Dvi { dual_link: false }, HdmiSink::default(), 0);
+        assert!(!single.carries(&wqhd));
+        assert!(single.carries(&FULL_HD_60));
+        assert_eq!(single.lanes(&FULL_HD_60), SINGLE_LINK_LANES);
+        let dual = TmdsSink::on(Port::Dvi { dual_link: true }, HdmiSink::default(), 0);
+        assert!(dual.carries(&wqhd));
+        assert_eq!(dual.lanes(&wqhd), DUAL_LINK_LANES);
+        let on_hdmi = TmdsSink::on(Port::Hdmi, HdmiSink::default(), 0);
+        assert_eq!(on_hdmi.signal, Signal::Dvi);
+        assert!(!on_hdmi.carries(&wqhd));
+    }
+
+    #[test]
+    fn an_adapter_says_its_clock_only_when_it_is_of_the_second_kind() {
+        let mut described = [0u8; ADAPTER_BYTES];
+        assert_eq!(adapter_most_khz(None), SINGLE_LINK_KHZ);
+        described[..ADAPTER_NAME.len()].copy_from_slice(ADAPTER_NAME);
+        described[ADAPTER_CLOCK] = 120;
+        assert_eq!(adapter_most_khz(Some(&described)), SINGLE_LINK_KHZ);
+        described[ADAPTER_KIND] = ADAPTER_KIND_2;
+        assert_eq!(adapter_most_khz(Some(&described)), ADAPTER_MOST_KHZ);
+        described[ADAPTER_CLOCK] = 90;
+        assert_eq!(adapter_most_khz(Some(&described)), 225_000);
     }
 }

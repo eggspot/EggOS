@@ -3,8 +3,10 @@
 //! bytes in bits 24 to 29), then the payload. AUX requests go as `DP_AUX_ACCESS` (type 70) and
 //! come back in outbox 1 as `DP_AUX_REPLY` (type 1), once outbox 1 is turned on
 //! (`OUTBOX1_ENABLE`, type 71); the PHY is driven by the video BIOS's transmitter control,
-//! which DMCUB runs (`VBIOS`, type 128, sub-type 1, its v1.7 parameters). Layouts and values
-//! are from AMD's MIT `dmub_cmd.h` and `atomfirmware.h` (`AMD-NOTICE.md`).
+//! which DMCUB runs (`VBIOS`, type 128, sub-type 1, its v1.7 parameters), as it does the pixel
+//! clock of an HDMI or DVI output (sub-type 2, v1.7) and its stream encoder's set-up (sub-type
+//! 0, v1.5) (#236). Layouts and values are from AMD's MIT `dmub_cmd.h` and `atomfirmware.h`
+//! (`AMD-NOTICE.md`).
 
 use super::amd_dmcub::{COMMAND_BYTES, Command};
 
@@ -14,7 +16,9 @@ const PAYLOAD_BYTES_MASK: u32 = 0x3f;
 const TYPE_DP_AUX_ACCESS: u8 = 70;
 const TYPE_OUTBOX1_ENABLE: u8 = 71;
 const TYPE_VBIOS: u8 = 128;
+const VBIOS_ENCODER_CONTROL: u8 = 0;
 const VBIOS_TRANSMITTER_CONTROL: u8 = 1;
+const VBIOS_SET_PIXEL_CLOCK: u8 = 2;
 const NOTIFICATION_DP_AUX_REPLY: u8 = 1;
 const AUX_CONTROL_BYTES: usize = 12;
 const AUX_REQUEST_HEADER_BYTES: usize = 8;
@@ -25,6 +29,11 @@ const ACTION_I2C_READ_MORE: u8 = 0x50;
 const ACTION_NATIVE_WRITE: u8 = 0x80;
 const ACTION_NATIVE_READ: u8 = 0x90;
 const TRANSMITTER_BYTES: usize = 16;
+const PIXEL_CLOCK_BYTES: usize = 16;
+const STREAM_SETUP_BYTES: usize = 12;
+const ACTION_STREAM_SETUP: u8 = 0x0f;
+const FIRST_PHY_PLL: u8 = 20;
+const EIGHT_BITS_A_COLOUR: u8 = 2;
 const ACTION_DISABLE: u8 = 0;
 const ACTION_ENABLE: u8 = 1;
 const ACTION_SET_DRIVE: u8 = 11;
@@ -34,6 +43,8 @@ const PRE_EMPHASIS_SHIFT: u8 = 3;
 pub const AUX_MOST_BYTES: usize = 16;
 /// The encoder mode the video BIOS drives a DisplayPort link in.
 pub const MODE_DISPLAY_PORT: u8 = 0;
+/// The encoder mode for DVI.
+pub const MODE_DVI: u8 = 2;
 /// The encoder mode for HDMI.
 pub const MODE_HDMI: u8 = 3;
 /// The video BIOS's connector object ids.
@@ -62,9 +73,13 @@ pub enum AuxAction {
     NativeRead,
     NativeWrite,
     /// An I2C read over AUX; `more` keeps the I2C transaction open after it.
-    I2cRead { more: bool },
+    I2cRead {
+        more: bool,
+    },
     /// An I2C write over AUX; `more` keeps the I2C transaction open after it.
-    I2cWrite { more: bool },
+    I2cWrite {
+        more: bool,
+    },
 }
 
 impl AuxAction {
@@ -101,8 +116,7 @@ pub fn aux_access(
     request[1] = code;
     request[2] = length as u8;
     request[4..8].copy_from_slice(&address.to_le_bytes());
-    request[AUX_REQUEST_HEADER_BYTES..AUX_REQUEST_HEADER_BYTES + data.len()]
-        .copy_from_slice(data);
+    request[AUX_REQUEST_HEADER_BYTES..AUX_REQUEST_HEADER_BYTES + data.len()].copy_from_slice(data);
     Some(command(TYPE_DP_AUX_ACCESS, 0, &payload))
 }
 
@@ -165,7 +179,8 @@ pub struct Transmitter {
 /// What the transmitter control does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransmitterAction {
-    Disable,
+    /// Turns the PHY, which runs in encoder mode `mode`, off.
+    Disable { mode: u8 },
     /// Turns the PHY on in encoder mode `mode` with its PLL at `link_khz` (the link's symbol
     /// clock: the DisplayPort rate in kHz, 270000 for 2.7 Gbps, or HDMI's TMDS clock).
     Enable { mode: u8, link_khz: u32 },
@@ -176,7 +191,7 @@ pub enum TransmitterAction {
 /// The video BIOS transmitter control command for `transmitter`.
 pub fn transmitter_control(transmitter: &Transmitter, action: TransmitterAction) -> Command {
     let (code, mode_or_drive, link_khz) = match action {
-        TransmitterAction::Disable => (ACTION_DISABLE, MODE_DISPLAY_PORT, 0),
+        TransmitterAction::Disable { mode } => (ACTION_DISABLE, mode, 0),
         TransmitterAction::Enable { mode, link_khz } => (ACTION_ENABLE, mode, link_khz),
         TransmitterAction::SetDrive {
             swing,
@@ -194,9 +209,43 @@ pub fn transmitter_control(transmitter: &Transmitter, action: TransmitterAction)
     payload[3] = transmitter.lanes;
     payload[4..8].copy_from_slice(&(link_khz / 10).to_le_bytes());
     payload[8] = transmitter.hot_plug;
-    payload[9] = 1u8.checked_shl(u32::from(transmitter.front_end)).unwrap_or(0);
+    payload[9] = 1u8
+        .checked_shl(u32::from(transmitter.front_end))
+        .unwrap_or(0);
     payload[10] = transmitter.connector;
     command(TYPE_VBIOS, VBIOS_TRANSMITTER_CONTROL, &payload)
+}
+
+/// The clock of an HDMI or DVI output: the PLL of PHY `phy` feeding timing generator
+/// `generator` for the encoder object `encoder` in encoder mode `mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelClock {
+    pub phy: u8,
+    pub encoder: u8,
+    pub mode: u8,
+    pub generator: u8,
+    pub khz: u32,
+}
+
+/// The video BIOS command that sets `clock`.
+pub fn set_pixel_clock(clock: &PixelClock) -> Command {
+    let mut payload = [0u8; PIXEL_CLOCK_BYTES];
+    payload[..4].copy_from_slice(&clock.khz.saturating_mul(10).to_le_bytes());
+    payload[4] = FIRST_PHY_PLL + clock.phy;
+    payload[5] = clock.encoder;
+    payload[6] = clock.mode;
+    payload[8] = clock.generator;
+    command(TYPE_VBIOS, VBIOS_SET_PIXEL_CLOCK, &payload)
+}
+
+/// The video BIOS command that sets stream encoder `stream` up in encoder mode `mode` for
+/// `lanes` lanes at `khz`, 8 bits a colour.
+pub fn stream_setup(stream: u8, mode: u8, lanes: u8, khz: u32) -> Command {
+    let mut payload = [0u8; STREAM_SETUP_BYTES];
+    payload[..4].copy_from_slice(&[stream, ACTION_STREAM_SETUP, mode, lanes]);
+    payload[4..8].copy_from_slice(&(khz / 10).to_le_bytes());
+    payload[8] = EIGHT_BITS_A_COLOUR;
+    command(TYPE_VBIOS, VBIOS_ENCODER_CONTROL, &payload)
 }
 
 #[cfg(test)]
@@ -259,5 +308,26 @@ mod tests {
             },
         );
         assert_eq!(&drive[5..7], &[11, 0x0a]);
+        let disable =
+            transmitter_control(&transmitter, TransmitterAction::Disable { mode: MODE_HDMI });
+        assert_eq!(&disable[5..7], &[0, 3]);
+    }
+
+    #[test]
+    fn a_tmds_output_s_clock_and_stream_pack_the_bios_parameters() {
+        let clock = set_pixel_clock(&PixelClock {
+            phy: 2,
+            encoder: 0x20,
+            mode: MODE_HDMI,
+            generator: 1,
+            khz: 148_500,
+        });
+        assert_eq!(&clock[..4], &[128, 2, 0, 16]);
+        assert_eq!(&clock[4..8], &1_485_000u32.to_le_bytes());
+        assert_eq!(&clock[8..14], &[22, 0x20, 3, 0, 1, 0]);
+        let setup = stream_setup(3, MODE_DVI, 4, 148_500);
+        assert_eq!(&setup[..4], &[128, 0, 0, 12]);
+        assert_eq!(&setup[4..8], &[3, 0x0f, 2, 4]);
+        assert_eq!(&setup[8..13], &[0x02, 0x3a, 0, 0, 2]);
     }
 }

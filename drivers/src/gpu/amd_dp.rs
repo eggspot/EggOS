@@ -50,7 +50,7 @@ pub struct AuxChannel<'a, R: RegisterIo> {
 }
 
 impl<R: RegisterIo> AuxChannel<'_, R> {
-    fn send(&mut self, command: &amd_dmub_command::Command) -> Result<(), DmcubError> {
+    fn send(&mut self, command: &super::amd_dmcub::Command) -> Result<(), DmcubError> {
         let wait = &mut *self.wait;
         self.dmcub
             .send(&mut *self.mailbox, command, &mut || wait.keep_waiting())
@@ -256,7 +256,12 @@ fn power_phy<R: RegisterIo, D: RegisterIo>(
     link_khz: u32,
 ) -> bool {
     if aux
-        .control(transmitter, TransmitterAction::Disable)
+        .control(
+            transmitter,
+            TransmitterAction::Disable {
+                mode: amd_dmub_command::MODE_DISPLAY_PORT,
+            },
+        )
         .is_err()
     {
         return false;

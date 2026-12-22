@@ -27,9 +27,11 @@
 //! over the screen's own timing, so every lit output changes size; DMCUB is loaded on DCN 3
 //! only.
 //!
-//! Further screens (#236): every DisplayPort and USB-C connector the video BIOS lists beside the
-//! first screen's is a hot-plug output, lit on a pipe of its own from frames in video memory
-//! after DMCUB's block ([`eggos_drivers::gpu::amd_outputs`]), once DMCUB runs.
+//! Further screens (#236): every DisplayPort, USB-C, HDMI and DVI connector the video BIOS lists
+//! beside the first screen's is a hot-plug output, lit on a pipe of its own from frames in video
+//! memory after DMCUB's block ([`eggos_drivers::gpu::amd_outputs`]), once DMCUB runs. The
+//! display's clocks are raised for a mode faster than the firmware's
+//! ([`eggos_drivers::gpu::amd_clock`]).
 
 use super::{Deadline, Probe, ProbeError};
 use crate::display::{Mode, Rect, Scanout, ScreenKind};
@@ -40,6 +42,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use eggos_drivers::edid::Timing;
 use eggos_drivers::gpu::amd_atom::{DisplayPath, MOST_PATHS};
+use eggos_drivers::gpu::amd_clock::DisplayClock;
 use eggos_drivers::gpu::amd_dcn::{self, DisplayEngine, LitOutput, Refusal};
 use eggos_drivers::gpu::amd_discovery::{dmcub_file_name, dmcub_firmware};
 use eggos_drivers::gpu::amd_dmcub::{self, Dmcub, Mailbox};
@@ -540,6 +543,13 @@ pub fn take(
         dmcub: Dmcub::new(Arc::clone(&regs), segments.pipes),
         mailbox: None::<SharedMailbox>,
     }));
+    let clock = DisplayClock::new(
+        Arc::clone(&regs),
+        length,
+        version,
+        segments.clocks,
+        firmware_pixel_hz.div_ceil(1000),
+    );
     let frames = surface(pool);
     let board = Board {
         version,
@@ -548,6 +558,7 @@ pub fn take(
         first_back_end,
         firmware_pixel_hz,
         firmware: Arc::clone(&firmware),
+        clock: clock.map(|clock| Arc::new(Shared::new(clock))),
         frames: Arc::new(FramePool::new(room, frames.address, frames.pixels)),
     };
     let ((name, built_in), outputs) = board.outputs(&regs);

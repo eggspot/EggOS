@@ -12,6 +12,7 @@ use super::amd_dcn::{
     PIXEL_RATE_CONTROL, PRIMARY_ADDRESS, PRIMARY_ADDRESS_HIGH, SOURCE_SELECT_MASK, STREAM_ENABLE,
     STREAM_RUNNING, STREAM_STRIDE, TIMING_MASK, VTG_STRIDE,
 };
+use super::amd_dmub_command::{MODE_DISPLAY_PORT, MODE_DVI, MODE_HDMI};
 use crate::io::RegisterIo;
 
 const HUBP_CONTROL: u32 = 0x05f3;
@@ -74,11 +75,13 @@ const HOT_PLUG_STRIDE: u32 = 8;
 const FRONT_CLOCK_35: u32 = 0x2094;
 const FRONT_ENABLE_35: u32 = 0x2095;
 const BACK_CLOCK_35: u32 = 0x20bb;
-const DPP_CLOCK_RATE: u32 = 0x0099;
+pub(super) const DPP_CLOCK_RATE: u32 = 0x0099;
 const DPP_CLOCK_CONTROL: u32 = 0x00b6;
 const SYMBOL_CLOCK: u32 = 0x00a0;
 const PIXEL_RATE_DIVIDERS: u32 = 0x006f;
 
+/// A DPP clock rate that is the whole of the DPPs' common clock.
+pub(super) const DPP_CLOCK_FULL: u32 = 0x00ff_00ff;
 const HUB_BLANK: u32 = 1;
 const HUB_IDLE: u32 = 1 << 1;
 const HUB_GENERATOR_SHIFT: u32 = 4;
@@ -117,7 +120,9 @@ const FIFO_RESET: u32 = 1 << 1;
 const FIFO_LEVEL_MASK: u32 = 0x1f << 2;
 const FIFO_HALF_FULL: u32 = 7 << 2;
 const FIFO_RESET_DONE: u32 = 1 << 20;
-const DIG_MODE_MASK: u32 = 0x7 << 16;
+const DIG_MODE_SHIFT: u32 = 16;
+const DIG_MODE_MASK: u32 = 0x7 << DIG_MODE_SHIFT;
+const H_DIVIDER_MASK: u32 = 0x3;
 const CLOCK_35_MODE_MASK: u32 = 0x7;
 const CLOCK_35_ENABLE: u32 = 1 << 4;
 const HOT_PLUG_SENSE: u32 = 1 << 1;
@@ -161,6 +166,25 @@ pub struct Place {
 pub struct Wiring {
     pub back_end: usize,
     pub hot_plug: u8,
+}
+
+/// What a stream encoder sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    DisplayPort,
+    Dvi,
+    Hdmi,
+}
+
+impl Signal {
+    /// Its encoder mode, as the DIG blocks and the video BIOS number it.
+    pub fn mode(self) -> u8 {
+        match self {
+            Self::DisplayPort => MODE_DISPLAY_PORT,
+            Self::Dvi => MODE_DVI,
+            Self::Hdmi => MODE_HDMI,
+        }
+    }
 }
 
 /// How many whole pipes the display block of `version` has.
@@ -429,12 +453,14 @@ impl<R: RegisterIo> DisplayEngine<R> {
         }
     }
 
-    /// Brings up a free pipe beside `source`, dark, and wires it to the output at `wiring`; this
-    /// engine then drives it. `reference_hz` clocks its DTO when the source's shows none.
+    /// Brings up a free pipe beside `source`, dark, and wires it to the output at `wiring`, which
+    /// sends `signal`; this engine then drives it. `reference_hz` clocks a DisplayPort output's
+    /// DTO when the source's shows none.
     pub fn open_beside(
         &mut self,
         source: Source,
         wiring: Wiring,
+        signal: Signal,
         (pipes, streams): (usize, usize),
         reference_hz: u32,
         keep_waiting: &mut dyn FnMut() -> bool,
@@ -451,6 +477,7 @@ impl<R: RegisterIo> DisplayEngine<R> {
             return Err("no room in the display's buffer");
         };
         self.pipe = index;
+        self.signal = signal;
         self.open_hub(source, index);
         self.open_blender(source, index);
         self.open_output(source, index);
@@ -486,8 +513,7 @@ impl<R: RegisterIo> DisplayEngine<R> {
         self.write_at(FLIP_CONTROL, HUBP_STRIDE, index, latched);
         self.write_at(CURSOR_CONTROL, HUBP_STRIDE, index, 0);
         let rate = |pipe: usize| self.clock_register(DPP_CLOCK_RATE + pipe as u32);
-        let lit_rate = self.regs.read32(rate(source.pipe));
-        self.regs.write32(rate(index), lit_rate);
+        self.regs.write32(rate(index), DPP_CLOCK_FULL);
         let enables = self.regs.read32(self.clock_register(DPP_CLOCK_CONTROL));
         let enabled = enables >> (4 * source.pipe) & 0x3;
         self.update_clock(
@@ -556,38 +582,46 @@ impl<R: RegisterIo> DisplayEngine<R> {
         write(OTG_CONTROL, control & !(MASTER_ENABLE | MASTER_ENABLED));
         let timer = self.generation.vertical_timer();
         self.write_at(timer, VTG_STRIDE, index, VTG_ENABLE);
+        if self.generation.divides_pixel_rate() {
+            let shift = 3 * index as u32;
+            self.update_clock(PIXEL_RATE_DIVIDERS, 0x7 << shift, 0x6 << shift);
+        }
+        let rate = self.read_clock(PIXEL_RATE_CONTROL, index) & !(DTO_SOURCE_MASK | DP_DTO_ENABLE);
+        let rate_at = self.clock_offset(PIXEL_RATE_CONTROL, index);
+        if self.signal != Signal::DisplayPort {
+            self.update_at(OTG_H_DIVIDER, OTG_STRIDE, index, H_DIVIDER_MASK, 0);
+            self.regs.write32(rate_at, rate);
+            return;
+        }
         let modulo = match self.read_clock(PIXEL_RATE_CONTROL, lit) & DP_DTO_ENABLE != 0 {
             true => self.read_clock(DP_DTO_MODULO, lit),
             false => reference_hz,
         };
         self.regs
             .write32(self.clock_offset(DP_DTO_MODULO, index), modulo);
-        let rate = self.read_clock(PIXEL_RATE_CONTROL, index) & !DTO_SOURCE_MASK;
         let from_dto = match self.generation {
             Generation::Dcn2 | Generation::Dcn30 => DP_DTO_ENABLE,
             _ => DP_DTO_ENABLE | DTO_SOURCE_DP,
         };
-        self.regs.write32(
-            self.clock_offset(PIXEL_RATE_CONTROL, index),
-            rate | from_dto,
-        );
-        if self.generation.divides_pixel_rate() {
-            let shift = 3 * index as u32;
-            self.update_clock(PIXEL_RATE_DIVIDERS, 0x7 << shift, 0x6 << shift);
-        }
+        self.regs.write32(rate_at, rate | from_dto);
     }
 
     fn open_encoder(&self, index: usize, stream: usize, wiring: Wiring) {
         let write = |place, value| self.write_at(place, STREAM_STRIDE, stream, value);
+        let mode = u32::from(self.signal.mode());
+        let back_mode = match self.generation {
+            Generation::Dcn35 => 0,
+            _ => mode << DIG_MODE_SHIFT,
+        };
         if self.generation == Generation::Dcn35 {
-            write(FRONT_CLOCK_35, CLOCK_35_ENABLE);
+            write(FRONT_CLOCK_35, CLOCK_35_ENABLE | mode);
             write(FRONT_ENABLE_35, CLOCK_ENABLE);
             self.update_at(
                 BACK_CLOCK_35,
                 STREAM_STRIDE,
                 wiring.back_end,
                 CLOCK_35_MODE_MASK,
-                CLOCK_35_ENABLE,
+                CLOCK_35_ENABLE | mode,
             );
             let clock = SYMBOL_CLOCK + wiring.back_end as u32;
             self.update_clock(
@@ -605,23 +639,25 @@ impl<R: RegisterIo> DisplayEngine<R> {
             SOURCE_SELECT_MASK,
             index as u32,
         );
-        write(DP_PIXEL_FORMAT, EIGHT_BITS_A_COLOR);
-        write(DP_COLORIMETRY, COLORIMETRY_SRGB_8);
-        write(DP_MISC, 0);
-        write(DP_SECONDARY, 0);
         let hot_plug = u32::from(wiring.hot_plug) << HOT_PLUG_SHIFT;
         let front = 1 << (stream as u32 + FRONT_END_MASK_SHIFT);
         let back = |place, value| self.write_at(place, STREAM_STRIDE, wiring.back_end, value);
         let kept = self.read_at(DIG_BE_CNTL, STREAM_STRIDE, wiring.back_end)
             & !(DIG_MODE_MASK | FRONT_END_MASK << FRONT_END_MASK_SHIFT | 0x7 << HOT_PLUG_SHIFT);
-        back(DIG_BE_CNTL, kept | front | hot_plug);
+        back(DIG_BE_CNTL, kept | front | hot_plug | back_mode);
         back(DIG_BE_EN_CNTL, DIG_ENABLE);
-        back(DP_FRAMING, FRAMING_ENHANCED | FRAMING_BLANK_START);
+        if self.signal == Signal::DisplayPort {
+            write(DP_PIXEL_FORMAT, EIGHT_BITS_A_COLOR);
+            write(DP_COLORIMETRY, COLORIMETRY_SRGB_8);
+            write(DP_MISC, 0);
+            write(DP_SECONDARY, 0);
+            back(DP_FRAMING, FRAMING_ENHANCED | FRAMING_BLANK_START);
+        }
     }
 
     /// Fits the opened pipe to a screen `width` pixels wide with `blank` blank lines, and readies
-    /// its stream for `link_khz` and modes up to `ceiling_hz`; call it before
-    /// [`Self::set_mode`].
+    /// its stream for a DisplayPort link at `link_khz` (any other signal ignores it) and modes up
+    /// to `ceiling_hz`; call it before [`Self::set_mode`].
     pub fn fit_beside(
         &mut self,
         place: Place,
@@ -659,14 +695,9 @@ impl<R: RegisterIo> DisplayEngine<R> {
             .is_ok()
     }
 
-    /// Primes a stream that never ran, once its generator does, before the stream is enabled:
-    /// the clock ratio M over N, the steering FIFO and the FIFO between the clocks.
-    pub(super) fn prime_stream(
-        &self,
-        stream: usize,
-        (pixel_hz, link_khz): (u32, u32),
-        keep_waiting: &mut dyn FnMut() -> bool,
-    ) {
+    /// Primes a DisplayPort stream that never ran, once its generator does, before the stream is
+    /// enabled: the clock ratio M over N and the steering FIFO.
+    pub(super) fn prime_stream(&self, stream: usize, (pixel_hz, link_khz): (u32, u32)) {
         let read = |place| self.read_at(place, STREAM_STRIDE, stream);
         let write = |place, value| self.write_at(place, STREAM_STRIDE, stream, value);
         let timing = read(DP_VIDEO_TIMING) & !(VIDEO_AUTO | VIDEO_N_MULTIPLY);
@@ -679,6 +710,13 @@ impl<R: RegisterIo> DisplayEngine<R> {
         write(DP_STEER_FIFO, steer | FIFO_ENABLE);
         let _ = read(DP_STEER_FIFO);
         write(DP_STEER_FIFO, steer & !FIFO_ENABLE);
+    }
+
+    /// Starts the FIFO between the pixel and the link clock of a stream that never ran, once its
+    /// generator does.
+    pub(super) fn prime_fifo(&self, stream: usize, keep_waiting: &mut dyn FnMut() -> bool) {
+        let read = |place| self.read_at(place, STREAM_STRIDE, stream);
+        let write = |place, value| self.write_at(place, STREAM_STRIDE, stream, value);
         let front = (DIG_FRONT_END_CONTROL, STREAM_STRIDE, stream);
         if !self.generation.divides_pixel_rate() {
             let control = read(DIG_FRONT_END_CONTROL);
@@ -752,6 +790,7 @@ impl<R: RegisterIo> DisplayEngine<R> {
         self.give_shares_back(place);
         let _ = self.power_domain(index, false, keep_waiting);
         self.output = None;
+        self.signal = Signal::DisplayPort;
         self.fresh_link_khz = None;
     }
 }
@@ -798,6 +837,34 @@ mod tests {
     fn an_engine_with_nothing_lit_has_no_source() {
         let engine = DisplayEngine::unlit(FakeRegs::default(), (3, 1, 2), SEGMENTS).unwrap();
         assert_eq!(engine.source(4, &mut |_| ()), None);
+    }
+
+    fn encoder_writes(version: (u8, u8, u8), signal: Signal) -> alloc::vec::Vec<(usize, u32)> {
+        let regs = FakeRegs::default();
+        let mut engine = DisplayEngine::unlit(&regs, version, SEGMENTS).unwrap();
+        engine.signal = signal;
+        let wiring = Wiring {
+            back_end: 2,
+            hot_plug: 1,
+        };
+        engine.open_encoder(1, 0, wiring);
+        regs.writes()
+    }
+
+    #[test]
+    fn a_tmds_back_end_takes_its_mode_and_no_displayport_settings() {
+        let back_end = (0x1000 + DIG_BE_CNTL as usize + 2 * 0x100) * 4;
+        let framing = (0x1000 + DP_FRAMING as usize + 2 * 0x100) * 4;
+        let value_at = |writes: &[(usize, u32)], place| {
+            let write = writes.iter().find(|&&(at, _)| at == place);
+            write.map(|&(_, value)| value)
+        };
+        let hdmi = encoder_writes((3, 0, 0), Signal::Hdmi);
+        assert_eq!(value_at(&hdmi, back_end), Some(0x1003_0100));
+        assert_eq!(value_at(&hdmi, framing), None);
+        let display_port = encoder_writes((3, 0, 0), Signal::DisplayPort);
+        assert_eq!(value_at(&display_port, back_end), Some(0x1000_0100));
+        assert!(value_at(&display_port, framing).is_some());
     }
 
     #[test]

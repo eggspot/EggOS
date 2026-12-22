@@ -55,3 +55,11 @@ display mode library defines them. They are written in EggOS's own code.
 (`dcn32_dccg.c`) and the stream's M over N, steering and clock FIFOs (`dcn10_stream_encoder.c`,
 `dcn32_dio_stream_encoder.c`). `amd_atom.rs` reads the connector records and the GPIO table as
 `atomfirmware.h` lays them out. All of it is EggOS's own code.
+
+`amd_i2c.rs`, `amd_hdmi.rs` and `amd_clock.rs` (#236) drive HDMI and DVI outputs and raise the
+display's clocks as the display core does: the I2C engine's arbitration, transactions and pads
+(`dce_i2c_hw.c`, `hw_ddc.c`), the HDMI control, general control and generic packets
+(`dcn30_dio_stream_encoder.c`, `dcn30_vpg.c`), the video BIOS's pixel clock and stream set-up
+tables (`command_table2.c`), and the SMU's messages and the clock dividers of each generation's
+clock manager (`dcn30_clk_mgr.c`, `dcn31_smu.c`, `dcn314_smu.c`, `dcn315_smu.c`, `dcn32_clk_mgr.c`,
+`dcn35_smu.c`, `dcn20_clk_mgr.c`). All of it is EggOS's own code.

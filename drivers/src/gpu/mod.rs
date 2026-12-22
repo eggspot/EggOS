@@ -34,11 +34,14 @@ pub const SOC_DISPLAY_MODULE_MATCHES: &[crate::module::index::ModuleMatch<'stati
 ];
 pub mod amd_atom;
 pub mod amd_atom_interpreter;
+pub mod amd_clock;
 pub mod amd_dcn;
 pub mod amd_discovery;
 pub mod amd_dmcub;
 pub mod amd_dmub_command;
 pub mod amd_dp;
+pub mod amd_hdmi;
+pub mod amd_i2c;
 pub mod amd_outputs;
 pub mod amd_pipe;
 pub mod analogix_dp;

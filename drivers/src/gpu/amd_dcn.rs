@@ -29,8 +29,13 @@
 //! timing, the end of the generator, the DIG and the DisplayPort encoder ([`Generation`]).
 //! Further pipes beside the lit one are `super::amd_pipe`'s (#236).
 
+use super::amd_hdmi::{
+    HDMI_BLANK_PACKETS, HDMI_CONTROL, HDMI_DOUBLE_BUFFER, HDMI_GENERAL_CONTROL, HDMI_GENERIC_LINES,
+    HDMI_GENERIC_PACKETS,
+};
 use super::amd_pipe::{
     DIG_FIFO_CONTROL, OTG_DOUBLE_BUFFER, OTG_INTERLACE, OTG_UPDATE_LOCK, OTG_UPDATE_MODE, Segments,
+    Signal,
 };
 use crate::edid::Timing;
 use crate::io::RegisterIo;
@@ -286,8 +291,21 @@ impl Generation {
         }
     }
 
+    fn hdmi_place(self, place: u32) -> u32 {
+        match self {
+            Self::Dcn2 | Self::Dcn30 | Self::Dcn31 => place,
+            Self::Dcn314 | Self::Dcn32 => place + 1,
+            Self::Dcn35 => place + 0xb,
+        }
+    }
+
     fn place(self, place: u32) -> u32 {
         match (self, place) {
+            (
+                _,
+                HDMI_CONTROL | HDMI_BLANK_PACKETS | HDMI_GENERIC_PACKETS | HDMI_GENERAL_CONTROL
+                | HDMI_GENERIC_LINES | HDMI_DOUBLE_BUFFER,
+            ) => self.hdmi_place(place),
             (Self::Dcn30 | Self::Dcn31, _) => place,
             (Self::Dcn32 | Self::Dcn35, REQUEST_TIMING_START..=REQUEST_TIMING_END) => place - 1,
             (Self::Dcn314 | Self::Dcn32, OTG_UPDATE_MODE..=OTG_UPDATE_LOCK) => place - 1,
@@ -411,6 +429,7 @@ pub struct DisplayEngine<R: RegisterIo> {
     pub(super) blender_segment_base: u32,
     pub(super) pipe: usize,
     pub(super) output: Option<LitOutput>,
+    pub(super) signal: Signal,
     pub(super) pixel_hz: u32,
     pub(super) link_capacity_hz: Option<u32>,
     pub(super) fresh_link_khz: Option<u32>,
@@ -436,6 +455,7 @@ impl<R: RegisterIo> DisplayEngine<R> {
             blender_segment_base: 0,
             pipe: 0,
             output: None,
+            signal: Signal::DisplayPort,
             pixel_hz: 0,
             link_capacity_hz: None,
             fresh_link_khz: None,
@@ -470,6 +490,7 @@ impl<R: RegisterIo> DisplayEngine<R> {
             blender_segment_base: segments.blender,
             pipe: 0,
             output: None,
+            signal: Signal::DisplayPort,
             pixel_hz: 0,
             link_capacity_hz: None,
             fresh_link_khz: None,
@@ -645,37 +666,33 @@ impl<R: RegisterIo> DisplayEngine<R> {
             return Err(Refusal::UnfitTiming);
         }
         let (generator, stream) = (output.timing_generator, output.stream);
-        let stream_control = self.read_at(DP_STREAM_CONTROL, STREAM_STRIDE, stream);
-        self.write_at(
-            DP_STREAM_CONTROL,
-            STREAM_STRIDE,
-            stream,
-            stream_control & !STREAM_ENABLE,
-        );
-        let stream_status = (DP_STREAM_CONTROL, STREAM_STRIDE, stream);
-        self.wait_for(stream_status, STREAM_RUNNING, false, keep_waiting)?;
+        let is_display_port = self.signal == Signal::DisplayPort;
+        if is_display_port {
+            self.run_stream(false, keep_waiting)?;
+        }
         let control = self.read_at(OTG_CONTROL, OTG_STRIDE, generator);
         self.write_at(OTG_CONTROL, OTG_STRIDE, generator, control & !MASTER_ENABLE);
         let generator_status = (OTG_CONTROL, OTG_STRIDE, generator);
         self.wait_for(generator_status, MASTER_ENABLED, false, keep_waiting)?;
-        self.regs
-            .write32(self.clock_offset(DP_DTO_PHASE, generator), pixel_hz);
+        if is_display_port {
+            self.regs
+                .write32(self.clock_offset(DP_DTO_PHASE, generator), pixel_hz);
+            self.program_stream_attributes(stream, &shape);
+        }
         self.program_generator(generator, &shape);
         self.program_hub(&shape, surface, pitch_pixels, pixel_hz);
         self.program_scaler((shape.width, shape.height), (shape.width, shape.height));
-        self.program_stream_attributes(stream, &shape);
         self.write_at(OTG_CONTROL, OTG_STRIDE, generator, control | MASTER_ENABLE);
         self.wait_for(generator_status, MASTER_ENABLED, true, keep_waiting)?;
         if let Some(link_khz) = self.fresh_link_khz.take() {
-            self.prime_stream(stream, (pixel_hz, link_khz), keep_waiting);
+            if is_display_port {
+                self.prime_stream(stream, (pixel_hz, link_khz));
+            }
+            self.prime_fifo(stream, keep_waiting);
         }
-        self.write_at(
-            DP_STREAM_CONTROL,
-            STREAM_STRIDE,
-            stream,
-            stream_control | STREAM_ENABLE,
-        );
-        self.wait_for(stream_status, STREAM_RUNNING, true, keep_waiting)?;
+        if is_display_port {
+            self.run_stream(true, keep_waiting)?;
+        }
         self.pixel_hz = pixel_hz;
         self.screen = (shape.width, shape.height);
         Ok(())
@@ -1087,6 +1104,28 @@ mod tests {
             engine.set_mode(&timing, 0xf4_0080_0000, 1280, &mut || true),
             Err(Refusal::BeyondLink)
         );
+    }
+
+    #[test]
+    fn a_tmds_output_s_mode_leaves_the_displayport_stream_and_its_clock_alone() {
+        let regs = Registers::default();
+        lit_on(&regs, 0);
+        lit_output(&regs, 0, 3);
+        let (mut engine, _) =
+            DisplayEngine::take(&regs, (3, 1, 2), (BASE, CLOCK_BASE), (1920, 1080)).unwrap();
+        engine.signal = Signal::Hdmi;
+        engine.fresh_link_khz = Some(0);
+        let timing = Timing::reduced_blanking(1280, 720, 60).unwrap();
+        engine
+            .set_mode(&timing, 0xf4_0080_0000, 1280, &mut || {
+                follow_enables(&regs, 0, 3);
+                true
+            })
+            .unwrap();
+        assert_eq!(regs.get(at(OTG_H_TOTAL, OTG_STRIDE, 0)), 1360 - 1);
+        assert_eq!(regs.get(clock_at(DP_DTO_PHASE, 0)), 148_500_000);
+        assert_eq!(regs.get(at(DP_MSA_SIZE, STREAM_STRIDE, 3)), 0);
+        assert_eq!(engine.fresh_link_khz, None);
     }
 
     #[test]
