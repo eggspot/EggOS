@@ -56,6 +56,8 @@ pub mod intel_dmc;
 pub mod intel_hdmi;
 pub mod intel_mg_phy;
 pub mod intel_modeset;
+pub mod intel_outputs;
+pub mod intel_pipe;
 pub mod intel_type_c;
 pub mod intel_vbt;
 pub mod late_output;

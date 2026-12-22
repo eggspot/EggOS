@@ -9,6 +9,39 @@ use alloc::boxed::Box;
 /// How long lighting an output may take when it does not say otherwise, in milliseconds.
 pub const LIGHT_MS: u64 = 500;
 
+/// Full HD at 60 Hz (CTA-861's format 16), for a sink whose preferred mode is out of reach.
+pub const FULL_HD_60: Timing = Timing {
+    clock_khz: 148_500,
+    width: 1920,
+    height: 1080,
+    horizontal_blank: 280,
+    vertical_blank: 45,
+    horizontal_sync_offset: 88,
+    horizontal_sync_width: 44,
+    vertical_sync_offset: 4,
+    vertical_sync_width: 5,
+    horizontal_sync_positive: true,
+    vertical_sync_positive: true,
+};
+
+/// A frame in the device's own memory: where the pipe reads it and where the CPU writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnFrame {
+    pub address: u64,
+    pub window: usize,
+}
+
+/// Where an output's two frames are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameMemory {
+    /// In the machine's memory, which the kernel allocates.
+    Kernel,
+    /// In the device's own.
+    Own([OwnFrame; 2]),
+    /// The device reads only its own memory, and has no room for them.
+    Full,
+}
+
 /// The pipe a lit output shows its frames through.
 pub trait LateEngine: Send {
     /// Shows the frame at `address` from the next frame on.
@@ -45,5 +78,13 @@ pub trait LateOutput: Send {
     /// Whether the pipe reads frames only from the first 4 GiB.
     fn below_4_gib(&self) -> bool {
         true
+    }
+    /// What a frame's row length is a multiple of, in bytes.
+    fn stride_alignment(&self) -> u32 {
+        4
+    }
+    /// Where two frames of `bytes` each are, for the screen about to be lit.
+    fn frame_memory(&mut self, _bytes: u64) -> FrameMemory {
+        FrameMemory::Kernel
     }
 }

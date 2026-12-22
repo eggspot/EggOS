@@ -4,6 +4,8 @@
 //! plane shows the pointer.
 
 use crate::io::RegisterIo;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 /// Whether device `device` has a display-9 engine (Skylake to Comet Lake).
 pub fn is_display_9(device: u16) -> bool {
@@ -140,7 +142,7 @@ const DPLL_CTRL1: usize = 0x6c058;
 const DPLL_CTRL2: usize = 0x6c05c;
 const DPLL_STATUS: usize = 0x6c060;
 const DPLL_ENABLES: [usize; 4] = [0x46010, 0x46014, 0x46040, 0x46060];
-const DPLL_FOR_PORTS: usize = 1;
+const DPLLS_FOR_PORTS: [usize; 3] = [1, 2, 3];
 const PLL_ENABLE: u32 = 1 << 31;
 const DDI_CLOCK_SELECT: usize = 0x46100;
 const DDI_CLOCK_TYPE_C_PLL: u32 = 0x8 << 28;
@@ -195,13 +197,25 @@ const PIPE_INTERRUPT_IDENTITY: usize = 0x44408;
 const PIPE_INTERRUPT_ENABLE: usize = 0x4440c;
 const PIPE_INTERRUPT_STRIDE: usize = 0x10;
 const PIPE_VBLANK: u32 = 1;
-const SCALER_CONTROL: usize = 0x68180;
-const SCALER_WINDOW_POSITION: usize = 0x68170;
-const SCALER_WINDOW_SIZE: usize = 0x68174;
-const SCALER_PIPE_STRIDE: usize = 0x800;
-const SCALER_ENABLE: u32 = 1 << 31;
-const SCALER_FILTER_BILINEAR: u32 = 3 << 23;
 const DIGITAL_PORTS: usize = 5;
+const PIPE_CONF_RUNNING: u32 = 1 << 30;
+const STOP_POLLS: u32 = 1_000_000;
+const TRANS_MSA_MISC: usize = 0x410;
+const MSA_SYNCHRONOUS_CLOCK: u32 = 1;
+const MSA_8_BITS: u32 = 1 << 5;
+const CORE_CLOCK: usize = 0x46000;
+const CORE_CLOCK_MASK: u32 = 0x7ff;
+const SOUTH_HOTPLUG_LIVE: usize = 0xc_4000;
+const SOUTH_HOTPLUG_CONTROL: usize = 0xc_4030;
+const SOUTH_TYPE_C_HOTPLUG_CONTROL: usize = 0xc_4034;
+const SOUTH_LIVE_FIRST_BIT: u32 = 16;
+const SOUTH_HOTPLUG_CAUSES: u32 = 0x3333_3333;
+const SOUTH_9_HOTPLUG_CAUSES: u32 = 0x0303_0303;
+const SOUTH_9_LIVE_BITS: [u32; 4] = [24, 21, 22, 23];
+const SOUTH_9_ENABLE_BITS: [u32; 4] = [28, 4, 12, 20];
+const HOTPLUG_NIBBLE_ENABLE: u32 = 1 << 3;
+const DPLL_FIELD: u32 = 0x3f;
+const DISPLAY_9_PORTS: [usize; 3] = [1, 2, 3];
 const DISPLAY_11: [u8; 2] = [0x8a, 0x4e];
 const DISPLAY_12_AND_13: [u8; 4] = [0x9a, 0x4c, 0x46, 0xa7];
 const COMBO_PLL_CONFIGURATION_12: usize = 0x16_4284;
@@ -219,7 +233,6 @@ const PORT_CLOCK_ROUTING: usize = 0x16_4280;
 const PORT_CLOCK_OFF_SHIFT: u32 = 10;
 const STRAPS: usize = 0x51004;
 const REFERENCE_SHIFT: u32 = 29;
-const HDMI_PLLS: [usize; 2] = [2, 3];
 const DPLL_CONFIGURATION: usize = 0x6c040;
 const DPLL_CONFIGURATION_STRIDE: usize = 8;
 const DPLL_OVERRIDE: u32 = 1;
@@ -339,11 +352,37 @@ pub struct DisplayEngine<R: RegisterIo> {
     regs: R,
     gtt_offset: usize,
     pipe: usize,
-    mirrors: u8,
     generation: Generation,
     type_c: Option<super::intel_type_c::Flavour>,
     wiring: super::intel_vbt::Wiring,
     connected: [Option<super::intel_type_c::Connected>; MOST_DIGITAL_PORTS],
+    held_type_c: Arc<AtomicU16>,
+}
+
+/// What drives a digital port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortUse {
+    /// Nothing does.
+    Off,
+    /// The first screen's pipe.
+    First,
+    /// Another pipe.
+    Beside(usize),
+    /// The embedded panel's own transcoder.
+    Embedded,
+}
+
+impl<R: RegisterIo + Clone> DisplayEngine<R> {
+    /// The same engine through the same registers, driving pipe `pipe`: a further screen's.
+    pub fn on_pipe(&self, pipe: usize) -> Self {
+        Self {
+            regs: self.regs.clone(),
+            pipe,
+            connected: [None; MOST_DIGITAL_PORTS],
+            held_type_c: self.held_type_c.clone(),
+            ..*self
+        }
+    }
 }
 
 impl<R: RegisterIo> DisplayEngine<R> {
@@ -354,11 +393,11 @@ impl<R: RegisterIo> DisplayEngine<R> {
             regs,
             gtt_offset: bar_bytes / 2,
             pipe: 0,
-            mirrors: 0,
             generation: Generation::of(device),
             type_c: super::intel_type_c::flavour(device),
             wiring: super::intel_vbt::Wiring::default(),
             connected: [None; MOST_DIGITAL_PORTS],
+            held_type_c: Arc::new(AtomicU16::new(0)),
         };
         let lit = (0..MAX_PIPES)
             .find(|&pipe| engine.plane(PLANE_CTL, pipe) & PLANE_ENABLE != 0)
@@ -514,12 +553,14 @@ impl<R: RegisterIo> DisplayEngine<R> {
         self.wiring = wiring;
     }
 
-    fn wiring_of(&self, port: usize) -> Option<super::intel_vbt::PortWiring> {
+    /// How the board wires port `port`, when its VBT names it.
+    pub fn wiring_of(&self, port: usize) -> Option<super::intel_vbt::PortWiring> {
         self.wiring.ports.get(port).copied().flatten()
     }
 
     fn reversed(&self, port: usize) -> bool {
-        self.wiring_of(port).is_some_and(|wiring| wiring.lane_reversal)
+        self.wiring_of(port)
+            .is_some_and(|wiring| wiring.lane_reversal)
     }
 
     fn through_thunderbolt(&self, port: usize) -> bool {
@@ -591,6 +632,8 @@ impl<R: RegisterIo> DisplayEngine<R> {
         };
         if let Some(slot) = self.connected.get_mut(connected.port) {
             *slot = Some(connected);
+            self.held_type_c
+                .fetch_or(1 << connected.port, Ordering::AcqRel);
         }
         Ok(connected)
     }
@@ -606,67 +649,242 @@ impl<R: RegisterIo> DisplayEngine<R> {
             return Ok(());
         };
         self.connected[port] = None;
-        let last = self.connected.iter().all(Option::is_none);
+        let bit = 1u16 << port;
+        let last = self.held_type_c.fetch_and(!bit, Ordering::AcqRel) & !bit == 0;
         super::intel_type_c::disconnect(&self.regs, flavour, &connected, last, keep_waiting)
     }
 
-    /// Gives back the PHY of every connected Type-C port whose buffer is off: ports probed for
-    /// a sink that nothing was lit on.
-    pub fn release_unused_type_c(&mut self, keep_waiting: &mut dyn FnMut() -> bool) {
-        for port in 0..MOST_DIGITAL_PORTS {
-            let buffer = DDI_BUF_CTL + port * PORT_REGISTER_STRIDE;
-            if self.connected_on(port).is_some() && self.regs.read32(buffer) & DDI_BUF_ENABLE == 0 {
-                let _ = self.disconnect_type_c(port, keep_waiting);
-            }
+    /// What drives digital port `port` now.
+    pub fn port_use(&self, port: usize) -> PortUse {
+        let select = self.generation.port_select(port);
+        let mask = self.generation.port_select_mask();
+        let driving = (0..MAX_PIPES).find(|&pipe| {
+            let function = self.regs.read32(DDI_FUNC_CTL + pipe * TRANSCODER_STRIDE);
+            function & DDI_FUNC_ENABLE != 0 && function & mask == select
+        });
+        match driving {
+            Some(pipe) if pipe == self.pipe => PortUse::First,
+            Some(pipe) => PortUse::Beside(pipe),
+            None if self.buffer_on(port) => PortUse::Embedded,
+            None => PortUse::Off,
         }
     }
 
-    /// Turns off the pipe showing on digital port `port`, if one does, and the port's buffer:
-    /// its plane, pipe and transcoder function off, and it no longer mirrors the first screen.
-    /// The first screen's own port stays on; whether the port is off.
-    fn turn_off_port(&mut self, port: usize) -> bool {
-        let select = self.generation.port_select(port);
-        let mask = self.generation.port_select_mask();
-        let first = self.regs.read32(DDI_FUNC_CTL + self.pipe * TRANSCODER_STRIDE);
-        if first & DDI_FUNC_ENABLE != 0 && first & mask == select {
-            return false;
-        }
-        for pipe in (0..MAX_PIPES).filter(|&pipe| pipe != self.pipe) {
-            let function = DDI_FUNC_CTL + pipe * TRANSCODER_STRIDE;
-            let value = self.regs.read32(function);
-            if value & DDI_FUNC_ENABLE == 0 || value & mask != select {
-                continue;
+    /// The digital port the first screen is on; `None` for a panel on the embedded transcoder.
+    pub fn first_port(&self) -> Option<usize> {
+        (0..MOST_DIGITAL_PORTS).find(|&port| self.port_use(port) == PortUse::First)
+    }
+
+    fn buffer_on(&self, port: usize) -> bool {
+        self.regs.read32(DDI_BUF_CTL + port * PORT_REGISTER_STRIDE) & DDI_BUF_ENABLE != 0
+    }
+
+    /// The pipe the engine drives.
+    pub fn pipe(&self) -> usize {
+        self.pipe
+    }
+
+    pub(super) fn regs(&self) -> &R {
+        &self.regs
+    }
+
+    /// How the engine's power wells and data buffer are laid out.
+    pub fn pipe_layout(&self) -> super::intel_pipe::Layout {
+        use super::intel_pipe::Layout;
+        match (self.generation, self.type_c) {
+            (Generation::Display9, _) => Layout::Skylake,
+            (Generation::Display14, _) | (_, Some(super::intel_type_c::Flavour::Alder)) => {
+                Layout::Alder
             }
-            self.regs.write32(PLANE_CTL + pipe * PIPE_STRIDE, 0);
-            self.regs.write32(PIPE_CONF + pipe * PIPE_STRIDE, 0);
-            self.regs.write32(function, 0);
-            self.mirrors &= !(1 << pipe);
+            _ => Layout::Ice,
+        }
+    }
+
+    /// Whether port `port`, not a Type-C one, is one [`Self::set_mode`] can light.
+    pub fn lights_directly(&self, port: usize) -> bool {
+        match self.generation {
+            Generation::Display9 => DISPLAY_9_PORTS.contains(&port),
+            _ => port < COMBO_PORTS && !self.is_type_c(port),
+        }
+    }
+
+    /// The engine's Type-C ports.
+    pub fn type_c_range(&self) -> core::ops::Range<usize> {
+        let first = self.type_c.map_or(0, super::intel_type_c::first_port);
+        first..first + self.type_c_ports()
+    }
+
+    /// Whether the board wires port `port`; every port may be when there is no VBT.
+    pub fn board_wires(&self, port: usize) -> bool {
+        self.wiring_of(port).is_some() || self.wiring.ports.iter().all(Option::is_none)
+    }
+
+    /// Has the hardware follow whether something is plugged into port `port`.
+    pub fn sense_plugs(&self, port: usize) {
+        let enable = |place: usize, causes: u32, bit: u32| {
+            let value = self.regs.read32(place) & !causes;
+            self.regs.write32(place, value | bit);
+        };
+        if let Some(flavour) = self.type_c.filter(|_| self.is_type_c(port)) {
+            let index = port - super::intel_type_c::first_port(flavour);
+            super::intel_type_c::sense_plugs(&self.regs, flavour, index);
+            enable(
+                SOUTH_TYPE_C_HOTPLUG_CONTROL,
+                SOUTH_HOTPLUG_CAUSES,
+                HOTPLUG_NIBBLE_ENABLE << (4 * index),
+            );
+            return;
+        }
+        match self.generation {
+            Generation::Display9 => enable(
+                SOUTH_HOTPLUG_CONTROL,
+                SOUTH_9_HOTPLUG_CAUSES,
+                1 << SOUTH_9_ENABLE_BITS[port % 4],
+            ),
+            _ => enable(
+                SOUTH_HOTPLUG_CONTROL,
+                SOUTH_HOTPLUG_CAUSES,
+                HOTPLUG_NIBBLE_ENABLE << (4 * port),
+            ),
+        }
+    }
+
+    /// Whether something is plugged into port `port` now.
+    pub fn plugged(&self, port: usize) -> bool {
+        if let Some(connected) = self.connected_on(port)
+            && let Some(flavour) = self.type_c
+        {
+            return super::intel_type_c::still_live(&self.regs, flavour, &connected);
+        }
+        if let Some(flavour) = self.type_c.filter(|_| self.is_type_c(port)) {
+            let index = port - super::intel_type_c::first_port(flavour);
+            return super::intel_type_c::plugged(&self.regs, flavour, index);
+        }
+        let live = self.regs.read32(SOUTH_HOTPLUG_LIVE);
+        let bit = match self.generation {
+            Generation::Display9 => SOUTH_9_LIVE_BITS[port % 4],
+            _ => SOUTH_LIVE_FIRST_BIT + port as u32,
+        };
+        live != u32::MAX && live & 1 << bit != 0
+    }
+
+    /// What Type-C port `port` carries, connecting it first when it is not yet.
+    pub fn connected_type_c(
+        &mut self,
+        port: usize,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<super::intel_type_c::Connected> {
+        if let Some(connected) = self.connected_on(port) {
+            return Some(connected);
+        }
+        let first = super::intel_type_c::first_port(self.type_c?);
+        self.connect_type_c(port.checked_sub(first)?, keep_waiting)
+            .ok()
+    }
+
+    /// Whether the display core's clock, as the firmware set it, moves `timing`'s pixels: one a
+    /// clock on display 9, two later.
+    pub fn core_clock_carries(&self, timing: &crate::edid::Timing) -> bool {
+        let khz = match self.regs.read32(CORE_CLOCK) & CORE_CLOCK_MASK {
+            0 => return true,
+            field => field * 500 + 1000,
+        };
+        let pixels_a_clock = match self.generation {
+            Generation::Display9 => 1,
+            _ => 2,
+        };
+        timing.clock_khz <= khz * pixels_a_clock
+    }
+
+    /// Turns off the pipe showing on digital port `port`, if one does, the port's buffer and the
+    /// clock no other port uses. The first screen's own port stays on; whether the port is off.
+    pub fn turn_off_port(&mut self, port: usize) -> bool {
+        match self.port_use(port) {
+            PortUse::First | PortUse::Embedded => return false,
+            PortUse::Beside(pipe) => self.stop_pipe(pipe),
+            PortUse::Off => {}
         }
         let buffer = DDI_BUF_CTL + port * PORT_REGISTER_STRIDE;
         let value = self.regs.read32(buffer);
         self.regs.write32(buffer, value & !DDI_BUF_ENABLE);
+        self.stop_clock(port);
         true
     }
 
-    /// Gives back the PHY of every connected Type-C port whose sink was unplugged, the output
-    /// on it turned off first; the ports it gave back, a bit each (port A is bit 0).
-    pub fn release_unplugged_type_c(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> u16 {
-        let Some(flavour) = self.type_c else {
-            return 0;
-        };
-        let mut released = 0;
-        for port in 0..MOST_DIGITAL_PORTS {
-            let Some(connected) = self.connected_on(port) else {
-                continue;
-            };
-            if super::intel_type_c::still_live(&self.regs, flavour, &connected) {
-                continue;
+    fn stop_pipe(&self, pipe: usize) {
+        let at = |register: usize| register + pipe * PIPE_STRIDE;
+        self.regs.write32(at(PLANE_CTL), 0);
+        self.regs.write32(at(PLANE_SURF), 0);
+        self.regs.write32(at(PIPE_CONF), 0);
+        for _ in 0..STOP_POLLS {
+            if self.regs.read32(at(PIPE_CONF)) & PIPE_CONF_RUNNING == 0 {
+                break;
             }
-            if self.turn_off_port(port) && self.disconnect_type_c(port, keep_waiting).is_ok() {
-                released |= 1 << port;
-            }
+            core::hint::spin_loop();
         }
-        released
+        self.regs
+            .write32(DDI_FUNC_CTL + pipe * TRANSCODER_STRIDE, 0);
+        self.regs.write32(TRANS_CLK_SEL + 4 * pipe, 0);
+    }
+
+    fn display_9_pll_used(&self, pll: usize, except: usize) -> bool {
+        let routing = self.regs.read32(DPLL_CTRL2);
+        (0..DIGITAL_PORTS).any(|port| {
+            port != except
+                && self.buffer_on(port)
+                && routing >> (3 * port as u32 + 1) & 0x3 == pll as u32
+        })
+    }
+
+    fn free_display_9_pll(&self, port: usize) -> Option<usize> {
+        let pll = DPLLS_FOR_PORTS
+            .into_iter()
+            .find(|&pll| !self.display_9_pll_used(pll, port))?;
+        self.regs.write32(DPLL_ENABLES[pll], 0);
+        Some(pll)
+    }
+
+    fn combo_pll_used(&self, pll: usize, except: usize) -> bool {
+        let routing = self.regs.read32(PORT_CLOCK_ROUTING);
+        (0..COMBO_PORTS).any(|port| {
+            port != except
+                && self.buffer_on(port)
+                && routing >> (2 * port as u32) & 0x3 == pll as u32
+        })
+    }
+
+    fn stop_clock(&self, port: usize) {
+        if let Some(flavour) = self.type_c.filter(|_| self.is_type_c(port)) {
+            if self.generation != Generation::Display14 && !self.through_thunderbolt(port) {
+                let index = port - super::intel_type_c::first_port(flavour);
+                self.regs
+                    .write32(super::intel_type_c::pll_enable(flavour, index), 0);
+            }
+            return;
+        }
+        match self.generation {
+            Generation::Display9 if DISPLAY_9_PORTS.contains(&port) => {
+                let routing = self.regs.read32(DPLL_CTRL2);
+                let pll = (routing >> (3 * port as u32 + 1) & 0x3) as usize;
+                self.regs
+                    .write32(DPLL_CTRL2, routing | 1 << (15 + port as u32));
+                if pll != 0 && !self.display_9_pll_used(pll, port) {
+                    self.regs.write32(DPLL_ENABLES[pll], 0);
+                }
+            }
+            Generation::Display11 | Generation::Display12 if port < COMBO_PORTS => {
+                let routing = self.regs.read32(PORT_CLOCK_ROUTING);
+                let pll = (routing >> (2 * port as u32) & 0x3) as usize;
+                self.regs.write32(
+                    PORT_CLOCK_ROUTING,
+                    routing | 1 << (PORT_CLOCK_OFF_SHIFT + port as u32),
+                );
+                if pll < COMBO_PLL_ENABLES.len() && !self.combo_pll_used(pll, port) {
+                    self.regs.write32(COMBO_PLL_ENABLES[pll], 0);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Trains the DisplayPort link on digital port `port`, driven by pipe `pipe`'s transcoder
@@ -694,8 +912,10 @@ impl<R: RegisterIo> DisplayEngine<R> {
             alder,
             mg: flavour == Flavour::Ice,
         });
-        let combo = matches!(self.generation, Generation::Display11 | Generation::Display12)
-            && !self.is_type_c(port)
+        let combo = matches!(
+            self.generation,
+            Generation::Display11 | Generation::Display12
+        ) && !self.is_type_c(port)
             && port < COMBO_PORTS;
         let mut kept = match type_c {
             Some(_) => self.regs.read32(buffer) & TYPE_C_PHY_OWNERSHIP,
@@ -797,6 +1017,10 @@ impl<R: RegisterIo> DisplayEngine<R> {
         self.regs.write32(transcoder + DATA_N, data_n);
         self.regs.write32(transcoder + LINK_M, link_m);
         self.regs.write32(transcoder + LINK_N, link_n);
+        self.regs.write32(
+            transcoder + TRANS_MSA_MISC,
+            MSA_SYNCHRONOUS_CLOCK | MSA_8_BITS,
+        );
         let clock_shift = self.generation.transcoder_clock_shift();
         self.regs
             .write32(TRANS_CLK_SEL + 4 * pipe, (port as u32 + 1) << clock_shift);
@@ -898,7 +1122,7 @@ impl<R: RegisterIo> DisplayEngine<R> {
         let (bits, tmds_khz) = deep_colour(sink, timing.clock_khz, source_max_khz);
         let scrambling = tmds_khz > SCRAMBLING_ABOVE_KHZ;
         match self.generation {
-            Generation::Display9 if (1..=3).contains(&port) => {
+            Generation::Display9 if DISPLAY_9_PORTS.contains(&port) => {
                 self.clock_display_9_hdmi(port, tmds_khz, keep_waiting)?
             }
             Generation::Display11 | Generation::Display12 if port < COMBO_PORTS => {
@@ -991,14 +1215,12 @@ impl<R: RegisterIo> DisplayEngine<R> {
         tmds_khz: u32,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), ModeError> {
-        let settings =
-            super::intel_hdmi::hdmi_pll(tmds_khz).ok_or(ModeError::Unsupported)?;
-        let pll = HDMI_PLLS
-            .into_iter()
-            .find(|&pll| self.regs.read32(DPLL_ENABLES[pll]) & PLL_ENABLE == 0)
+        let settings = super::intel_hdmi::hdmi_pll(tmds_khz).ok_or(ModeError::Unsupported)?;
+        let pll = self
+            .free_display_9_pll(port)
             .ok_or(ModeError::Unsupported)?;
         let field = 6 * pll as u32;
-        let control = self.regs.read32(DPLL_CTRL1) & !(0x3f << field);
+        let control = self.regs.read32(DPLL_CTRL1) & !(DPLL_FIELD << field);
         self.regs.write32(
             DPLL_CTRL1,
             control | (DPLL_OVERRIDE | DPLL_HDMI_MODE) << field,
@@ -1028,16 +1250,24 @@ impl<R: RegisterIo> DisplayEngine<R> {
         rate: u8,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), ModeError> {
-        if port == 0 || port > 3 {
+        if !DISPLAY_9_PORTS.contains(&port) {
             return Err(ModeError::Unsupported);
         }
         let code = super::intel_modeset::skylake_link_rate(rate).ok_or(ModeError::Unsupported)?;
-        let pll = DPLL_FOR_PORTS;
-        let field = 6 * pll as u32;
-        let control = self.regs.read32(DPLL_CTRL1) & !(0x3f << field);
-        self.regs
-            .write32(DPLL_CTRL1, control | 1 << field | code << (field + 1));
-        self.regs.write32(DPLL_ENABLES[pll], PLL_ENABLE);
+        let setting = DPLL_OVERRIDE | code << 1;
+        let running = DPLLS_FOR_PORTS.into_iter().find(|&pll| {
+            self.regs.read32(DPLL_ENABLES[pll]) & PLL_ENABLE != 0
+                && self.regs.read32(DPLL_CTRL1) >> (6 * pll as u32) & DPLL_FIELD == setting
+        });
+        let pll = running
+            .or_else(|| self.free_display_9_pll(port))
+            .ok_or(ModeError::Unsupported)?;
+        if running.is_none() {
+            let field = 6 * pll as u32;
+            let control = self.regs.read32(DPLL_CTRL1) & !(DPLL_FIELD << field);
+            self.regs.write32(DPLL_CTRL1, control | setting << field);
+            self.regs.write32(DPLL_ENABLES[pll], PLL_ENABLE);
+        }
         while self.regs.read32(DPLL_STATUS) & 1 << (8 * pll) == 0 {
             if !keep_waiting() {
                 return Err(ModeError::PllUnlocked);
@@ -1211,7 +1441,7 @@ impl<R: RegisterIo> DisplayEngine<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), ModeError> {
         let pll = (0..COMBO_PLL_ENABLES.len())
-            .find(|&pll| self.regs.read32(COMBO_PLL_ENABLES[pll]) & PLL_ENABLE == 0)
+            .find(|&pll| !self.combo_pll_used(pll, port))
             .ok_or(ModeError::Unsupported)?;
         let enable = COMBO_PLL_ENABLES[pll];
         let wait_for = |bit: u32, keep_waiting: &mut dyn FnMut() -> bool| {
@@ -1222,6 +1452,7 @@ impl<R: RegisterIo> DisplayEngine<R> {
             }
             Ok(())
         };
+        self.regs.write32(enable, 0);
         self.regs.write32(enable, PLL_POWER_ENABLE);
         wait_for(PLL_POWER_STATE, keep_waiting)?;
         let configuration = self.generation.combo_pll_configuration() + pll * COMBO_PLL_STRIDE;
@@ -1256,25 +1487,12 @@ impl<R: RegisterIo> DisplayEngine<R> {
     }
 
     /// Shows the surface at global-GTT address `surface`, rows `stride_bytes` long, from the next
-    /// vertical blank, on the lit pipe and every pipe mirroring it (D464).
+    /// vertical blank, on the engine's pipe.
     pub fn flip(&self, surface: u32, stride_bytes: u32) {
-        let shown = |pipe: &usize| *pipe == self.pipe || self.mirrors & 1 << *pipe != 0;
-        for pipe in (0..MAX_PIPES).filter(shown) {
-            let at = |register: usize| register + pipe * PIPE_STRIDE;
-            self.regs
-                .write32(at(PLANE_STRIDE), stride_bytes / STRIDE_UNIT);
-            self.regs.write32(at(PLANE_SURF), surface & SURFACE_MASK);
-        }
-    }
-
-    /// The digital ports the firmware lit, a bit each (port A is bit 0): their buffers on.
-    pub fn lit_ports(&self) -> u8 {
-        let on = |port: &usize| {
-            self.regs.read32(DDI_BUF_CTL + port * PORT_REGISTER_STRIDE) & DDI_BUF_ENABLE != 0
-        };
-        (0..DIGITAL_PORTS)
-            .filter(on)
-            .fold(0, |ports, port| ports | 1 << port)
+        let at = |register: usize| register + self.pipe * PIPE_STRIDE;
+        self.regs
+            .write32(at(PLANE_STRIDE), stride_bytes / STRIDE_UNIT);
+        self.regs.write32(at(PLANE_SURF), surface & SURFACE_MASK);
     }
 
     /// A pipe [`Self::set_mode`] may light: not the lit one and not on.
@@ -1283,31 +1501,6 @@ impl<R: RegisterIo> DisplayEngine<R> {
             pipe != self.pipe
                 && self.regs.read32(PIPE_CONF + pipe * PIPE_STRIDE) & PIPE_CONF_ENABLE == 0
         })
-    }
-
-    /// Has pipe `pipe`, lit by [`Self::set_mode`] with `timing`, show the lit pipe's
-    /// `source`-sized picture scaled to its screen, keeping its shape, through the pipe's
-    /// scaler, and follow every flip from now on (D464): a mirror of the first screen.
-    pub fn mirror(&mut self, pipe: usize, source: (u32, u32), timing: &crate::edid::Timing) {
-        let (size, at) = super::intel_modeset::fitted(source, (timing.width, timing.height));
-        let pair = |high: u32, low: u32| (high & 0x1fff) << 16 | (low & 0x1fff);
-        let transcoder = TRANSCODER + pipe * TRANSCODER_STRIDE;
-        self.regs
-            .write32(transcoder + PIPE_SOURCE, pair(source.0 - 1, source.1 - 1));
-        self.regs.write32(
-            PLANE_SIZE + pipe * PIPE_STRIDE,
-            pair(source.1 - 1, source.0 - 1),
-        );
-        let scaler = pipe * SCALER_PIPE_STRIDE;
-        self.regs
-            .write32(SCALER_WINDOW_POSITION + scaler, at.0 << 16 | at.1);
-        self.regs
-            .write32(SCALER_WINDOW_SIZE + scaler, size.0 << 16 | size.1);
-        self.regs.write32(
-            SCALER_CONTROL + scaler,
-            SCALER_ENABLE | SCALER_FILTER_BILINEAR,
-        );
-        self.mirrors |= 1 << pipe;
     }
 
     /// Whether the plane scans out `surface` now.
@@ -1424,6 +1617,33 @@ mod tests {
         assert_eq!(engine.regs.read32(first + 4), 1);
         assert_eq!(engine.regs.read32(first + 8), 0x7001);
         assert_eq!(engine.regs.read32(GTT_FLUSH), GTT_FLUSH_ENABLE);
+    }
+
+    #[test]
+    fn a_port_is_turned_off_with_its_pipe_and_a_clock_no_other_port_uses() {
+        let control = PLANE_ENABLE | (PLANE_FORMAT_XRGB_8888 << PLANE_FORMAT_SHIFT);
+        let (mut engine, _) = DisplayEngine::take(lit_on_pipe_b(control), 16 << 20, SKYLAKE)
+            .ok()
+            .unwrap();
+        let select = |port: usize| DDI_FUNC_ENABLE | engine.generation.port_select(port);
+        let (first, second) = (select(1), select(2));
+        let regs = &engine.regs;
+        regs.write32(DDI_FUNC_CTL + TRANSCODER_STRIDE, first);
+        regs.write32(DDI_FUNC_CTL, second);
+        for port in [1, 2] {
+            regs.write32(DDI_BUF_CTL + port * PORT_REGISTER_STRIDE, DDI_BUF_ENABLE);
+        }
+        regs.write32(DPLL_CTRL2, 1 << 4 | 2 << 7);
+        regs.write32(DPLL_ENABLES[1], PLL_ENABLE);
+        regs.write32(DPLL_ENABLES[2], PLL_ENABLE);
+        assert_eq!(engine.port_use(1), PortUse::First);
+        assert_eq!(engine.port_use(2), PortUse::Beside(0));
+        assert_eq!(engine.first_port(), Some(1));
+        assert!(!engine.turn_off_port(1));
+        assert!(engine.turn_off_port(2));
+        assert_eq!(engine.port_use(2), PortUse::Off);
+        assert_eq!(engine.regs.read32(DPLL_ENABLES[1]), PLL_ENABLE);
+        assert_eq!(engine.regs.read32(DPLL_ENABLES[2]), 0);
     }
 
     #[test]
@@ -1576,4 +1796,15 @@ pub enum ModeError {
     PllUnlocked,
     /// The sink's link did not train.
     LinkTraining,
+}
+
+impl ModeError {
+    /// The reason, for the log.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Unsupported => "the port does not light at this mode",
+            Self::PllUnlocked => "the port's clock did not lock",
+            Self::LinkTraining => "the screen's link did not train",
+        }
+    }
 }

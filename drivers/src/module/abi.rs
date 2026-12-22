@@ -218,6 +218,24 @@ pub struct ProbeCalls {
     /// Registers an output `port` lights when a screen is plugged in, beside the first screen
     /// (#236); false once the machine has booted.
     pub register_connector: extern "C" fn(context: usize, port: *const ConnectorPort) -> bool,
+    /// Names the screen the module just installed, zero-padded, and says whether it is the
+    /// built-in panel.
+    pub name_screen: extern "C" fn(context: usize, name: *const [u8; NAME_BYTES], built_in: bool),
+}
+
+/// The kernel allocates an output's frames.
+pub const FRAMES_KERNEL: u32 = 0;
+/// An output's frames are in its device's memory.
+pub const FRAMES_OWN: u32 = 1;
+/// The device's memory has no room for an output's frames.
+pub const FRAMES_FULL: u32 = 2;
+
+/// A frame in a device's own memory: where the pipe reads it and where the kernel writes it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FramePlace {
+    pub address: u64,
+    pub window: usize,
 }
 
 /// An output a module lights while the machine runs. `context` goes back with the calls about
@@ -233,10 +251,15 @@ pub struct ConnectorPort {
     pub built_in: bool,
     /// Whether the engine reaches only the first 4 GiB.
     pub below_4_gib: bool,
+    /// What a frame's row length is a multiple of, in bytes.
+    pub stride_alignment: u32,
     /// Whether a screen is connected now.
     pub sink_present: extern "C" fn(context: usize) -> bool,
     /// The size the connected screen is shown at; false when it does not answer.
     pub preferred_size: extern "C" fn(context: usize, width: *mut u32, height: *mut u32) -> bool,
+    /// Where the two frames of `bytes` each are for that size: [`FRAMES_KERNEL`],
+    /// [`FRAMES_OWN`] with their places in `places`, or [`FRAMES_FULL`].
+    pub frames: extern "C" fn(context: usize, bytes: u64, places: *mut [FramePlace; 2]) -> u32,
     /// Shows the frame at `address`, rows `stride` bytes apart, at that size: the pipe, or 0.
     pub light: extern "C" fn(context: usize, address: u64, stride: u32) -> usize,
     /// Shows the frame at `address` on the pipe from the next frame on.

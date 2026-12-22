@@ -15,7 +15,10 @@ unplug follow `display/intel_tc.c`, `display/intel_ddi.c`, `display/intel_dp_aux
 `display/intel_dpll_mgr.c`; the C20 PHY's UHBR tables and transmitter presets come from
 `display/intel_cx0_phy.c` and `display/intel_ddi_buf_trans.c`; 128b/132b link training follows
 `display/intel_dp_link_training.c` and the DisplayPort 2.0 registers named in
-`include/drm/display/drm_dp.h`. Earlier Intel work used Intel's public graphics programmer's
+`include/drm/display/drm_dp.h`. Further screens (`intel_outputs.rs`, `intel_pipe.rs`, #236): the
+pipes' power wells, the data buffer's slices and watermarks, hot-plug sensing and sharing the port
+clocks follow `display/intel_display_power_map.c`, `display/skl_watermark.c`,
+`display/intel_hotplug_irq.c` and `display/intel_dpll_mgr.c`. Earlier Intel work used Intel's public graphics programmer's
 reference manuals. The notice is reproduced as the licence
 requires.
 

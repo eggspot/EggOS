@@ -3,9 +3,9 @@
 //! over the plane the firmware lit at its mode: the kernel draws into a frame in ordinary
 //! memory, a flush copies the damage into whichever of two buffers the plane is not showing,
 //! writes those lines back from the caches (the engine does not snoop them) and flips the plane
-//! to it. The pointer is the engine's 64x64 cursor plane. It finds the screens on the other
-//! ports, mirrors the first screen on a second one over DisplayPort or HDMI, and loads the
-//! display microcontroller's firmware once the kernel can read it.
+//! to it. The pointer is the engine's 64x64 cursor plane. The ports the first screen leaves free
+//! are registered as connectors, each lit as a screen of its own when one is plugged in (#236).
+//! It loads the display microcontroller's firmware once the kernel can read it.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -13,26 +13,22 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
-use core::fmt::Write;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use eggos_drivers::display::Rect;
 use eggos_drivers::gpu::intel::{self, DisplayEngine, LitPlane, Refusal};
+use eggos_drivers::gpu::intel_outputs;
 use eggos_drivers::io::Mmio;
 use eggos_drivers::module::abi::{
     self, Device, DeviceKind, Driver, Host, Module, Outcome, ProbeCalls, ScanoutPort,
 };
+use eggos_drivers::module::connector;
 
 const CHUNK_BYTES: usize = 4 << 20;
 const MAX_PENDING: usize = 16;
-const DIGITAL_PORTS: usize = 4;
-const SINK_ANSWER_MS: u64 = 50;
-const MODE_SET_MS: u64 = 500;
-const UNPLUG_CHECK_FLUSHES: u32 = 64;
-const RELEASE_SPINS: u32 = 100_000;
-const BITS_PER_PIXEL: u32 = 24;
 const FIRMWARE_FOLDER: &str = "/usr/lib/firmware/i915";
 const PCI_COMMAND: u16 = 0x04;
 const MEMORY_AND_BUS_MASTER: u32 = 1 << 1 | 1 << 2;
@@ -88,11 +84,6 @@ fn dma(host: &Host, bytes: usize) -> Option<abi::DmaBlock> {
     (host.dma_allocate)(bytes, &mut block).then_some(block)
 }
 
-fn waiting(host: &'static Host, milliseconds: u64) -> impl FnMut() -> bool {
-    let end = (host.ticks)() + milliseconds * host.ticks_per_second / 1000;
-    move || (host.ticks)() < end
-}
-
 fn fence() {
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
@@ -142,7 +133,7 @@ impl Buffer {
 
 struct IntelDisplay {
     host: &'static Host,
-    engine: DisplayEngine<Mmio>,
+    engine: DisplayEngine<Arc<Mmio>>,
     width: u32,
     height: u32,
     stride: u32,
@@ -155,22 +146,9 @@ struct IntelDisplay {
     hotspot: (u32, u32),
     posted_rects: usize,
     sinks: String,
-    flushes: u32,
 }
 
 impl IntelDisplay {
-    fn check_unplugged(&mut self) {
-        self.flushes = self.flushes.wrapping_add(1);
-        if self.flushes % UNPLUG_CHECK_FLUSHES != 0 {
-            return;
-        }
-        let mut spins = RELEASE_SPINS;
-        self.engine.release_unplugged_type_c(&mut || {
-            spins = spins.saturating_sub(1);
-            spins > 0
-        });
-    }
-
     fn copy(&self, buffer: usize, rect: Rect) {
         let rect = rect.clipped(self.width, self.height);
         let mut row = vec![0u8; rect.width as usize * 4];
@@ -273,7 +251,6 @@ extern "C" fn port_flush(
         }
         core::hint::spin_loop();
     }
-    display.check_unplugged();
     display.post(&rects(given, count)) as i64
 }
 
@@ -289,7 +266,6 @@ extern "C" fn port_start_flush(context: usize, given: *const abi::Rect, count: u
 extern "C" fn port_finish_flush(context: usize) -> i64 {
     let display = display(context);
     display.engine.acknowledge_vblank();
-    display.check_unplugged();
     match display.showing_front() {
         true => display.posted_rects as i64,
         false => abi::FLUSH_PENDING,
@@ -374,37 +350,6 @@ pub fn surfaces(span: u64, buffer_bytes: u64, firmware_end: u64) -> Option<(u32,
     Some((cursor as u32, [first as u32, second as u32]))
 }
 
-fn describe_sink(
-    sinks: &mut String,
-    edid: Option<&eggos_drivers::edid::Edid>,
-    link: Option<&eggos_drivers::gpu::intel_aux::LinkCapabilities>,
-    with_preferred: bool,
-) {
-    if let Some(edid) = edid {
-        let maker = core::str::from_utf8(&edid.maker).unwrap_or("?");
-        let _ = write!(sinks, " {maker} {}", edid.name());
-        if let Some(mode) = edid.preferred.filter(|_| with_preferred) {
-            let _ = write!(
-                sinks,
-                " preferred {}x{}@{}",
-                mode.width,
-                mode.height,
-                mode.refresh_mhz() / 1000
-            );
-        }
-    }
-    if let Some(link) = link {
-        let _ = write!(
-            sinks,
-            " dp {}.{} x{}",
-            link.rate_centigbps / 100,
-            link.rate_centigbps % 100,
-            link.lanes
-        );
-    }
-    sinks.push('\n');
-}
-
 fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outcome, &'static str> {
     if device.kind != DeviceKind::Pci {
         return Err("not a PCI function");
@@ -428,9 +373,9 @@ fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outc
     let command = (calls.config_read)(calls.context, PCI_COMMAND);
     (calls.config_write)(calls.context, PCI_COMMAND, command | MEMORY_AND_BUS_MASTER);
     // SAFETY: the kernel mapped BAR 0 (registers and global GTT) as device memory for good.
-    let regs = unsafe { Mmio::new(region.mapped, length) };
-    let (mut engine, plane) = DisplayEngine::take(regs, length, device.device)
-        .map_err(Refusal::description)?;
+    let regs = Arc::new(unsafe { Mmio::new(region.mapped, length) });
+    let (mut engine, plane) =
+        DisplayEngine::take(regs, length, device.device).map_err(Refusal::description)?;
     if let Some(wiring) = board_wiring(calls, u64::from(opregion), engine.port_names()) {
         engine.use_wiring(wiring);
     }
@@ -481,12 +426,21 @@ fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outc
         hotspot: (0, 0),
         posted_rects: 0,
         sinks: String::new(),
-        flushes: 0,
     };
-    find_screens(host, &mut display, device.device);
-    display
-        .engine
-        .release_unused_type_c(&mut waiting(host, SINK_ANSWER_MS));
+    let (name, built_in) = intel_outputs::first_screen(&display.engine);
+    let outputs = intel_outputs::free_outputs(
+        &mut display.engine,
+        device.device,
+        (firmware_end, u64::from(first)),
+    );
+    display.engine.hide_cursor(cursor_surface);
+    display.sinks = alloc::format!("{name}: the first screen\n");
+    for (free, _) in &outputs {
+        display.sinks.push_str(free);
+        display
+            .sinks
+            .push_str(": lit when a screen is plugged in\n");
+    }
     if (calls.connect_display_interrupt)(calls.context) {
         display.engine.interrupt_on_vblank(device.device);
     }
@@ -517,7 +471,14 @@ fn take(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Result<Outc
         change_mode: port_change_mode,
         preferred_mode: port_preferred_mode,
     };
-    Ok((calls.install_scanout)(calls.context, &port))
+    let outcome = (calls.install_scanout)(calls.context, &port);
+    if outcome.status == Outcome::BOUND {
+        (calls.name_screen)(calls.context, &abi::name(&name), built_in);
+        for (name, output) in outputs {
+            connector::register(host, calls, (&name, false), Box::new(output));
+        }
+    }
+    Ok(outcome)
 }
 
 /// How the board wires its ports, from the VBT in the OpRegion at `opregion` (`ASLS`).
@@ -543,137 +504,6 @@ fn board_wiring(
         VbtPlace::Outside { physical, bytes } => mapped(physical, bytes)?,
     };
     intel_vbt::wiring(vbt, names)
-}
-
-fn find_screens(host: &'static Host, display: &mut IntelDisplay, device: u16) {
-    let lit_ports = display.engine.lit_ports();
-    let mut second_screen = None;
-    let mut hdmi_screen = None;
-    let mut mirrored = false;
-    for port in 0..DIGITAL_PORTS {
-        if display.engine.is_type_c(port) {
-            continue;
-        }
-        let (link, edid) = display
-            .engine
-            .probe_sink(port, &mut waiting(host, SINK_ANSWER_MS));
-        let (edid, hdmi) = match (link, edid) {
-            (None, None) => match display
-                .engine
-                .probe_hdmi_sink(port, &mut waiting(host, SINK_ANSWER_MS))
-            {
-                Some((edid, sink)) => (Some(edid), Some(sink)),
-                None => continue,
-            },
-            (_, edid) => (edid, None),
-        };
-        if let Some(sink) = hdmi
-            && lit_ports & 1 << port == 0
-            && hdmi_screen.is_none()
-            && let Some(timing) = edid.and_then(|edid| edid.preferred)
-        {
-            hdmi_screen = Some((port, timing, sink));
-        }
-        if let (Some(link), Some(timing)) = (link, edid.and_then(|edid| edid.preferred))
-            && lit_ports & 1 << port == 0
-            && second_screen.is_none()
-        {
-            second_screen = Some((port, link, timing));
-        }
-        let port_name = (b'A' + port as u8) as char;
-        let kind = if hdmi.is_some() { " hdmi" } else { "" };
-        let _ = write!(display.sinks, "port {port_name}{kind}");
-        describe_sink(&mut display.sinks, edid.as_ref(), link.as_ref(), true);
-    }
-    for index in 0..display.engine.type_c_ports() {
-        let connected = display
-            .engine
-            .connect_type_c(index, &mut waiting(host, SINK_ANSWER_MS));
-        let Ok(connected) = connected else {
-            continue;
-        };
-        let port_name = (b'A' + connected.port as u8) as char;
-        let _ = write!(display.sinks, "port {port_name} type-c");
-        match connected.mode {
-            eggos_drivers::gpu::intel_type_c::Mode::Thunderbolt => {
-                display.sinks.push_str(" thunderbolt");
-            }
-            eggos_drivers::gpu::intel_type_c::Mode::Legacy => {
-                display.sinks.push_str(" legacy");
-            }
-            eggos_drivers::gpu::intel_type_c::Mode::DisplayPortAlternate => {
-                let pin = match connected.pin_assignment {
-                    0 => '-',
-                    pin => (b'A' + pin - 1) as char,
-                };
-                let _ = write!(display.sinks, " dp-alt x{} pin {pin}", connected.lanes);
-            }
-        }
-        let (link, edid) = display
-            .engine
-            .probe_sink(connected.port, &mut waiting(host, SINK_ANSWER_MS));
-        describe_sink(&mut display.sinks, edid.as_ref(), link.as_ref(), false);
-        if let (Some(mut link), Some(timing)) = (link, edid.and_then(|edid| edid.preferred))
-            && second_screen.is_none()
-        {
-            link.lanes = link.lanes.min(connected.lanes);
-            second_screen = Some((connected.port, link, timing));
-        }
-    }
-    let (width, height, stride) = (display.width, display.height, display.stride);
-    let first_surface = display.buffers[0].surface;
-    if let Some((port, link, timing)) = second_screen
-        && intel::sets_modes(device)
-        && let Some(pipe) = display.engine.free_pipe()
-        && eggos_drivers::gpu::intel_modeset::fits_link(
-            timing.clock_khz,
-            BITS_PER_PIXEL,
-            link.rate_centigbps,
-            u32::from(link.lanes),
-        )
-    {
-        let lit = display.engine.set_mode(
-            pipe,
-            port,
-            &timing,
-            usize::from(link.lanes),
-            link.rate_code(),
-            first_surface,
-            stride,
-            &mut waiting(host, MODE_SET_MS),
-        );
-        if lit.is_ok() {
-            mirrored = true;
-            display.engine.mirror(pipe, (width, height), &timing);
-            let port_name = (b'A' + port as u8) as char;
-            let _ = writeln!(
-                display.sinks,
-                "port {port_name} mirrors the first screen on pipe {pipe}"
-            );
-        }
-    }
-    if let Some((port, timing, sink)) = hdmi_screen
-        && !mirrored
-        && let Some(pipe) = display.engine.free_pipe()
-    {
-        let lit = display.engine.set_mode_hdmi(
-            pipe,
-            port,
-            &timing,
-            &sink,
-            first_surface,
-            stride,
-            &mut waiting(host, MODE_SET_MS),
-        );
-        if lit.is_ok() {
-            display.engine.mirror(pipe, (width, height), &timing);
-            let port_name = (b'A' + port as u8) as char;
-            let _ = writeln!(
-                display.sinks,
-                "port {port_name} (hdmi) mirrors the first screen on pipe {pipe}"
-            );
-        }
-    }
 }
 
 extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Outcome {

@@ -2,7 +2,9 @@
 //! mode. The kernel draws into a framebuffer in ordinary cached memory; a flush copies the damage
 //! into whichever of two buffers the plane is not showing, writes those lines back from the
 //! caches (the display engine does not snoop them) and flips the plane to it, so a frame is never
-//! shown half drawn. The pointer is the engine's 64x64 ARGB cursor plane.
+//! shown half drawn. The pointer is the engine's 64x64 ARGB cursor plane. The ports the first
+//! screen leaves free are connectors, each lit as a screen of its own when one is plugged in
+//! (#236).
 
 use super::dma::DmaRegion;
 use super::interrupts::DeviceEvents;
@@ -10,11 +12,14 @@ use super::{
     Deadline, DeviceId, DmaCoherence, DriverDescriptor, Identity, Match, Probe, ProbeError,
     ProbePass,
 };
-use crate::display::{Mode, Rect, Scanout};
+use crate::display::{Mode, Rect, Scanout, ScreenKind};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use eggos_drivers::dma::DmaMemory;
 use eggos_drivers::gpu::intel::{self, DisplayEngine, LitPlane, Refusal};
+use eggos_drivers::gpu::intel_outputs;
 use eggos_drivers::io::Mmio;
 use eggos_drivers::pci;
 
@@ -88,7 +93,7 @@ fn fence() {
 }
 
 struct IntelDisplay {
-    engine: DisplayEngine<Mmio>,
+    engine: DisplayEngine<Arc<Mmio>>,
     mode: Mode,
     stride: u32,
     frame: Vec<u32>,
@@ -101,15 +106,7 @@ struct IntelDisplay {
     events: Option<&'static DeviceEvents>,
     posted_rects: usize,
     sinks: alloc::string::String,
-    flushes: u32,
 }
-
-const DIGITAL_PORTS: usize = 4;
-const SINK_ANSWER_MS: u64 = 50;
-const MODE_SET_MS: u64 = 500;
-const BITS_PER_PIXEL: u32 = 24;
-const UNPLUG_CHECK_FLUSHES: u32 = 64;
-const RELEASE_SPINS: u32 = 100_000;
 
 static FOUND_DEVICE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const FIRMWARE_FOLDER: &str = "/usr/lib/firmware/i915";
@@ -185,18 +182,6 @@ impl IntelDisplay {
         rects.len()
     }
 
-    fn check_unplugged(&mut self) {
-        self.flushes = self.flushes.wrapping_add(1);
-        if self.flushes % UNPLUG_CHECK_FLUSHES != 0 {
-            return;
-        }
-        let mut spins = RELEASE_SPINS;
-        self.engine.release_unplugged_type_c(&mut || {
-            spins = spins.saturating_sub(1);
-            spins > 0
-        });
-    }
-
     fn cursor_corner(&self, at: (u32, u32)) -> (i32, i32) {
         (
             at.0 as i32 - self.hotspot.0 as i32,
@@ -223,7 +208,6 @@ impl Scanout for IntelDisplay {
                 core::hint::spin_loop();
             }
         }
-        self.check_unplugged();
         Ok(self.post(rects))
     }
 
@@ -243,7 +227,6 @@ impl Scanout for IntelDisplay {
 
     fn finish_flush(&mut self) -> Result<Option<usize>, &'static str> {
         self.engine.acknowledge_vblank();
-        self.check_unplugged();
         Ok(match self.front {
             Some(front) if !self.engine.showing(self.buffers[front].surface) => None,
             _ => Some(self.posted_rects),
@@ -388,7 +371,7 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
     // SAFETY: BAR 0 of Intel's integrated graphics is its registers and, in its second half, its
     // global GTT, mapped as device memory by `map_window` for as long as the kernel runs; only
     // this driver drives the display engine.
-    let regs = unsafe { Mmio::new(base, length) };
+    let regs = Arc::new(unsafe { Mmio::new(base, length) });
     let (mut engine, plane) = DisplayEngine::take(regs, length, function.device_id)
         .map_err(|refusal| ProbeError::Refused(refusal.description()))?;
     if let Some(wiring) = board_wiring(probe, u64::from(opregion), engine.port_names()) {
@@ -443,210 +426,48 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         events: None,
         posted_rects: 0,
         sinks: alloc::string::String::new(),
-        flushes: 0,
     };
     FOUND_DEVICE.store(
         u32::from(function.device_id),
         core::sync::atomic::Ordering::Release,
     );
     let mut scanout = scanout;
-    let lit_ports = scanout.engine.lit_ports();
-    let mut second_screen = None;
-    let mut hdmi_screen = None;
-    let mut mirrored = false;
-    for port in 0..DIGITAL_PORTS {
-        if scanout.engine.is_type_c(port) {
-            continue;
-        }
-        let mut deadline = probe.deadline(SINK_ANSWER_MS);
-        let (link, edid) = scanout
-            .engine
-            .probe_sink(port, &mut || deadline.keep_waiting());
-        let (edid, hdmi) = match (link, edid) {
-            (None, None) => {
-                let mut deadline = probe.deadline(SINK_ANSWER_MS);
-                match scanout
-                    .engine
-                    .probe_hdmi_sink(port, &mut || deadline.keep_waiting())
-                {
-                    Some((edid, sink)) => (Some(edid), Some(sink)),
-                    None => continue,
-                }
-            }
-            (_, edid) => (edid, None),
-        };
-        if let Some(sink) = hdmi
-            && lit_ports & 1 << port == 0
-            && hdmi_screen.is_none()
-            && let Some(timing) = edid.and_then(|edid| edid.preferred)
-        {
-            hdmi_screen = Some((port, timing, sink));
-        }
-        if let (Some(link), Some(timing)) = (link, edid.and_then(|edid| edid.preferred))
-            && lit_ports & 1 << port == 0
-            && second_screen.is_none()
-        {
-            second_screen = Some((port, link, timing));
-        }
-        let port_name = (b'A' + port as u8) as char;
-        let kind = if hdmi { " hdmi" } else { "" };
-        let _ =
-            core::fmt::Write::write_fmt(&mut scanout.sinks, format_args!("port {port_name}{kind}"));
-        if let Some(edid) = edid {
-            let maker = core::str::from_utf8(&edid.maker).unwrap_or("?");
-            let _ = core::fmt::Write::write_fmt(
-                &mut scanout.sinks,
-                format_args!(" {maker} {}", edid.name()),
-            );
-            if let Some(mode) = edid.preferred {
-                let _ = core::fmt::Write::write_fmt(
-                    &mut scanout.sinks,
-                    format_args!(
-                        " preferred {}x{}@{}",
-                        mode.width,
-                        mode.height,
-                        mode.refresh_mhz() / 1000
-                    ),
-                );
-            }
-        }
-        if let Some(link) = link {
-            let _ = core::fmt::Write::write_fmt(
-                &mut scanout.sinks,
-                format_args!(
-                    " dp {}.{} x{}",
-                    link.rate_centigbps / 100,
-                    link.rate_centigbps % 100,
-                    link.lanes
-                ),
-            );
-        }
-        scanout.sinks.push('\n');
+    let (name, built_in) = intel_outputs::first_screen(&scanout.engine);
+    let kind = match built_in {
+        true => ScreenKind::BuiltIn,
+        false => ScreenKind::External,
+    };
+    let outputs = intel_outputs::free_outputs(
+        &mut scanout.engine,
+        function.device_id,
+        (firmware_end, u64::from(first)),
+    );
+    scanout.engine.hide_cursor(cursor_surface);
+    scanout.sinks = alloc::format!("{name}: the first screen\n");
+    for (free, _) in &outputs {
+        scanout.sinks.push_str(free);
+        scanout
+            .sinks
+            .push_str(": lit when a screen is plugged in\n");
     }
-    for index in 0..scanout.engine.type_c_ports() {
-        let mut deadline = probe.deadline(SINK_ANSWER_MS);
-        let connected = scanout
-            .engine
-            .connect_type_c(index, &mut || deadline.keep_waiting());
-        let Ok(connected) = connected else {
-            continue;
-        };
-        let port_name = (b'A' + connected.port as u8) as char;
-        let _ = core::fmt::Write::write_fmt(
-            &mut scanout.sinks,
-            format_args!("port {port_name} type-c"),
-        );
-        match connected.mode {
-            eggos_drivers::gpu::intel_type_c::Mode::Thunderbolt => {
-                scanout.sinks.push_str(" thunderbolt");
-            }
-            eggos_drivers::gpu::intel_type_c::Mode::Legacy => {
-                scanout.sinks.push_str(" legacy");
-            }
-            eggos_drivers::gpu::intel_type_c::Mode::DisplayPortAlternate => {
-                let pin = match connected.pin_assignment {
-                    0 => '-',
-                    pin => (b'A' + pin - 1) as char,
-                };
-                let _ = core::fmt::Write::write_fmt(
-                    &mut scanout.sinks,
-                    format_args!(" dp-alt x{} pin {pin}", connected.lanes),
-                );
-            }
-        }
-        let mut deadline = probe.deadline(SINK_ANSWER_MS);
-        let (link, edid) = scanout
-            .engine
-            .probe_sink(connected.port, &mut || deadline.keep_waiting());
-        if let Some(edid) = edid {
-            let maker = core::str::from_utf8(&edid.maker).unwrap_or("?");
-            let _ = core::fmt::Write::write_fmt(
-                &mut scanout.sinks,
-                format_args!(" {maker} {}", edid.name()),
-            );
-        }
-        if let Some(link) = link {
-            let _ = core::fmt::Write::write_fmt(
-                &mut scanout.sinks,
-                format_args!(
-                    " dp {}.{} x{}",
-                    link.rate_centigbps / 100,
-                    link.rate_centigbps % 100,
-                    link.lanes
-                ),
-            );
-        }
-        scanout.sinks.push('\n');
-        if let (Some(mut link), Some(timing)) = (link, edid.and_then(|edid| edid.preferred))
-            && second_screen.is_none()
-        {
-            link.lanes = link.lanes.min(connected.lanes);
-            second_screen = Some((connected.port, link, timing));
-        }
-    }
-    if let Some((port, link, timing)) = second_screen
-        && intel::sets_modes(function.device_id)
-        && let Some(pipe) = scanout.engine.free_pipe()
-        && eggos_drivers::gpu::intel_modeset::fits_link(
-            timing.clock_khz,
-            BITS_PER_PIXEL,
-            link.rate_centigbps,
-            u32::from(link.lanes),
-        )
-    {
-        let mut deadline = probe.deadline(MODE_SET_MS);
-        let lit = scanout.engine.set_mode(
-            pipe,
-            port,
-            &timing,
-            usize::from(link.lanes),
-            link.rate_code(),
-            scanout.buffers[0].surface,
-            stride,
-            &mut || deadline.keep_waiting(),
-        );
-        if lit.is_ok() {
-            mirrored = true;
-            scanout.engine.mirror(pipe, (width, height), &timing);
-            let port_name = (b'A' + port as u8) as char;
-            let _ = core::fmt::Write::write_fmt(
-                &mut scanout.sinks,
-                format_args!("port {port_name} mirrors the first screen on pipe {pipe}\n"),
-            );
-        }
-    }
-    if let Some((port, timing, sink)) = hdmi_screen
-        && !mirrored
-        && let Some(pipe) = scanout.engine.free_pipe()
-    {
-        let mut deadline = probe.deadline(MODE_SET_MS);
-        let lit = scanout.engine.set_mode_hdmi(
-            pipe,
-            port,
-            &timing,
-            &sink,
-            scanout.buffers[0].surface,
-            stride,
-            &mut || deadline.keep_waiting(),
-        );
-        if lit.is_ok() {
-            scanout.engine.mirror(pipe, (width, height), &timing);
-            let port_name = (b'A' + port as u8) as char;
-            let _ = core::fmt::Write::write_fmt(
-                &mut scanout.sinks,
-                format_args!("port {port_name} (hdmi) mirrors the first screen on pipe {pipe}\n"),
-            );
-        }
-    }
-    let mut deadline = probe.deadline(SINK_ANSWER_MS);
-    scanout
-        .engine
-        .release_unused_type_c(&mut || deadline.keep_waiting());
     if super::message_interrupts::connect(probe, id, &VBLANK_EVENTS).is_ok() {
         scanout.engine.interrupt_on_vblank(function.device_id);
         scanout.events = Some(&VBLANK_EVENTS);
     }
-    crate::display::install(scanout).map_err(|_| ProbeError::Refused("a display is already in use"))
+    crate::display::install(scanout)
+        .map_err(|_| ProbeError::Refused("a display is already in use"))?;
+    crate::display::name_main_screen(&name, kind);
+    for (name, output) in outputs {
+        let output = Box::new(output);
+        let connector = crate::display::late::LateConnector::new(
+            &name,
+            ScreenKind::External,
+            output,
+            probe.deadline(0),
+        );
+        crate::display::hot_plug::register(Box::new(connector), None);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

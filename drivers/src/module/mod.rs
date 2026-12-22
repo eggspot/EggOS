@@ -3,5 +3,6 @@
 //! and linked into the kernel's module area the first time a device needs one.
 
 pub mod abi;
+pub mod connector;
 pub mod image;
 pub mod index;

@@ -42,7 +42,7 @@ use eggos_drivers::gpu::dw_hdmi::{self, DwHdmi};
 use eggos_drivers::gpu::dw_hdmi_qp::{self, DwHdmiQp};
 use eggos_drivers::gpu::dw_mipi_dsi;
 use eggos_drivers::gpu::inno_dsi_dphy::InnoDsiDphy;
-use eggos_drivers::gpu::late_output::{LateEngine, LateOutput};
+use eggos_drivers::gpu::late_output::LateOutput;
 use eggos_drivers::gpu::mipi_dsi;
 use eggos_drivers::gpu::panel;
 use eggos_drivers::gpu::qualcomm_dispcc::{DisplayClocks, DpClocks, DsiClockPlaces, DsiClocks};
@@ -76,8 +76,9 @@ use eggos_drivers::gpu::rockchip_vop2::{Chip, PortWindows, Vop2};
 use eggos_drivers::i2c::qup::QupI2c;
 use eggos_drivers::io::Mmio;
 use eggos_drivers::module::abi::{
-    self, ConnectorPort, Device, DeviceKind, Driver, FlipPort, Host, Module, Outcome, ProbeCalls,
+    self, Device, DeviceKind, Driver, FlipPort, Host, Module, Outcome, ProbeCalls,
 };
+use eggos_drivers::module::connector;
 use eggos_hal::fdt;
 
 static HOST: AtomicPtr<Host> = AtomicPtr::new(core::ptr::null_mut());
@@ -1615,105 +1616,8 @@ fn screen_label(engine: &Engine, identifier: &[u8]) -> (&'static str, bool) {
     }
 }
 
-struct LateScreen {
-    output: Box<dyn LateOutput>,
-    timing: Option<Timing>,
-}
-
-fn late_screen(context: usize) -> &'static mut LateScreen {
-    // SAFETY: `context` is this module's leaked output; the kernel's hot-plug thread alone calls.
-    unsafe { &mut *(context as *mut LateScreen) }
-}
-
-type LatePipe = Box<dyn LateEngine>;
-
-fn late_pipe(pipe: usize) -> &'static mut LatePipe {
-    // SAFETY: `pipe` is what `late_light` leaked, not released yet; the display's lock serializes.
-    unsafe { &mut *(pipe as *mut LatePipe) }
-}
-
-extern "C" fn late_sink_present(context: usize) -> bool {
-    late_screen(context).output.sink_present()
-}
-
-extern "C" fn late_preferred_size(context: usize, width: *mut u32, height: *mut u32) -> bool {
-    let screen = late_screen(context);
-    screen.timing = screen
-        .output
-        .preferred_timing(&mut waiting(SINK_ANSWER_MS), &mut pause);
-    let Some(timing) = screen
-        .timing
-        .filter(|_| !width.is_null() && !height.is_null())
-    else {
-        return false;
-    };
-    // SAFETY: the kernel passes two writable `u32`s, checked not to be null.
-    unsafe {
-        width.write(timing.width);
-        height.write(timing.height);
-    }
-    true
-}
-
-extern "C" fn late_light(context: usize, address: u64, stride: u32) -> usize {
-    let screen = late_screen(context);
-    let Some(timing) = screen.timing else {
-        return 0;
-    };
-    let limit = screen.output.light_ms();
-    let lit = screen
-        .output
-        .light(&timing, (address, stride), &mut waiting(limit), &mut pause);
-    lit.map_or(0, |engine| Box::into_raw(Box::new(engine)) as usize)
-}
-
-extern "C" fn late_flip(pipe: usize, address: u64) {
-    late_pipe(pipe).flip(address);
-}
-
-extern "C" fn late_flipped(pipe: usize) -> bool {
-    late_pipe(pipe).flipped()
-}
-
-extern "C" fn late_release(pipe: usize) {
-    // SAFETY: the kernel gives back, once, what `late_light` leaked, and flips it no more.
-    drop(unsafe { Box::from_raw(pipe as *mut LatePipe) });
-}
-
-extern "C" fn late_dark(context: usize) {
-    late_screen(context).output.darken();
-}
-
-fn register_late(
-    calls: &ProbeCalls,
-    (name, built_in): (&str, bool),
-    output: Box<dyn LateOutput>,
-) -> bool {
-    let below_4_gib = output.below_4_gib();
-    let screen = Box::new(LateScreen {
-        output,
-        timing: None,
-    });
-    let context = Box::into_raw(screen) as usize;
-    let port = ConnectorPort {
-        context,
-        name: abi::name(name),
-        built_in,
-        below_4_gib,
-        sink_present: late_sink_present,
-        preferred_size: late_preferred_size,
-        light: late_light,
-        flip: late_flip,
-        flipped: late_flipped,
-        release: late_release,
-        dark: late_dark,
-    };
-    let registered = (calls.register_connector)(calls.context, &port);
-    if !registered {
-        // SAFETY: the kernel refused the port, so the output leaked above has no other user.
-        drop(unsafe { Box::from_raw(context as *mut LateScreen) });
-    }
-    registered
+fn register_late(calls: &ProbeCalls, screen: (&str, bool), output: Box<dyn LateOutput>) -> bool {
+    host().is_some_and(|host| connector::register(host, calls, screen, output))
 }
 
 type ShownPort = (usize, PortWindows);

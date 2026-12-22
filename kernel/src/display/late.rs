@@ -9,7 +9,7 @@ use super::{Scanout, ScreenKind};
 use crate::devices::Deadline;
 use alloc::boxed::Box;
 use alloc::string::String;
-use eggos_drivers::gpu::late_output::{LateEngine, LateOutput};
+use eggos_drivers::gpu::late_output::{FrameMemory, LateEngine, LateOutput};
 
 const SINK_ANSWER_MS: u64 = 100;
 const BYTES_PER_PIXEL: u32 = 4;
@@ -53,6 +53,17 @@ impl LateConnector {
     }
 
     fn frame_buffers(&mut self, bytes: u64) -> Option<[Buffer; 2]> {
+        match self.output.frame_memory(bytes) {
+            FrameMemory::Kernel => {}
+            FrameMemory::Full => return None,
+            FrameMemory::Own(frames) => {
+                return Some(frames.map(|frame| Buffer {
+                    address: frame.address,
+                    window: frame.window,
+                    cached: false,
+                }));
+            }
+        }
         if let Some((held, buffers)) = self.buffers
             && held >= bytes
         {
@@ -95,7 +106,8 @@ impl Connector for LateConnector {
         let timing = self
             .output
             .preferred_timing(&mut || deadline.keep_waiting(), &mut pause)?;
-        let stride = timing.width * BYTES_PER_PIXEL;
+        let stride = (timing.width * BYTES_PER_PIXEL)
+            .next_multiple_of(self.output.stride_alignment().max(BYTES_PER_PIXEL));
         let buffers = self.frame_buffers(u64::from(stride) * u64::from(timing.height))?;
         let mut deadline = template.again_after(self.output.light_ms());
         let engine = self

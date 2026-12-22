@@ -478,6 +478,36 @@ fn legacy_live(regs: &(impl RegisterIo + ?Sized), index: usize) -> bool {
     live != COLD && live & 1 << (SOUTH_TYPE_C_FIRST_BIT + index as u32) != 0
 }
 
+const NORTH_HOTPLUG_LIVE: usize = 0x4_4470;
+const NORTH_THUNDERBOLT_CONTROL: usize = 0x4_4030;
+const NORTH_ALTERNATE_CONTROL: usize = 0x4_4038;
+const NORTH_ALTERNATE_FIRST_BIT: u32 = 16;
+const HOTPLUG_ENABLE: u32 = 1 << 3;
+const HOTPLUG_CAUSES: u32 = 0x3333_3333;
+
+/// Has the display follow what is plugged into Type-C port `index`, for [`plugged`]; Meteor
+/// Lake's PICA always does.
+pub fn sense_plugs(regs: &(impl RegisterIo + ?Sized), flavour: Flavour, index: usize) {
+    if flavour == Flavour::Meteor {
+        return;
+    }
+    for control in [NORTH_THUNDERBOLT_CONTROL, NORTH_ALTERNATE_CONTROL] {
+        let value = regs.read32(control) & !HOTPLUG_CAUSES;
+        regs.write32(control, value | HOTPLUG_ENABLE << (4 * index));
+    }
+}
+
+/// Whether a screen is plugged into Type-C port `index`, connected or not: read without waking
+/// the port's PHY.
+pub fn plugged(regs: &(impl RegisterIo + ?Sized), flavour: Flavour, index: usize) -> bool {
+    let north = match flavour {
+        Flavour::Meteor => regs.read32(PICA_STATUS),
+        _ => regs.read32(NORTH_HOTPLUG_LIVE),
+    };
+    let screens = 1 << (NORTH_ALTERNATE_FIRST_BIT + index as u32) | 1 << index;
+    (north != COLD && north & screens != 0) || legacy_live(regs, index)
+}
+
 /// Whether what `connected` found on its port is still plugged in: the FIA's, the TCSS's or
 /// the PICA's live state for DisplayPort alternate mode and Thunderbolt, the south display's
 /// hot-plug status for a legacy connector.

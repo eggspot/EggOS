@@ -1127,6 +1127,35 @@ impl eggos_drivers::gpu::late_output::LateOutput for ModuleOutput {
     fn below_4_gib(&self) -> bool {
         self.port.below_4_gib
     }
+
+    fn stride_alignment(&self) -> u32 {
+        self.port.stride_alignment
+    }
+
+    fn frame_memory(&mut self, bytes: u64) -> eggos_drivers::gpu::late_output::FrameMemory {
+        use eggos_drivers::gpu::late_output::{FrameMemory, OwnFrame};
+        let mut places = [abi::FramePlace::default(); 2];
+        match (self.port.frames)(self.port.context, bytes, &mut places) {
+            abi::FRAMES_KERNEL => FrameMemory::Kernel,
+            abi::FRAMES_OWN => FrameMemory::Own(places.map(|place| OwnFrame {
+                address: place.address,
+                window: place.window,
+            })),
+            _ => FrameMemory::Full,
+        }
+    }
+}
+
+extern "C" fn probe_name_screen(
+    _context: usize,
+    name: *const [u8; abi::NAME_BYTES],
+    built_in: bool,
+) {
+    // SAFETY: the module passes null or a name field valid for the call.
+    let name = unsafe { name.as_ref() };
+    if let Some((name, kind)) = name.and_then(|name| screen_label(name, built_in)) {
+        crate::display::name_main_screen(name, kind);
+    }
 }
 
 extern "C" fn probe_register_connector(context: usize, port: *const abi::ConnectorPort) -> bool {
@@ -1902,6 +1931,7 @@ fn offer_with(
         bind_pin_interrupt: probe_bind_pin_interrupt,
         type_c_plug: probe_type_c_plug,
         register_connector: probe_register_connector,
+        name_screen: probe_name_screen,
     };
     let mut binding = Binding::Unbound;
     *PROBING.lock() = address;

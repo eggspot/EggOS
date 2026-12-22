@@ -14,7 +14,7 @@
 
 use super::adv7533::{self, Adv7533};
 use super::hdmi_sink;
-use super::late_output::{LateEngine, LateOutput};
+use super::late_output::{FULL_HD_60, LateEngine, LateOutput};
 use super::mipi_dsi::Step;
 use super::qualcomm_dsi::{self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks};
 use super::qualcomm_dsi_output::PanelLine;
@@ -102,20 +102,6 @@ impl<R: RegisterIo> Msm8996Hdmi<R> {
         Ok(scanout)
     }
 }
-
-const FULL_HD_60: crate::edid::Timing = crate::edid::Timing {
-    clock_khz: 148_500,
-    width: 1920,
-    height: 1080,
-    horizontal_blank: 280,
-    vertical_blank: 45,
-    horizontal_sync_offset: 88,
-    horizontal_sync_width: 44,
-    vertical_sync_offset: 4,
-    vertical_sync_width: 5,
-    horizontal_sync_positive: true,
-    vertical_sync_positive: true,
-};
 
 struct LateMdp5<R: RegisterIo> {
     mdp: Mdp5<Arc<R>>,
