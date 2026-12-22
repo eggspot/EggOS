@@ -1054,7 +1054,7 @@ fn save_placement(placement: &Placement) -> Result<(), Errno> {
 fn save_screens_setting(key: u32, index: usize) -> Result<(), Errno> {
     let (name, values) = screens_key(key);
     save_through_a_temporary_file(name, values[index.min(values.len() - 1)])?;
-    if key != crate::input_panes::OTHERS_KEY {
+    if key != eggos_settings::input_panes::OTHERS_KEY {
         return Ok(());
     }
     let mut file = [0u8; LARGEST + 1];
@@ -2266,7 +2266,7 @@ impl Application<CAPACITY> for Settings {
                 }
             }
             Some(Request::WifiJoin(join)) => {
-                let crate::settings_window::WifiJoin {
+                let eggos_settings::settings_window::WifiJoin {
                     name,
                     passphrase,
                     hidden,

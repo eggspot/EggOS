@@ -19,8 +19,9 @@ use super::hdmi_sink::{
     HD_60, HdmiSink, SCDC_ADDRESS, needs_scrambling, scdc_tmds_config, sink_behind, sink_takes,
     start_sink_scrambling, vic_timing,
 };
-use super::late_output::{FULL_HD_60, FrameMemory, LateEngine, LateOutput, OwnFrame};
+use super::late_output::{FULL_HD_60, FrameMemory, LateEngine, LateOutput, OwnFrame, RetryPause};
 use super::shared::Shared;
+use crate::display_port::{LANE_STATUS, link_holds};
 use crate::edid::{BLOCK_BYTES, Edid, Timing};
 use crate::io::RegisterIo;
 use alloc::boxed::Box;
@@ -336,6 +337,8 @@ pub struct PortOutput<R: RegisterIo, M> {
     firmware_pixel_hz: u32,
     plan: Option<Plan>,
     place: Option<Place>,
+    rate: u8,
+    retry: RetryPause,
 }
 
 /// The pipe a lit output shows its frames through.
@@ -479,15 +482,16 @@ impl<R: RegisterIo + Clone, M: Mailbox> PortOutput<R, M> {
         self.wait_for_clocks(place, clock)?;
         let transmitter = self.transmitter(place.stream, sink.lanes);
         let engine = &mut self.engine;
-        with_aux(&self.firmware, self.channel, clock, |aux| {
+        let rate = with_aux(&self.firmware, self.channel, clock, |aux| {
             let _ = aux.write_dpcd(SINK_POWER, &[SINK_AWAKE]);
             sink.rates_for(*timing).find(|&rate| {
                 amd_dp::train_dark(engine, aux, transmitter, rate, sink.lanes).is_ok()
             })
         })
         .flatten()
-        .map(amd_dp::rate_khz)
-        .ok_or("the link could not be trained")
+        .ok_or("the link could not be trained")?;
+        self.rate = rate;
+        Ok(amd_dp::rate_khz(rate))
     }
 
     fn start_tmds(
@@ -593,6 +597,28 @@ impl<R: RegisterIo + Clone, M: Mailbox> PortOutput<R, M> {
         Ok(())
     }
 
+    fn keep_trained(&mut self, place: Place, clock: &mut Clocked<'_>) {
+        let lanes = self.engine.lanes();
+        let holds = with_aux(&self.firmware, self.channel, clock, |aux| {
+            let mut status = [0u8; 3];
+            aux.read_dpcd(LANE_STATUS, &mut status).ok()?;
+            Some(link_holds(&status, lanes, false))
+        })
+        .flatten();
+        match holds {
+            Some(true) => self.retry = RetryPause::default(),
+            Some(false) if self.retry.is_over() => {
+                let transmitter = self.transmitter(place.stream, lanes);
+                let (engine, rate) = (&mut self.engine, self.rate);
+                let _ = with_aux(&self.firmware, self.channel, clock, |aux| {
+                    let _ = aux.write_dpcd(SINK_POWER, &[SINK_AWAKE]);
+                    amd_dp::retrain(engine, aux, transmitter, rate, lanes)
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn stop_link(&self, place: Place) {
         let mut polls = Polls(DARKEN_POLLS);
         let signal = self.engine.signal;
@@ -674,23 +700,44 @@ where
             pause,
         };
         if let Err(reason) = self.light_opened((plan, place), timing, frame, &mut clock) {
-            self.darken();
+            self.darken(&mut *clock.pause);
             return Err(reason);
         }
         Ok(Box::new(PipeFlips(self.engine.clone())))
     }
 
-    fn darken(&mut self) {
+    fn darken(&mut self, pause: &mut dyn FnMut(u32)) {
         if let Some(place) = self.place.take() {
             self.stop_link(place);
             let mut polls = Polls(DARKEN_POLLS);
             self.engine
                 .close_beside(place, self.wiring, &mut || polls.keep_waiting());
-            self.release_clocks(&mut |microseconds| polls.pause(microseconds));
+            self.release_clocks(pause);
         }
         if let Some(slot) = self.slot.take() {
             self.frames.give_back(slot);
         }
+        self.retry = RetryPause::default();
+    }
+
+    fn keep_link(
+        &mut self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        if let Some(place) = self
+            .place
+            .filter(|_| self.engine.signal == Signal::DisplayPort)
+        {
+            self.keep_trained(
+                place,
+                &mut Clocked {
+                    keep_waiting,
+                    pause,
+                },
+            );
+        }
+        false
     }
 
     fn light_ms(&self) -> u64 {
@@ -827,6 +874,8 @@ impl<R: RegisterIo + Clone, M: Mailbox> Board<'_, R, M> {
                 firmware_pixel_hz: self.firmware_pixel_hz,
                 plan: None,
                 place: None,
+                rate: 0,
+                retry: RetryPause::default(),
             };
             outputs.push((name, output));
         }

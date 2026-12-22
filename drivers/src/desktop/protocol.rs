@@ -57,7 +57,7 @@ pub const EVERY_DEVICE: u32 = u32::MAX;
 pub const MAX_SCREENS: usize = 8;
 
 /// The most bytes of `display.placement`'s value `SET_SCREEN_PLACEMENT` takes (#236).
-pub const PLACEMENT_BYTES: usize = 256;
+pub const PLACEMENT_BYTES: usize = 320;
 
 /// `GET_SCREEN_NAMES`' reply (#231): the count, then for each screen its id, its flags
 /// ([`screen_flags`]), its device's width and height and its name, NUL-padded.

@@ -501,6 +501,9 @@ impl<R: RegisterIo> DwHdmiQp<R> {
         let mut polls = 0;
         while polls < TRAINING_POLLS || *no_timeout {
             polls += 1;
+            if !keep_waiting() {
+                return Err(FrlError::TimedOut);
+            }
             pause(TRAINING_POLL_MICROSECONDS);
             let update = self.read_scdc(SCDC_UPDATE, &mut *keep_waiting)?;
             if update & SOURCE_TEST_UPDATE != 0 {
@@ -570,6 +573,9 @@ impl<R: RegisterIo> DwHdmiQp<R> {
         pause: &mut dyn FnMut(u32),
     ) -> Result<bool, FrlError> {
         for _ in 0..TRAINING_POLLS {
+            if !keep_waiting() {
+                return Err(FrlError::TimedOut);
+            }
             pause(TRAINING_POLL_MICROSECONDS);
             let update = self.read_scdc(SCDC_UPDATE, &mut *keep_waiting)?;
             if update & FLT_START != 0 {
@@ -662,7 +668,7 @@ mod tests {
                 requests.push(request);
                 true
             },
-            &mut || false,
+            &mut || true,
             &mut |_| {},
         );
         assert_eq!(trained, Ok(link));
@@ -673,6 +679,32 @@ mod tests {
         assert!(writes.contains(&(DDC_WRITE_DATA, 0x35)));
         assert!(writes.contains(&(PACKET_CONTROL, PACKETS_AFTER_TRAINING)));
         assert!(writes.contains(&(LINK, FRL | FRL_FOUR_LANES)));
+    }
+
+    #[test]
+    fn frl_training_ends_when_its_time_is_up() {
+        let regs = FakeRegs::default();
+        regs.script_reads(MAIN_1_STATUS, &[DONE; 64]);
+        let answers = [1, u32::from(NO_TIMEOUT), u32::from(FLT_READY)];
+        regs.script_reads(DDC_READ_DATA, &answers);
+        let hdmi = DwHdmiQp::new(regs);
+        let link = FrlLink {
+            lanes: 4,
+            gigabits: 10,
+        };
+        let mut looks = 3;
+        let trained = hdmi.train_frl(
+            link,
+            link,
+            0,
+            &mut |_, _, _| true,
+            &mut || {
+                looks -= 1;
+                looks > 0
+            },
+            &mut |_| {},
+        );
+        assert_eq!(trained, Err(FrlError::TimedOut));
     }
 
     #[test]

@@ -111,7 +111,8 @@ extern "C" fn release(at: usize) {
 }
 
 extern "C" fn dark(context: usize) {
-    output(context).output.darken();
+    let Output { host, output, .. } = output(context);
+    output.darken(&mut pausing(host));
 }
 
 extern "C" fn keep_link(context: usize) -> bool {

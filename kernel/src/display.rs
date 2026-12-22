@@ -37,6 +37,7 @@ pub use eggos_drivers::display::{Damage, Mode, Rect};
 use eggos_hal::Platform;
 use eggos_settings_file::placement::Placement;
 
+pub mod blank;
 pub mod boot_framebuffer;
 pub mod flipping;
 pub mod hot_plug;
@@ -219,6 +220,7 @@ pub struct Display {
     scanout: Box<dyn Scanout>,
     identity: Identity,
     main_place: Rect,
+    is_vacant: bool,
     others: Vec<Screen>,
     placement: Placement,
     mirrors: bool,
@@ -334,6 +336,7 @@ impl Display {
                 kind: ScreenKind::External,
             },
             main_place: mode.rect(),
+            is_vacant: false,
             others: Vec::new(),
             placement: Placement::AUTOMATIC,
             mirrors: false,
@@ -501,6 +504,7 @@ impl Display {
     }
 
     fn screens_changed(&mut self, deadline: &mut Deadline) -> bool {
+        let _ = self.settle(deadline);
         if self.pointer.is_some() && self.scanout.draws_pointer() {
             let _ = self.scanout.hide_pointer(deadline);
         }
@@ -515,15 +519,17 @@ impl Display {
     }
 
     /// Adds the screen `scanout` shows, named `name` (#231): beside the main one or showing its
-    /// picture, as the settings say; the number it is known by, or `None` without memory for
-    /// the desktop's new size.
+    /// picture, as the settings say; the number it is known by.
+    ///
+    /// # Errors
+    /// The scanout again, without memory for the desktop's new size.
     pub fn add_screen(
         &mut self,
         name: &str,
         kind: ScreenKind,
         scanout: Box<dyn Scanout>,
         deadline: &mut Deadline,
-    ) -> Option<u16> {
+    ) -> Result<u16, Box<dyn Scanout>> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let identity = Identity {
@@ -531,36 +537,68 @@ impl Display {
             name: alloc::string::String::from(name),
             kind,
         };
-        self.others.push(Screen::new(identity, scanout));
-        if !self.screens_changed(deadline) {
-            self.others.pop();
-            self.screens_changed(deadline);
-            return None;
+        if self.is_vacant {
+            let blank = core::mem::replace(&mut self.scanout, scanout);
+            self.is_vacant = false;
+            if !self.screens_changed(deadline) {
+                self.is_vacant = true;
+                let refused = core::mem::replace(&mut self.scanout, blank);
+                self.screens_changed(deadline);
+                return Err(refused);
+            }
+            self.identity = identity;
+            self.damage.add(self.mode().rect());
+            return Ok(id);
         }
-        Some(id)
+        self.others.push(Screen::new(identity, scanout));
+        if self.screens_changed(deadline) {
+            return Ok(id);
+        }
+        let refused = self.take_out(id);
+        self.screens_changed(deadline);
+        refused.map_or(Ok(id), Err)
     }
 
     /// Takes screen `id` away, its connector's sink gone (#231): the scanout that showed it,
     /// for its driver to turn off. When it was the main screen, another becomes the main one;
-    /// the last screen stays.
+    /// after the last, the desktop keeps its size in memory until a screen comes. `None` when
+    /// there is no such screen, or no memory for that.
     pub fn remove_screen(&mut self, id: u16, deadline: &mut Deadline) -> Option<Box<dyn Scanout>> {
-        let removed = if self.identity.id == id {
-            if self.others.is_empty() {
-                return None;
-            }
-            let next = self.others.remove(0);
-            self.identity = next.identity;
-            self.rotation = Rotation::Upright;
-            core::mem::replace(&mut self.scanout, next.scanout)
-        } else {
+        let _ = self.settle(deadline);
+        let removed = self.take_out(id)?;
+        self.screens_changed(deadline);
+        Some(removed)
+    }
+
+    fn take_out(&mut self, id: u16) -> Option<Box<dyn Scanout>> {
+        if !self.has_screen(id) {
+            return None;
+        }
+        if self.identity.id != id {
             let index = self
                 .others
                 .iter()
                 .position(|screen| screen.identity.id == id)?;
-            self.others.remove(index).scanout
-        };
-        self.screens_changed(deadline);
-        Some(removed)
+            return Some(self.others.remove(index).scanout);
+        }
+        self.pointer = None;
+        if self.others.is_empty() {
+            let blank = blank::Blank::new(self.scanout.mode())?;
+            self.is_vacant = true;
+            return Some(core::mem::replace(&mut self.scanout, Box::new(blank)));
+        }
+        let next = self.others.remove(0);
+        self.identity = next.identity;
+        self.rotation = Rotation::Upright;
+        Some(core::mem::replace(&mut self.scanout, next.scanout))
+    }
+
+    /// Whether screen `id` is one of the screens.
+    pub fn has_screen(&self, id: u16) -> bool {
+        !self.is_vacant
+            && core::iter::once(&self.identity)
+                .chain(self.others.iter().map(|screen| &screen.identity))
+                .any(|identity| identity.id == id)
     }
 
     /// Names the main screen and says what it is: what its driver knows of the scanout it
@@ -587,8 +625,11 @@ impl Display {
         false
     }
 
-    /// The screens, the main one first.
+    /// The screens, the main one first; none while the desktop waits for one.
     pub fn screens(&self) -> Vec<ScreenInfo> {
+        if self.is_vacant {
+            return Vec::new();
+        }
         let main = ScreenInfo {
             id: self.identity.id,
             name: self.identity.name.clone(),
@@ -626,12 +667,17 @@ impl Display {
         }
         let mode = self.mode();
         let pixels = mode.width as usize * mode.height as usize;
-        let mut logical = Vec::new();
-        if logical.try_reserve_exact(pixels).is_err() {
-            return false;
+        let is_too_small = self.logical.capacity() < pixels;
+        if is_too_small || self.logical.capacity() / 2 > pixels {
+            let mut fitting = Vec::new();
+            match fitting.try_reserve_exact(pixels) {
+                Ok(()) => self.logical = fitting,
+                Err(_) if is_too_small => return false,
+                Err(_) => {}
+            }
         }
-        logical.resize(pixels, 0);
-        self.logical = logical;
+        self.logical.clear();
+        self.logical.resize(pixels, 0);
         self.boot = None;
         self.damage.add(mode.rect());
         true
@@ -1097,6 +1143,7 @@ pub fn hand_over<S: Scanout + 'static>(scanout: S) {
         new[..shared].copy_from_slice(&old[..shared]);
     }
     current.scanout = scanout;
+    current.is_vacant = false;
     current.in_flight = Damage::new();
     current.posted = false;
     if !current.others.is_empty() {
@@ -1115,7 +1162,7 @@ fn chosen_placement() -> Placement {
 /// Gives the screens the places, scales and rotations `placement` says (`display.placement`,
 /// #236), those plugged in later too; an error without memory for the desktop's new size.
 pub fn set_placement<P: Platform>(placement: Placement) -> Result<(), &'static str> {
-    *PLACEMENT.lock() = placement;
+    let previous = core::mem::replace(&mut *PLACEMENT.lock(), placement);
     let mut display = DISPLAY.lock();
     let Some(display) = display.as_mut() else {
         return Ok(());
@@ -1123,7 +1170,10 @@ pub fn set_placement<P: Platform>(placement: Placement) -> Result<(), &'static s
     let mut deadline = Deadline::after::<P>(FLUSH_TIMEOUT_MS);
     match display.set_placement(placement, &mut deadline) {
         true => Ok(()),
-        false => Err("no memory for the screens' new size"),
+        false => {
+            *PLACEMENT.lock() = previous;
+            Err("no memory for the screens' new size")
+        }
     }
 }
 
@@ -1185,10 +1235,10 @@ pub fn set_screens_setting<P: Platform>(
     if !valid {
         return Err("no such value");
     }
-    setting.store(value as u8, core::sync::atomic::Ordering::Relaxed);
+    let previous = setting.swap(value as u8, core::sync::atomic::Ordering::Relaxed);
+    let placed = chosen_placement();
     if key == OTHERS_KEY {
-        let mut kept = PLACEMENT.lock();
-        *kept = kept.without_places();
+        *PLACEMENT.lock() = placed.without_places();
     }
     let mut display = DISPLAY.lock();
     let Some(display) = display.as_mut() else {
@@ -1200,18 +1250,25 @@ pub fn set_screens_setting<P: Platform>(
     }
     let mut deadline = Deadline::after::<P>(FLUSH_TIMEOUT_MS);
     if !display.rearrange(&mut deadline) {
+        setting.store(previous, core::sync::atomic::Ordering::Relaxed);
+        *PLACEMENT.lock() = placed;
+        display.placement = placed;
+        display.rearrange(&mut deadline);
         return Err("no memory for the screens' new size");
     }
     Ok(((display.mode(), display.main_place()) != before).then(|| display.mode()))
 }
 
 /// Adds the screen `scanout` shows (#231, [`Display::add_screen`]); installs it as the display
-/// when there is none. Its number, `None` when it could not be added.
+/// when there is none. Its number.
+///
+/// # Errors
+/// The scanout again, when it could not be added.
 pub fn add_screen<P: Platform>(
     name: &str,
     kind: ScreenKind,
     scanout: Box<dyn Scanout>,
-) -> Option<u16> {
+) -> Result<u16, Box<dyn Scanout>> {
     let placement = chosen_placement();
     let mut display = DISPLAY.lock();
     let Some(current) = display.as_mut() else {
@@ -1219,7 +1276,7 @@ pub fn add_screen<P: Platform>(
         first.placement = placement;
         first.name_main_screen(name, kind);
         *display = Some(Box::new(first));
-        return Some(0);
+        return Ok(0);
     };
     let mut deadline = Deadline::after::<P>(FLUSH_TIMEOUT_MS);
     current.add_screen(name, kind, scanout, &mut deadline)
@@ -1231,6 +1288,14 @@ pub fn remove_screen<P: Platform>(id: u16) -> Option<Box<dyn Scanout>> {
     let mut display = DISPLAY.lock();
     let mut deadline = Deadline::after::<P>(FLUSH_TIMEOUT_MS);
     display.as_mut()?.remove_screen(id, &mut deadline)
+}
+
+/// Whether screen `id` is one of the desktop's.
+pub fn has_screen(id: u16) -> bool {
+    DISPLAY
+        .lock()
+        .as_ref()
+        .is_some_and(|display| display.has_screen(id))
 }
 
 /// Names the main screen ([`Display::name_main_screen`]).

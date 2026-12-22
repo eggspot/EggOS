@@ -62,6 +62,31 @@ pub trait LitLink: Send {
     }
 }
 
+/// How often a lost link is tried again: at once, then after every tenth look, so a screen
+/// switched off by its button costs little.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RetryPause {
+    looks: u8,
+}
+
+impl RetryPause {
+    const LOOKS: u8 = 9;
+
+    /// Whether to try now; counts the look.
+    pub fn is_over(&mut self) -> bool {
+        match self.looks.checked_sub(1) {
+            Some(left) => {
+                self.looks = left;
+                false
+            }
+            None => {
+                self.looks = Self::LOOKS;
+                true
+            }
+        }
+    }
+}
+
 /// An output with a pipe of its own that can be lit and turned off while the machine runs.
 /// `keep_waiting` says whether to go on polling, `pause` waits the microseconds it is given.
 pub trait LateOutput: Send {
@@ -82,7 +107,7 @@ pub trait LateOutput: Send {
         pause: &mut dyn FnMut(u32),
     ) -> Result<Box<dyn LateEngine>, &'static str>;
     /// Turns the pipe off, its engine gone.
-    fn darken(&mut self);
+    fn darken(&mut self, pause: &mut dyn FnMut(u32));
     /// Looks after the lit output's link as [`LitLink::keep`] does.
     fn keep_link(
         &mut self,
@@ -111,5 +136,18 @@ pub trait LateOutput: Send {
     /// Where two frames of `bytes` each are, for the screen about to be lit.
     fn frame_memory(&mut self, _bytes: u64) -> FrameMemory {
         FrameMemory::Kernel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn a_lost_link_is_tried_at_once_and_then_every_tenth_look() {
+        let mut pause = RetryPause::default();
+        let tries: Vec<usize> = (0..21).filter(|_| pause.is_over()).collect();
+        assert_eq!(tries, [0, 10, 20]);
     }
 }

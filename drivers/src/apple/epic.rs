@@ -266,6 +266,7 @@ pub struct Endpoint {
     sequence: u16,
     command_input: Option<SharedBuffer>,
     command_output: Option<SharedBuffer>,
+    has_spoken: bool,
 }
 
 impl Endpoint {
@@ -280,6 +281,7 @@ impl Endpoint {
             sequence: 0,
             command_input: None,
             command_output: None,
+            has_spoken: false,
         }
     }
 
@@ -364,6 +366,12 @@ impl Endpoint {
         Ok(read)
     }
 
+    /// Whether the service sent something by itself while [`Self::command`] waited for a reply,
+    /// since the last call.
+    pub fn take_spoken(&mut self) -> bool {
+        core::mem::take(&mut self.has_spoken)
+    }
+
     /// Writes an entry and tells the coprocessor the new write pointer.
     pub fn transmit(
         &mut self,
@@ -439,6 +447,7 @@ impl Endpoint {
                 continue;
             };
             if category != CATEGORY_REPLY || replied != subtype {
+                self.has_spoken |= category != CATEGORY_REPLY && category != CATEGORY_COMMAND;
                 continue;
             }
             let field = |at: usize| -> Option<u32> {
@@ -591,6 +600,36 @@ mod tests {
             link.sent,
             vec![INIT << 48, GET_BUFFER_ACK << 48 | 0x1_0000, START << 48]
         );
+    }
+
+    #[test]
+    fn what_the_service_says_while_a_command_waits_is_remembered() {
+        let ring_bytes = 0x400 - RING_HEADER_BYTES;
+        let buffer = host_buffer(0x1000);
+        buffer.write_u32(RING_SIZE_AT, ring_bytes as u32);
+        let receive = Ring::new(buffer, 0, 0x400).unwrap();
+        let outgoing = host_buffer(0x1000);
+        outgoing.write_u32(RING_SIZE_AT, ring_bytes as u32);
+        let mut endpoint = Endpoint::new(0x23);
+        endpoint.receive = Some(receive);
+        endpoint.transmit = Some(Ring::new(outgoing, 0, 0x400).unwrap());
+        endpoint.command_input = Some(host_buffer(0x1000));
+        endpoint.command_output = Some(host_buffer(0x1000));
+        let mut speaker = Endpoint::new(0x23);
+        let mut said = speaker.headers(CATEGORY_REPORT, 0x99, 0);
+        said.extend_from_slice(&[0; 4]);
+        receive.write_entry(2, entry_kind::NOTIFY, &said).unwrap();
+        let mut reply = speaker.headers(CATEGORY_REPLY, 0xc0, COMMAND_BYTES);
+        reply.extend_from_slice(&[0; COMMAND_BYTES]);
+        receive.write_entry(2, entry_kind::REPLY, &reply).unwrap();
+        let mut link = FakeLink {
+            inbox: VecDeque::new(),
+            sent: Vec::new(),
+            buffer,
+        };
+        endpoint.command(&mut link, 2, 0xc0, &[]).unwrap();
+        assert!(endpoint.take_spoken());
+        assert!(!endpoint.take_spoken());
     }
 
     #[test]

@@ -14,8 +14,10 @@
 //! the back porch, and a control path that drives the interface. On DPU 5 and later the control
 //! path is made active on the interface (and, from DPU 7, on the pipe it fetches) and the flush
 //! covers the interface and the DisplayPort peripheral; DPU 4 names its one interface in
-//! `CTL_TOP` and flushes it by the interface's own bit. A second route (DMA pipe 1, mixer 1,
-//! control path 1) drives a second screen.
+//! `CTL_TOP` and flushes it by the interface's own bit. A screen wider than one mixer reaches is
+//! split down the middle over two pipes and mixers, which the 3D merge joins row by row for the
+//! interface. Which pipes, mixers and control path a screen takes is a route
+//! ([`super::qualcomm_dpu_routes`]).
 //!
 //! A DSI panel in command mode (#232) holds its own frame: the interface's timing generator
 //! stays off, `CTL_TOP` selects command mode, a tear check on the route's ping-pong (DPU 4 to
@@ -88,6 +90,12 @@ const BASE_STAGE: u32 = 1;
 const CONTROL_TOP: usize = 0x14;
 const DEFAULT_GROUP: u32 = 0xf << 28;
 const MERGE_ACTIVE: usize = 0xe4;
+const MERGE_FLUSH: usize = 0x100;
+const FLUSH_MERGE: u32 = 1 << 23;
+const MERGE_MUX: usize = 0x0;
+const MERGE_MODE: usize = 0x4;
+const MERGE_ROWS: u32 = 1 << 1 | 1 << 0;
+const MERGE_ROWS_IN_TOP: u32 = 1 << 20 | 1 << 19;
 const INTERFACE_ACTIVE: usize = 0xf4;
 const FETCH_ACTIVE: usize = 0xfc;
 const INTERFACE_MASTER: usize = 0x134;
@@ -179,6 +187,14 @@ impl Generation {
         match self {
             Self::Four | Self::Early => 0x70000 + index * 0x800,
             Self::Later => 0x69000 + index * 0x1000,
+        }
+    }
+
+    fn merge(self, index: usize) -> Option<usize> {
+        match self {
+            Self::Four => None,
+            Self::Early => Some(0x83000 + index * 0x100),
+            Self::Later => Some(0x4e000 + index * 0x1000),
         }
     }
 
@@ -295,6 +311,15 @@ pub struct Scanout {
     /// Whether the picture is split across two pipes, mixers and interfaces for a panel bonded
     /// to two DSI hosts (#232): the right half on the next pipe and mixer.
     pub bonded: bool,
+    /// Whether the picture is split the same way for one interface, whose two halves the 3D
+    /// merge joins.
+    pub merged: bool,
+}
+
+impl Scanout {
+    fn is_split(&self) -> bool {
+        self.bonded || self.merged
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -341,15 +366,7 @@ pub const FIRST_ROUTE: Scanout = Scanout {
     control_path: 0,
     command_mode: false,
     bonded: false,
-};
-
-/// The route for a second screen beside the first: DMA pipe 1, layer mixer 1, control path 1.
-pub const SECOND_ROUTE: Scanout = Scanout {
-    pipe: Pipe::Dma(1),
-    mixer: 1,
-    control_path: 1,
-    command_mode: false,
-    bonded: false,
+    merged: false,
 };
 
 /// How a DSI interface is lit beyond video mode (#232): in command mode, and with the DSC
@@ -386,16 +403,6 @@ impl DscLayout {
         }
     }
 }
-
-/// The route for a second screen beside a panel bonded to two DSI hosts, which takes the
-/// first two pipes and mixers (#232): DMA pipe 2, layer mixer 2, control path 1.
-pub const THIRD_ROUTE: Scanout = Scanout {
-    pipe: Pipe::Dma(2),
-    mixer: 2,
-    control_path: 1,
-    command_mode: false,
-    bonded: false,
-};
 
 /// What the firmware left a pipe showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,40 +463,86 @@ impl<R: RegisterIo> Dpu<R> {
         ))
     }
 
-    /// The first pipe with a 32-bit frame that a control path stages on a layer mixer.
-    pub fn lit_pipe(&self) -> Option<LitPipe> {
-        (0..CONTROL_PATHS).find_map(|control_path| {
-            let control = self.generation.control_path(control_path);
-            (0..MIXERS).find_map(|mixer| {
-                PIPES.iter().find_map(|&pipe| {
-                    if !self.staged(control, mixer, pipe) {
-                        return None;
-                    }
-                    let (address, width, height, stride) = self.lit(pipe)?;
-                    Some(LitPipe {
-                        scanout: Scanout {
-                            pipe,
-                            mixer,
-                            control_path,
-                            command_mode: self.regs.read32(control + CONTROL_TOP)
-                                & COMMAND_MODE_SELECT
-                                != 0,
-                            bonded: false,
-                        },
-                        address,
-                        width,
-                        height,
-                        stride,
-                    })
-                })
+    fn lit_on(&self, control_path: usize, mixer: usize, pipe: Pipe) -> Option<LitPipe> {
+        let control = self.generation.control_path(control_path);
+        if !self.staged(control, mixer, pipe) {
+            return None;
+        }
+        let (address, width, height, stride) = self.lit(pipe)?;
+        let top = self.regs.read32(control + CONTROL_TOP);
+        Some(LitPipe {
+            scanout: Scanout {
+                pipe,
+                mixer,
+                control_path,
+                command_mode: top & COMMAND_MODE_SELECT != 0,
+                bonded: false,
+                merged: false,
+            },
+            address,
+            width,
+            height,
+            stride,
+        })
+    }
+
+    /// The pipes with a 32-bit frame that a control path stages on a layer mixer.
+    pub fn lit_pipes(&self) -> impl Iterator<Item = LitPipe> {
+        (0..CONTROL_PATHS).flat_map(move |control_path| {
+            (0..MIXERS).flat_map(move |mixer| {
+                PIPES
+                    .iter()
+                    .filter_map(move |&pipe| self.lit_on(control_path, mixer, pipe))
             })
         })
+    }
+
+    /// The first of [`Self::lit_pipes`].
+    pub fn lit_pipe(&self) -> Option<LitPipe> {
+        self.lit_pipes().next()
+    }
+
+    /// The interface the control path of `scanout` drives, the first when it drives two.
+    pub fn interface_of(&self, scanout: Scanout) -> Option<usize> {
+        let control = self.generation.control_path(scanout.control_path);
+        match self.generation {
+            Generation::Four => {
+                let top = self.regs.read32(control + CONTROL_TOP);
+                (top >> INTERFACE_SELECT_SHIFT & 0xf)
+                    .checked_sub(1)
+                    .map(|interface| interface as usize)
+            }
+            Generation::Early | Generation::Later => {
+                let active = self.regs.read32(control + INTERFACE_ACTIVE);
+                (active != 0).then(|| active.trailing_zeros() as usize)
+            }
+        }
+    }
+
+    /// Stops the timing of `output` at the end of its frame.
+    pub fn stop_interface(&self, output: Output) {
+        let base = self.generation.interface(output.interface());
+        self.regs.write32(base + TIMING_ENGINE, 0);
+    }
+
+    /// Takes the two mixers of `scanout` apart again, its interface stopped.
+    pub fn unmerge(&self, scanout: Scanout) {
+        if scanout.merged {
+            self.set_merge(scanout.mixer, 0);
+        }
+    }
+
+    fn set_merge(&self, mixer: usize, mode: u32) {
+        if let Some(merge) = self.generation.merge(mixer / 2) {
+            self.regs.write32(merge + MERGE_MODE, mode);
+            self.regs.write32(merge + MERGE_MUX, mode);
+        }
     }
 
     fn flush(&self, scanout: Scanout) -> (usize, u32) {
         let control = self.generation.control_path(scanout.control_path);
         let mut bits = scanout.pipe.flush_bit() | mixer_flush_bit(scanout.mixer) | FLUSH_CONTROL;
-        if scanout.bonded {
+        if scanout.is_split() {
             bits |= scanout.pipe.partner().flush_bit() | mixer_flush_bit(scanout.mixer + 1);
         }
         (control + CONTROL_FLUSH, bits)
@@ -499,7 +552,7 @@ impl<R: RegisterIo> Dpu<R> {
     pub fn flip(&self, scanout: Scanout, address: u64) {
         self.regs
             .write32(scanout.pipe.base() + SOURCE_ADDRESS, address as u32);
-        if scanout.bonded {
+        if scanout.is_split() {
             let partner = scanout.pipe.partner().base();
             self.regs.write32(partner + SOURCE_ADDRESS, address as u32);
         }
@@ -977,9 +1030,14 @@ impl<R: RegisterIo> Dpu<R> {
         let interface = output.interface();
         let display_port = matches!(output, Output::DisplayPort(_));
         let bonded = lighting.bonded && self.generation != Generation::Four && !display_port;
-        let link_timing = match bonded {
+        let merged = route.merged && !bonded;
+        let link_timing = match bonded || merged {
             true => halved(timing),
             false => *timing,
+        };
+        let interface_timing = match merged {
+            true => *timing,
+            false => link_timing,
         };
         let first = Link {
             pipe: route.pipe,
@@ -994,9 +1052,13 @@ impl<R: RegisterIo> Dpu<R> {
             x: link_timing.width,
         };
         let pair = [first, second];
-        let links = match bonded {
+        let links = match bonded || merged {
             true => &pair[..],
             false => &pair[..1],
+        };
+        let timed_links = match merged {
+            true => &pair[..1],
+            false => links,
         };
         let control = self.generation.control_path(route.control_path);
         for link in links {
@@ -1005,9 +1067,10 @@ impl<R: RegisterIo> Dpu<R> {
         let scanout = Scanout {
             command_mode: lighting.command_mode,
             bonded,
+            merged,
             ..route
         };
-        let interfaces = links
+        let interfaces = timed_links
             .iter()
             .fold(0u32, |bits, link| bits | (1 << link.interface));
         let (flush, mut bits) = self.flush(scanout);
@@ -1016,6 +1079,9 @@ impl<R: RegisterIo> Dpu<R> {
                 let mut selected = (interface as u32 + 1) << INTERFACE_SELECT_SHIFT;
                 if lighting.command_mode {
                     selected |= COMMAND_MODE_SELECT;
+                }
+                if merged {
+                    selected |= MERGE_ROWS_IN_TOP;
                 }
                 self.regs.write32(control + CONTROL_TOP, selected);
                 bits |= 1 << (31 - interface.min(3));
@@ -1039,7 +1105,13 @@ impl<R: RegisterIo> Dpu<R> {
                     self.regs.write32(control + DSC_FLUSH, encoders);
                 }
                 self.regs.write32(control + INTERFACE_ACTIVE, interfaces);
-                self.regs.write32(control + MERGE_ACTIVE, 0);
+                let merges = u32::from(merged) << (route.mixer / 2);
+                self.regs.write32(control + MERGE_ACTIVE, merges);
+                if merged {
+                    self.set_merge(route.mixer, MERGE_ROWS);
+                    self.regs.write32(control + MERGE_FLUSH, merges);
+                    bits |= FLUSH_MERGE;
+                }
                 if bonded && lighting.command_mode {
                     self.regs
                         .write32(control + INTERFACE_MASTER, 1 << interface);
@@ -1056,8 +1128,8 @@ impl<R: RegisterIo> Dpu<R> {
                 }
             }
         }
-        for link in links {
-            self.time_link(link, display_port, &link_timing, &lighting);
+        for link in timed_links {
+            self.time_link(link, display_port, &interface_timing, &lighting);
         }
         if self.generation != Generation::Four {
             self.regs.write32(control + INTERFACE_FLUSH, interfaces);
@@ -1069,7 +1141,7 @@ impl<R: RegisterIo> Dpu<R> {
         if lighting.command_mode {
             self.regs.write32(control + CONTROL_START, 1);
         } else {
-            for link in links {
+            for link in timed_links {
                 let base = self.generation.interface(link.interface);
                 self.regs.write32(base + TIMING_ENGINE, 1);
             }
@@ -1107,6 +1179,7 @@ mod tests {
                     control_path: 1,
                     command_mode: false,
                     bonded: false,
+                    merged: false,
                 },
                 address: 0xe000_0000,
                 width: 2880,
@@ -1179,6 +1252,53 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_picture_s_halves_are_merged_for_one_interface() {
+        let dpu = Dpu::new(FakeRegs::default(), Generation::Later);
+        let route = Scanout {
+            pipe: Pipe::Dma(2),
+            mixer: 2,
+            control_path: 1,
+            merged: true,
+            ..FIRST_ROUTE
+        };
+        let frame = (0x9000_0000, 11520);
+        let scanout = dpu.set_mode(route, Output::DisplayPort(4), &edp_timing(), frame);
+        assert!(scanout.merged);
+        let writes = dpu.regs.writes();
+        let (control, interface) = (0x16000, 0x34000 + 4 * 0x1000);
+        for mixer in [0x46000, 0x47000] {
+            assert!(writes.contains(&(mixer + MIXER_OUTPUT_SIZE, 1800 << 16 | 1440)));
+        }
+        assert!(writes.contains(&(0x28000 + SOURCE_POSITION, 0)));
+        assert!(writes.contains(&(0x2a000 + SOURCE_POSITION, 1440)));
+        assert!(writes.contains(&(0x4f000 + MERGE_MODE, MERGE_ROWS)));
+        assert!(writes.contains(&(control + MERGE_ACTIVE, 1 << 1)));
+        assert!(writes.contains(&(control + MERGE_FLUSH, 1 << 1)));
+        assert!(writes.contains(&(control + INTERFACE_ACTIVE, 1 << 4)));
+        assert!(writes.contains(&(interface + HSYNC_CONTROL, 3040 << 16 | 32)));
+        assert_eq!(writes.last(), Some(&(interface + TIMING_ENGINE, 1)));
+        dpu.flip(scanout, 0xa000_0000);
+        let flipped = dpu.regs.writes();
+        for pipe in [0x28000, 0x2a000] {
+            assert!(flipped.contains(&(pipe + SOURCE_ADDRESS, 0xa000_0000)));
+        }
+        dpu.stop_interface(Output::DisplayPort(4));
+        dpu.unmerge(scanout);
+        assert_eq!(dpu.regs.writes().last(), Some(&(0x4f000 + MERGE_MUX, 0)));
+    }
+
+    #[test]
+    fn the_interface_a_firmware_screen_is_on_is_read_back() {
+        let dpu = Dpu::new(FakeRegs::default(), Generation::Later);
+        assert_eq!(dpu.interface_of(FIRST_ROUTE), None);
+        dpu.regs.script_reads(0x15000 + INTERFACE_ACTIVE, &[1 << 6]);
+        assert_eq!(dpu.interface_of(FIRST_ROUTE), Some(6));
+        let four = Dpu::new(FakeRegs::default(), Generation::Four);
+        four.regs.script_reads(0x1000 + CONTROL_TOP, &[1 << 4]);
+        assert_eq!(four.interface_of(FIRST_ROUTE), Some(0));
+    }
+
+    #[test]
     fn an_sdm845_names_its_display_port_interface_in_ctl_top_and_flushes_it_by_bit_31() {
         let dpu = Dpu::new(FakeRegs::default(), Generation::Four);
         dpu.set_mode(
@@ -1206,8 +1326,14 @@ mod tests {
     #[test]
     fn a_second_screen_takes_dma_1_mixer_1_and_control_path_1() {
         let dpu = Dpu::new(FakeRegs::default(), Generation::Early);
+        let route = Scanout {
+            pipe: Pipe::Dma(1),
+            mixer: 1,
+            control_path: 1,
+            ..FIRST_ROUTE
+        };
         dpu.set_mode(
-            SECOND_ROUTE,
+            route,
             Output::DisplayPort(0),
             &edp_timing(),
             (0x9000_0000, 11520),

@@ -8,7 +8,7 @@
 //! [`NetworkPort`].
 
 /// The interface's version; a module of another is refused.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// The symbol of a module's entry, an [`Entry`].
 pub const ENTRY: &[u8] = b"eggos_module_entry";
 /// The bytes of a name: a module's or a driver's, UTF-8, zero-padded.
@@ -90,7 +90,23 @@ pub struct Host {
     /// Gives back DMA memory [`Self::dma_allocate`] gave, by the block's physical address,
     /// once no device reaches it; false when the host gave no such block.
     pub dma_release: extern "C" fn(physical: u64) -> bool,
+    /// The plug a USB-C port manager reported on the port whose DisplayPort PHY's registers
+    /// start at `phy_start`, into `plug`; false when none reported one (#235).
+    pub type_c_plug: extern "C" fn(phy_start: u64, plug: *mut TypeCPlugState) -> bool,
+    /// Whether it reported a screen on that port: [`SCREEN_PLUGGED`], [`SCREEN_UNPLUGGED`], or
+    /// [`SCREEN_UNREPORTED`] before the port's first report.
+    pub display_port_hot_plug: extern "C" fn(phy_start: u64) -> u32,
+    /// Calls `work` with `context` while no other driver changes the registers USB3 and
+    /// DisplayPort share on a combined PHY; `work` only accesses registers.
+    pub with_type_c_phys: extern "C" fn(work: extern "C" fn(context: usize), context: usize),
 }
+
+/// No screen is plugged into a USB-C port.
+pub const SCREEN_UNPLUGGED: u32 = 0;
+/// A screen is plugged into a USB-C port.
+pub const SCREEN_PLUGGED: u32 = 1;
+/// Nothing was reported about a USB-C port yet.
+pub const SCREEN_UNREPORTED: u32 = 2;
 
 /// A file's bytes the host read.
 #[repr(C)]
@@ -211,10 +227,6 @@ pub struct ProbeCalls {
     /// Arms the GPIO pin the ACPI device interrupts through to raise the host event `event`
     /// and wake the input thread; false when no GPIO controller serves the pin.
     pub bind_pin_interrupt: extern "C" fn(context: usize, event: usize) -> bool,
-    /// The plug a USB-C port manager reported on the port whose DisplayPort PHY's registers
-    /// start at `phy_start`, into `plug`; false when none reported one (#235).
-    pub type_c_plug:
-        extern "C" fn(context: usize, phy_start: u64, plug: *mut TypeCPlugState) -> bool,
     /// Registers an output `port` lights when a screen is plugged in, beside the first screen
     /// (#236); false once the machine has booted.
     pub register_connector: extern "C" fn(context: usize, port: *const ConnectorPort) -> bool,
@@ -563,6 +575,7 @@ pub enum Jack {
     LineOut = 0,
     Speaker = 1,
     Headphone = 2,
+    Hdmi = 3,
 }
 
 /// A sound output a module drives; `context` goes back with each call.

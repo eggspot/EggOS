@@ -442,6 +442,15 @@ impl Keyboard {
         self.held.iter().any(|&word| word != 0)
     }
 
+    /// The codes of the keys held.
+    pub fn held_keys(&self) -> impl Iterator<Item = u16> + '_ {
+        self.held.iter().enumerate().flat_map(|(index, &word)| {
+            (0..u64::BITS)
+                .filter(move |bit| word >> bit & 1 != 0)
+                .map(move |bit| (index as u32 * u64::BITS + bit) as u16)
+        })
+    }
+
     /// The modifiers held and Caps Lock.
     pub const fn modifiers(&self) -> Modifiers {
         self.modifiers

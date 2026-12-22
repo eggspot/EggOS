@@ -3,7 +3,7 @@
 //! two framebuffers of the kernel's own, and a scanout a second driver lit at boot, added to the
 //! desktop with the first poll.
 
-use super::flipping::{Buffer, FlipEngine, flipping_scanout, late_buffers};
+use super::flipping::{Buffer, FlipEngine, LateFrames, flipping_scanout};
 use super::hot_plug::{Connector, LinkKeeper};
 use super::{Scanout, ScreenKind};
 use crate::devices::Deadline;
@@ -33,7 +33,7 @@ pub struct LateConnector {
     kind: ScreenKind,
     output: Box<dyn LateOutput>,
     template: Deadline,
-    buffers: Option<(u64, [Buffer; 2])>,
+    frames: LateFrames,
 }
 
 impl LateConnector {
@@ -49,7 +49,7 @@ impl LateConnector {
             kind,
             output,
             template,
-            buffers: None,
+            frames: LateFrames::default(),
         }
     }
 
@@ -65,14 +65,7 @@ impl LateConnector {
                 }));
             }
         }
-        if let Some((held, buffers)) = self.buffers
-            && held >= bytes
-        {
-            return Some(buffers);
-        }
-        let buffers = late_buffers(bytes, self.output.below_4_gib())?;
-        self.buffers = Some((bytes, buffers));
-        Some(buffers)
+        self.frames.of(bytes, self.output.below_4_gib())
     }
 
     fn mode_with_room(&mut self) -> Option<(Timing, u32, [Buffer; 2])> {
@@ -145,26 +138,27 @@ impl Connector for LateConnector {
         let mut pause = |microseconds| pause_on(&template, microseconds);
         let (timing, stride, buffers) = self.mode_with_room()?;
         let mut deadline = template.again_after(self.output.light_ms());
-        let engine = self
-            .output
-            .light(
-                &timing,
-                (buffers[0].address, stride),
-                &mut || deadline.keep_waiting(),
-                &mut pause,
-            )
-            .ok()?;
+        let engine = self.output.light(
+            &timing,
+            (buffers[0].address, stride),
+            &mut || deadline.keep_waiting(),
+            &mut pause,
+        );
         let size = (timing.width, timing.height, stride);
-        let scanout = flipping_scanout(LateFlip(engine), size, buffers);
+        let scanout = engine
+            .ok()
+            .and_then(|engine| flipping_scanout(LateFlip(engine), size, buffers));
         if scanout.is_none() {
-            self.output.darken();
+            self.output.darken(&mut pause);
         }
         scanout
     }
 
     fn dark(&mut self, scanout: Box<dyn Scanout>) {
         drop(scanout);
-        self.output.darken();
+        let template = self.template;
+        self.output
+            .darken(&mut |microseconds| pause_on(&template, microseconds));
     }
 
     fn keep_link(&mut self) -> bool {
@@ -212,39 +206,27 @@ impl Connector for LitScreen {
     fn light(&mut self) -> Option<Box<dyn Scanout>> {
         self.scanout.take()
     }
+
+    fn dark(&mut self, scanout: Box<dyn Scanout>) {
+        self.scanout = Some(scanout);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::display::Mode;
-
-    struct Blank(alloc::vec::Vec<u32>);
-
-    impl Scanout for Blank {
-        fn mode(&self) -> Mode {
-            Mode::new(2, 1)
-        }
-
-        fn pixels(&mut self) -> &mut [u32] {
-            &mut self.0
-        }
-
-        fn flush(
-            &mut self,
-            rects: &[crate::display::Rect],
-            _deadline: &mut Deadline,
-        ) -> Result<usize, &'static str> {
-            Ok(rects.len())
-        }
-    }
+    use crate::display::blank::Blank;
 
     #[test]
-    fn a_screen_lit_at_boot_is_handed_over_once() {
-        let scanout = Box::new(Blank(alloc::vec![0; 2]));
+    fn a_screen_lit_at_boot_is_handed_over_until_it_is_given_back() {
+        let scanout = Box::new(Blank::new(Mode::new(2, 1)).unwrap());
         let mut screen = LitScreen::new("HDMI 1", ScreenKind::External, scanout);
         assert!(screen.sink_present());
-        assert_eq!(screen.light().map(|lit| lit.mode()), Some(Mode::new(2, 1)));
+        let lit = screen.light().unwrap();
+        assert_eq!(lit.mode(), Mode::new(2, 1));
         assert!(screen.light().is_none());
+        screen.dark(lit);
+        assert!(screen.light().is_some());
     }
 }

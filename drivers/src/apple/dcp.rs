@@ -170,6 +170,11 @@ impl DisplayService {
         Ok(self.endpoint.take_unasked(link, payload)? > 0)
     }
 
+    /// Whether the service said something by itself while a call waited for its reply.
+    pub fn take_spoken(&mut self) -> bool {
+        self.endpoint.take_spoken()
+    }
+
     /// Whether a screen is attached, and how many timing and color modes it reports.
     pub fn hot_plug(&mut self, link: &mut dyn Link) -> Result<Option<(u32, u32)>, EpicError> {
         let output = self.call(link, GET_HOT_PLUG, &[])?;

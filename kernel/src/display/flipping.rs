@@ -205,16 +205,22 @@ pub fn own_buffer(
     let region = DmaRegion::allocate_physically_contiguous(bytes as usize)
         .map_err(|_| ProbeError::Refused("no memory for a framebuffer"))?;
     let physical = region.physical();
-    if below_4_gib && physical + bytes > FOUR_GIGABYTES {
-        return Err(ProbeError::Refused("the framebuffer lies past 4 GiB"));
+    let window = match below_4_gib && physical + bytes > FOUR_GIGABYTES {
+        true => Err(ProbeError::Refused("the framebuffer lies past 4 GiB")),
+        false => probe.map_write_combining(PhysicalRange::from_start_length(physical, bytes)),
+    };
+    match window {
+        Ok(window) => Ok(Buffer {
+            address: physical,
+            window,
+            cached: false,
+        }),
+        Err(error) => {
+            // SAFETY: no device was given the region.
+            unsafe { region.free() };
+            Err(error)
+        }
     }
-    let window = probe.map_write_combining(PhysicalRange::from_start_length(physical, bytes))?;
-    let _ = region;
-    Ok(Buffer {
-        address: physical,
-        window,
-        cached: false,
-    })
 }
 
 /// Two framebuffers of `bytes` each as [`own_buffer`] gives one, together in one piece of
@@ -240,29 +246,44 @@ fn in_halves(both: Buffer, bytes: u64) -> [Buffer; 2] {
     [both, second]
 }
 
-/// Two framebuffers of `bytes` each as [`late_buffer`] gives one, in one piece of memory.
-pub fn late_buffers(bytes: u64, below_4_gib: bool) -> Option<[Buffer; 2]> {
-    let bytes = bytes.next_multiple_of(FRAME_ALIGNMENT);
-    late_buffer(2 * bytes, below_4_gib).map(|both| in_halves(both, bytes))
+/// The two framebuffers of an output lit after boot (#231), when no write-combining window can
+/// be mapped: one piece of physically contiguous memory reached through the direct map, its rows
+/// written back from the caches as they are copied, kept from one screen to the next.
+#[derive(Default)]
+pub struct LateFrames {
+    held: Option<(u64, DmaRegion, [Buffer; 2])>,
 }
 
-/// A framebuffer of `bytes` for a screen lit after boot (#231), when no write-combining window
-/// can be mapped: physically contiguous memory reached through the direct map, its rows written
-/// back from the caches as they are copied. `None` without the memory, or past 4 GiB for
-/// `below_4_gib` engines.
-pub fn late_buffer(bytes: u64, below_4_gib: bool) -> Option<Buffer> {
-    let region = DmaRegion::allocate_physically_contiguous(bytes as usize).ok()?;
-    let physical = region.physical();
-    if below_4_gib && physical + bytes > FOUR_GIGABYTES {
-        return None;
+impl LateFrames {
+    /// Two framebuffers of `bytes` each for an output that is dark: those held when they are
+    /// large enough, else new ones, the old given back. `None` without the memory, or past
+    /// 4 GiB for `below_4_gib` engines.
+    pub fn of(&mut self, bytes: u64, below_4_gib: bool) -> Option<[Buffer; 2]> {
+        if let Some((held, _, buffers)) = &self.held
+            && *held >= bytes
+        {
+            return Some(*buffers);
+        }
+        let bytes = bytes.next_multiple_of(FRAME_ALIGNMENT);
+        let region = DmaRegion::allocate_physically_contiguous(2 * bytes as usize).ok()?;
+        let physical = region.physical();
+        if below_4_gib && physical + 2 * bytes > FOUR_GIGABYTES {
+            // SAFETY: no device was given the region.
+            unsafe { region.free() };
+            return None;
+        }
+        let both = Buffer {
+            address: physical,
+            window: eggos_drivers::dma::DmaMemory::as_mut_ptr(&region) as usize,
+            cached: true,
+        };
+        let buffers = in_halves(both, bytes);
+        if let Some((_, outgrown, _)) = self.held.replace((bytes, region, buffers)) {
+            // SAFETY: frames are asked for while the output is dark, so nothing reads them.
+            unsafe { outgrown.free() };
+        }
+        Some(buffers)
     }
-    let window = eggos_drivers::dma::DmaMemory::as_mut_ptr(&region) as usize;
-    let _ = region;
-    Some(Buffer {
-        address: physical,
-        window,
-        cached: true,
-    })
 }
 
 /// The scanout of `engine` flipping between `buffers` of a `width` by `height` picture, rows

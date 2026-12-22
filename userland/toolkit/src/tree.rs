@@ -128,7 +128,7 @@ mod tables;
 mod text_areas;
 mod tooltips;
 
-pub use elements::element_of;
+pub use elements::{EXTRA_ELEMENTS, element_of};
 
 /// The element id of a window's content: the root of its element tree (D161).
 pub const ROOT_ELEMENT: u32 = 1;

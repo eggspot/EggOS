@@ -13,6 +13,7 @@ use eggos_settings_file::InputPreferences;
 use eggos_settings_file::placement::{self, Area, PlacedScreen, Placement};
 use eggos_toolkit::boxes::{Boxes, PlacedBox};
 use eggos_toolkit::geometry::Rect;
+use eggos_toolkit::screen_names::ScreenName;
 use eggos_toolkit::text::Text;
 use eggos_toolkit::theme::Token;
 use eggos_toolkit::tree::{Response, WidgetId, WidgetTree};
@@ -360,7 +361,7 @@ struct ScreenRows {
 }
 
 fn is_placed(facts: &Facts) -> bool {
-    let placed = |screen: &eggos_toolkit::window::ScreenName| {
+    let placed = |screen: &ScreenName| {
         facts
             .placement
             .of(screen.name.as_str().as_bytes())
@@ -425,9 +426,10 @@ fn screen_areas(facts: &Facts) -> alloc::vec::Vec<Area> {
 /// the nearest screen, and every connected screen keeps the place it now has.
 fn placement_after_move(facts: &Facts, moved: usize, corner: (i32, i32)) -> Option<Placement> {
     let mut areas = screen_areas(facts);
+    let near = |value: i32| value.clamp(-placement::FARTHEST, placement::FARTHEST);
     let dropped = Area {
-        x: corner.0,
-        y: corner.1,
+        x: near(corner.0),
+        y: near(corner.1),
         ..*areas.get(moved)?
     };
     let main_index = main_index(facts);
@@ -439,7 +441,16 @@ fn placement_after_move(facts: &Facts, moved: usize, corner: (i32, i32)) -> Opti
     let pull = areas[main_index].width / LINE_UP_DIVISOR;
     let landed = placement::snapped(dropped, still, pull);
     areas[moved] = landed;
-    let origin = (areas[main_index].x, areas[main_index].y);
+    let main_name = facts.screens()[main_index].name;
+    let main_corner = facts
+        .placement
+        .of(main_name.as_str().as_bytes())
+        .and_then(|own| own.at)
+        .unwrap_or((0, 0));
+    let origin = (
+        areas[main_index].x - main_corner.0,
+        areas[main_index].y - main_corner.1,
+    );
     let mut placement = facts.placement;
     for (screen, area) in facts.screens().iter().zip(&areas) {
         let name = screen.name.as_str().as_bytes();
@@ -447,15 +458,29 @@ fn placement_after_move(facts: &Facts, moved: usize, corner: (i32, i32)) -> Opti
             Some(own) => *own,
             None => PlacedScreen::named(name)?,
         };
-        let at = Some((area.x - origin.0, area.y - origin.1));
-        if !placement.set(PlacedScreen { at, ..own }) {
+        let at = Some((near(area.x - origin.0), near(area.y - origin.1)));
+        placement = with_room_for(facts, placement, PlacedScreen { at, ..own })?;
+    }
+    Some(placement)
+}
+
+/// `placement` with what `own` says, forgetting screens that are not connected when it is full.
+fn with_room_for(facts: &Facts, mut placement: Placement, own: PlacedScreen) -> Option<Placement> {
+    while !placement.set(own) {
+        let connected = |name: &[u8]| {
+            facts
+                .screens()
+                .iter()
+                .any(|screen| screen.name.as_str().as_bytes() == name)
+        };
+        if !placement.forget_first(|screen| !connected(screen.name())) {
             return None;
         }
     }
     Some(placement)
 }
 
-fn own_words(label: &str, screen: Option<&eggos_toolkit::window::ScreenName>) -> Text<64> {
+fn own_words(label: &str, screen: Option<&ScreenName>) -> Text<64> {
     let mut words = Text::<64>::new();
     let _ = match screen {
         Some(screen) => write!(words, "{label} of {}", screen.name.as_str()),
@@ -476,7 +501,7 @@ fn main_values(facts: &Facts) -> (&'static [&'static str], &'static [usize]) {
     }
 }
 
-fn screen_text(text: &mut Text<160>, screen: &eggos_toolkit::window::ScreenName) {
+fn screen_text(text: &mut Text<160>, screen: &ScreenName) {
     let _ = write!(
         text,
         "{} {} \u{d7} {}",
@@ -577,8 +602,8 @@ pub fn describe_screens(
     parent: u32,
     tree: &mut eggos_toolkit::elements::TreeWriter<'_>,
 ) {
-    use eggos_toolkit::application::EXTRA_ELEMENTS;
     use eggos_toolkit::elements::{Bounds, Element, Role};
+    use eggos_toolkit::tree::EXTRA_ELEMENTS;
     let screens = facts.screens();
     if screens.len() < 2 {
         return;
@@ -654,6 +679,17 @@ impl DisplayPane {
             Key::DisplayOthers => Some(self.screens.others),
             Key::DisplayPlacement => Some(self.screens.picture),
             _ => None,
+        }
+    }
+
+    /// The other controls that change the setting `key`.
+    pub fn further_controls(&self, key: crate::keys::Key) -> [Option<WidgetId>; 2] {
+        match key {
+            crate::keys::Key::DisplayPlacement => [
+                Some(self.screens.own_scale),
+                Some(self.screens.own_rotation),
+            ],
+            _ => [None; 2],
         }
     }
 
@@ -1038,9 +1074,9 @@ impl DisplayPane {
             Some(own) => *own,
             None => PlacedScreen::named(name)?,
         };
-        let mut placement = facts.placement;
-        let held = placement.set(change(own));
-        (held && placement != facts.placement).then_some(Request::SetScreenPlacement(placement))
+        with_room_for(facts, facts.placement, change(own))
+            .filter(|placement| *placement != facts.placement)
+            .map(Request::SetScreenPlacement)
     }
 
     /// What a response of the screens' picture or of the chosen screen's rows asks for (#236);
@@ -1633,6 +1669,24 @@ mod tests {
         assert_eq!(second.as_str(), "Placed as drawn: HDMI 1 1920 \u{d7} 1080.");
         let main_moved = placement_after_move(&placed, 0, (-3200, 0)).unwrap();
         assert_eq!(main_moved.of(b"HDMI 1").unwrap().at, Some((1280, 0)));
+        assert!(placement_after_move(&placed, 1, (i32::MAX, i32::MIN)).is_some());
+    }
+
+    #[test]
+    fn a_full_placement_forgets_a_screen_that_is_not_connected() {
+        let full = b"A=auto,2,0;B=auto,2,0;C=auto,2,0;D=auto,2,0;E=auto,2,0;F=auto,2,0;\
+                     G=auto,2,0;Built-in=70,50,auto,0";
+        let facts = Facts {
+            screen_count: 2,
+            scale_in_force: 1,
+            rotation: 0,
+            placement: Placement::parse(full).unwrap(),
+            ..Facts::example()
+        };
+        let placement = placement_after_move(&facts, 1, (1300, 10)).unwrap();
+        assert_eq!(placement.of(b"Built-in").unwrap().at, Some((70, 50)));
+        assert_eq!(placement.of(b"HDMI 1").unwrap().at, Some((1350, 50)));
+        assert!(placement.of(b"A").is_none() && placement.of(b"B").is_some());
     }
 
     #[test]

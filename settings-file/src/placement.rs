@@ -17,10 +17,12 @@ pub const MOST_PLACED: usize = 8;
 pub const NAME_BYTES: usize = 16;
 
 /// The longest text a placement is written as.
-pub const PLACEMENT_CAPACITY: usize = 256;
+pub const PLACEMENT_CAPACITY: usize = 320;
+
+/// How far from the main screen's corner a screen may be, each way.
+pub const FARTHEST: i32 = 65_536;
 
 const AUTOMATIC: &str = "auto";
-const FARTHEST: i32 = 65_536;
 const LARGEST_SCALE: u32 = 2;
 const CONTACT_DIVISOR: i32 = 4;
 
@@ -198,6 +200,15 @@ impl Placement {
             }
             None => screen.is_plain(),
         }
+    }
+
+    /// Forgets the first screen `is_forgotten` picks: whether there was one.
+    pub fn forget_first(&mut self, is_forgotten: impl Fn(&PlacedScreen) -> bool) -> bool {
+        let slot = self
+            .screens
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(&is_forgotten));
+        slot.and_then(Option::take).is_some()
     }
 
     /// The same screens without their places, each keeping its scale and rotation.
@@ -429,6 +440,24 @@ mod tests {
         assert_eq!(placement.write(&mut out), Some(text));
         assert_eq!(Placement::parse(b"auto"), Some(Placement::AUTOMATIC));
         assert_eq!(Placement::AUTOMATIC.write(&mut out), Some("auto"));
+    }
+
+    #[test]
+    fn the_longest_placement_fits() {
+        let mut placement = Placement::AUTOMATIC;
+        for letter in b'A'..=b'H' {
+            assert!(placement.set(PlacedScreen {
+                at: Some((-FARTHEST, -FARTHEST)),
+                scale: None,
+                degrees: 270,
+                ..PlacedScreen::named(&[letter; NAME_BYTES]).unwrap()
+            }));
+        }
+        let mut out = [0; PLACEMENT_CAPACITY];
+        let text = placement.write(&mut out).unwrap();
+        assert_eq!(Placement::parse(text.as_bytes()), Some(placement));
+        assert!(placement.forget_first(|screen| screen.name() == [b'C'; NAME_BYTES]));
+        assert_eq!(placement.screens().count(), 7);
     }
 
     #[test]

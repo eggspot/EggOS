@@ -3,12 +3,12 @@
 //! runs and lit on a pipe of its own over DisplayPort, USB-C, Thunderbolt or HDMI. A lit pipe
 //! reads its two frames through its own window of the global GTT, below the first screen's.
 
-use super::intel::{DisplayEngine, GTT_PAGE, PortUse, sets_modes};
+use super::intel::{DisplayEngine, GTT_PAGE, ModeError, PortUse, sets_modes};
 use super::intel_aux::LinkCapabilities;
 use super::intel_hdmi::{self, HdmiSink};
 use super::intel_modeset::fits_link;
 use super::intel_pipe;
-use super::late_output::{FULL_HD_60, LateEngine, LateOutput};
+use super::late_output::{FULL_HD_60, LateEngine, LateOutput, RetryPause};
 use crate::edid::Timing;
 use crate::io::RegisterIo;
 use alloc::boxed::Box;
@@ -31,6 +31,15 @@ enum Sink {
     Hdmi(HdmiSink),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Lit {
+    pipe: usize,
+    timing: Timing,
+    surface: u32,
+    stride: u32,
+    descrambled: bool,
+}
+
 /// One digital port that can be lit beside the first screen.
 #[derive(Debug)]
 pub struct PortOutput<R: RegisterIo> {
@@ -38,6 +47,8 @@ pub struct PortOutput<R: RegisterIo> {
     port: usize,
     windows: u64,
     sink: Option<Sink>,
+    lit: Option<Lit>,
+    retry: RetryPause,
 }
 
 /// The pipe a lit port shows its frames through.
@@ -116,11 +127,76 @@ impl<R: RegisterIo + Clone> PortOutput<R> {
         let (edid, sink) = self.engine.probe_hdmi_sink(self.port, keep_waiting)?;
         Some((Sink::Hdmi(sink), edid.preferred.unwrap_or(FULL_HD_60)))
     }
+
+    fn start(
+        &self,
+        sink: &Sink,
+        lit: &Lit,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<(), ModeError> {
+        match sink {
+            Sink::DisplayPort(link) => self.engine.set_mode(
+                lit.pipe,
+                self.port,
+                &lit.timing,
+                usize::from(link.lanes),
+                link.rate_code(),
+                lit.surface,
+                lit.stride,
+                keep_waiting,
+            ),
+            Sink::Hdmi(sink) => self.engine.set_mode_hdmi(
+                lit.pipe,
+                self.port,
+                &lit.timing,
+                sink,
+                lit.surface,
+                lit.stride,
+                keep_waiting,
+            ),
+        }
+    }
+
+    fn has_lost_link(
+        &self,
+        sink: &Sink,
+        lit: &mut Lit,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        match sink {
+            Sink::DisplayPort(link) => {
+                let shape = (usize::from(link.lanes), link.rate_code());
+                !self.engine.link_holds(self.port, shape, keep_waiting)
+            }
+            Sink::Hdmi(sink) => {
+                let depth =
+                    intel_hdmi::deep_colour(sink, lit.timing.clock_khz, self.engine.hdmi_max_khz());
+                if depth.is_none_or(|(_, khz)| khz <= intel_hdmi::SCRAMBLING_ABOVE_KHZ) {
+                    return false;
+                }
+                let descrambles = self.engine.sink_descrambles(self.port, keep_waiting);
+                lit.descrambled |= descrambles == Some(true);
+                lit.descrambled && descrambles == Some(false)
+            }
+        }
+    }
+
+    fn let_type_c_go(&mut self) {
+        let mut polls = 100_000;
+        let _ = self.engine.disconnect_type_c(self.port, &mut || {
+            polls -= 1;
+            polls > 0
+        });
+    }
 }
 
 impl<R: RegisterIo + Clone + Send + 'static> LateOutput for PortOutput<R> {
     fn sink_present(&mut self) -> bool {
-        self.engine.plugged(self.port)
+        let plugged = self.engine.plugged(self.port);
+        if !plugged && self.lit.is_none() {
+            self.let_type_c_go();
+        }
+        plugged
     }
 
     fn preferred_timing(
@@ -164,29 +240,18 @@ impl<R: RegisterIo + Clone + Send + 'static> LateOutput for PortOutput<R> {
             asked: 0,
         };
         frames.asked = frames.surface_of(address);
-        let lit = match sink {
-            Sink::DisplayPort(link) => self.engine.set_mode(
-                pipe,
-                self.port,
-                timing,
-                usize::from(link.lanes),
-                link.rate_code(),
-                frames.asked,
-                stride,
-                keep_waiting,
-            ),
-            Sink::Hdmi(sink) => self.engine.set_mode_hdmi(
-                pipe,
-                self.port,
-                timing,
-                &sink,
-                frames.asked,
-                stride,
-                keep_waiting,
-            ),
+        let lit = Lit {
+            pipe,
+            timing: *timing,
+            surface: frames.asked,
+            stride,
+            descrambled: false,
         };
-        match lit {
-            Ok(()) => Ok(Box::new(frames)),
+        match self.start(&sink, &lit, keep_waiting) {
+            Ok(()) => {
+                self.lit = Some(lit);
+                Ok(Box::new(frames))
+            }
             Err(error) => {
                 self.engine.turn_off_port(self.port);
                 Err(error.description())
@@ -194,14 +259,34 @@ impl<R: RegisterIo + Clone + Send + 'static> LateOutput for PortOutput<R> {
         }
     }
 
-    fn darken(&mut self) {
+    fn darken(&mut self, _pause: &mut dyn FnMut(u32)) {
         self.engine.turn_off_port(self.port);
-        let mut polls = 100_000;
-        let _ = self.engine.disconnect_type_c(self.port, &mut || {
-            polls -= 1;
-            polls > 0
-        });
+        self.let_type_c_go();
         self.sink = None;
+        self.lit = None;
+        self.retry = RetryPause::default();
+    }
+
+    fn keep_link(
+        &mut self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        let (Some(sink), Some(mut lit)) = (self.sink, self.lit) else {
+            return false;
+        };
+        if !self.has_lost_link(&sink, &mut lit, keep_waiting) {
+            self.retry = RetryPause::default();
+        } else if self.retry.is_over() {
+            match self.engine.on_pipe(lit.pipe).asked_surface() {
+                0 => {}
+                surface => lit.surface = surface,
+            }
+            self.engine.turn_off_port(self.port);
+            let _ = self.start(&sink, &lit, keep_waiting);
+        }
+        self.lit = Some(lit);
+        false
     }
 
     fn below_4_gib(&self) -> bool {
@@ -277,6 +362,8 @@ pub fn free_outputs<R: RegisterIo + Clone>(
             port,
             windows,
             sink: None,
+            lit: None,
+            retry: RetryPause::default(),
         };
         outputs.push((format!("{kind} {number}"), output));
     }

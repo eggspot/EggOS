@@ -131,6 +131,8 @@ const SCSI_TEST_UNIT_READY: [u8; 6] = [0; 6];
 const SCSI_READ_CAPACITY_10: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const SCSI_SYNCHRONIZE_CACHE_10: [u8; 10] = [0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const UNIT_READY_TRIES: usize = 20;
+const RETRIES_NOT_READY: u32 = 20;
+const RETRIES_FAILED: u32 = 3;
 const REPORT_BYTES: usize = 64;
 
 const _: () = assert!(SCRATCHPAD_PAGES_AT + MAX_SCRATCHPAD_PAGES * 4096 <= DEVICES_AT);
@@ -143,6 +145,8 @@ pub enum Error {
     ControllerFailed,
     CommandFailed,
     TransferFailed,
+    /// A disk that is still spinning up, for example.
+    NotReady,
     Unsupported(&'static str),
 }
 
@@ -153,7 +157,16 @@ impl Error {
             Error::ControllerFailed => "the USB controller stopped",
             Error::CommandFailed => "the USB controller refused a command",
             Error::TransferFailed => "a USB device refused a transfer",
+            Error::NotReady => "the USB disk did not become ready",
             Error::Unsupported(reason) => reason,
+        }
+    }
+
+    fn worthwhile_retries(self) -> u32 {
+        match self {
+            Error::NotReady => RETRIES_NOT_READY,
+            Error::TimedOut | Error::CommandFailed | Error::TransferFailed => RETRIES_FAILED,
+            Error::ControllerFailed | Error::Unsupported(_) => 0,
         }
     }
 }
@@ -316,12 +329,26 @@ pub struct PortChanges {
     pub left: bool,
     /// A device was plugged in and waits for [`Xhci::attach_waiting`].
     pub arrived: bool,
+    /// A device that could not be attached waits for [`Xhci::attach_waiting`] to try again.
+    pub waits: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitingPort {
     Root(usize),
     Hub { attachment: u32, port: u8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Waiting {
+    port: WaitingPort,
+    failures: u32,
+}
+
+impl Waiting {
+    fn plugged_into(port: WaitingPort) -> Self {
+        Self { port, failures: 0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -354,7 +381,7 @@ pub struct Xhci<R: RegisterIo, M: DmaMemory> {
     lights: Option<LockLights>,
     pending: [RawEvent; PENDING_EVENTS],
     pending_count: usize,
-    waiting: Vec<WaitingPort>,
+    waiting: Vec<Waiting>,
     attachments: u32,
     is_running: bool,
 }
@@ -775,7 +802,7 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         let mut attached = 0;
         for port in 1..=self.ports {
             self.take_changes(port);
-            attached += self.attach_root_port(port, keep_waiting);
+            attached += self.attach_root_port(port, 0, keep_waiting);
         }
         attached
     }
@@ -790,8 +817,13 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         status
     }
 
-    fn attach_root_port(&mut self, port: usize, keep_waiting: &mut dyn FnMut() -> bool) -> usize {
-        let Ok(speed) = self.reset_port(port, keep_waiting) else {
+    fn attach_root_port(
+        &mut self,
+        port: usize,
+        failures: u32,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> usize {
+        let Ok(speed) = self.reset_port(port, failures > 0, keep_waiting) else {
             return 0;
         };
         let location = Location {
@@ -801,13 +833,18 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
             translator: None,
             depth: 0,
         };
-        self.attach_at(location, keep_waiting)
+        let place = Waiting {
+            port: WaitingPort::Root(port),
+            failures,
+        };
+        self.attach_at(location, place, keep_waiting)
     }
 
     fn attach_hub_port(
         &mut self,
         index: usize,
         port: u8,
+        failures: u32,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> usize {
         let Some(mut hub) = self.devices[index] else {
@@ -818,6 +855,13 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         match speed {
             Some(speed) if hub.location.depth < MAX_HUB_DEPTH => self.attach_at(
                 child_location(&hub.location, hub.slot, port, speed),
+                Waiting {
+                    port: WaitingPort::Hub {
+                        attachment: hub.attachment,
+                        port,
+                    },
+                    failures,
+                },
                 keep_waiting,
             ),
             _ => 0,
@@ -860,9 +904,9 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
                 }
                 left |= self.detach_where(&|location| location.root_port == port, keep_waiting);
                 let place = WaitingPort::Root(port);
-                self.waiting.retain(|waiting| *waiting != place);
+                self.waiting.retain(|waiting| waiting.port != place);
                 if status & PORT_CONNECTED != 0 {
-                    self.waiting.push(place);
+                    self.waiting.push(Waiting::plugged_into(place));
                 }
             }
         }
@@ -871,7 +915,8 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         }
         PortChanges {
             left,
-            arrived: !self.waiting.is_empty(),
+            arrived: self.waiting.iter().any(|waiting| waiting.failures == 0),
+            waits: self.waiting.iter().any(|waiting| waiting.failures > 0),
         }
     }
 
@@ -901,9 +946,9 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
                     attachment: hub.attachment,
                     port,
                 };
-                self.waiting.retain(|waiting| *waiting != place);
+                self.waiting.retain(|waiting| waiting.port != place);
                 if status & HUB_PORT_CONNECTED != 0 {
-                    self.waiting.push(place);
+                    self.waiting.push(Waiting::plugged_into(place));
                 }
             }
             self.devices[index] = Some(hub);
@@ -911,18 +956,26 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         left
     }
 
-    /// Attaches the devices on the ports [`Self::note_port_changes`] noted: how many.
+    /// Whether a device waits for [`Self::attach_waiting`].
+    pub fn has_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// Attaches the devices on the ports [`Self::note_port_changes`] noted: how many. One that
+    /// is not ready yet, or whose transfers failed, waits for the next call, a few times.
     pub fn attach_waiting(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> usize {
         let waiting = core::mem::take(&mut self.waiting);
         let mut attached = 0;
-        for place in waiting {
-            attached += match place {
-                WaitingPort::Root(port) => self.attach_root_port(port, keep_waiting),
+        for Waiting { port, failures } in waiting {
+            attached += match port {
+                WaitingPort::Root(port) => self.attach_root_port(port, failures, keep_waiting),
                 WaitingPort::Hub { attachment, port } => {
                     let hub = self.devices.iter().position(|device| {
                         device.is_some_and(|device| device.attachment == attachment)
                     });
-                    hub.map_or(0, |index| self.attach_hub_port(index, port, keep_waiting))
+                    hub.map_or(0, |index| {
+                        self.attach_hub_port(index, port, failures, keep_waiting)
+                    })
                 }
             };
         }
@@ -960,12 +1013,26 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
         }
     }
 
-    fn attach_at(&mut self, location: Location, keep_waiting: &mut dyn FnMut() -> bool) -> usize {
+    fn attach_at(
+        &mut self,
+        location: Location,
+        place: Waiting,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> usize {
         let Some(index) = self.devices.iter().position(Option::is_none) else {
             return 0;
         };
-        let Ok(device) = self.attach(location, index, keep_waiting) else {
-            return 0;
+        let device = match self.attach(location, index, keep_waiting) {
+            Ok(device) => device,
+            Err(error) => {
+                if place.failures < error.worthwhile_retries() {
+                    self.waiting.push(Waiting {
+                        failures: place.failures + 1,
+                        ..place
+                    });
+                }
+                return 0;
+            }
         };
         self.devices[index] = Some(device);
         let Handler::Hub { ports } = device.handler else {
@@ -975,7 +1042,7 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
             return 0;
         }
         (1..=ports)
-            .map(|port| self.attach_hub_port(index, port, keep_waiting))
+            .map(|port| self.attach_hub_port(index, port, 0, keep_waiting))
             .sum()
     }
 
@@ -1075,13 +1142,14 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
     fn reset_port(
         &self,
         port: usize,
+        even_enabled: bool,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<u32, Error> {
         let status = self.regs.read32(self.port(port));
         if status & PORT_CONNECTED == 0 {
             return Err(Error::Unsupported("nothing is connected"));
         }
-        if status & PORT_ENABLED == 0 {
+        if even_enabled || status & PORT_ENABLED == 0 {
             self.regs
                 .write32(self.port(port), (status & PORT_WRITE_PRESERVE) | PORT_RESET);
             loop {
@@ -1368,7 +1436,7 @@ impl<R: RegisterIo, M: DmaMemory> Xhci<R, M> {
             }
         }
         if !ready {
-            return Err(Error::Unsupported("the USB disk did not become ready"));
+            return Err(Error::NotReady);
         }
         self.scsi(device, &SCSI_READ_CAPACITY_10, true, 8, keep_waiting)?;
         let mut capacity = [0u8; 8];
@@ -1916,6 +1984,15 @@ mod tests {
         assert_eq!(interval_field(SPEED_LOW, 1), 3);
         assert_eq!(interval_field(SPEED_FULL, 255), 10);
         assert_eq!(interval_field(SPEED_HIGH, 4), 3);
+    }
+
+    #[test]
+    fn a_disk_still_spinning_up_is_tried_longest_and_an_unknown_device_never_again() {
+        let retries = |error: Error| error.worthwhile_retries();
+        assert!(retries(Error::NotReady) > retries(Error::TransferFailed));
+        assert!(retries(Error::TransferFailed) > 0);
+        assert_eq!(retries(Error::Unsupported("not a USB disk")), 0);
+        assert_eq!(retries(Error::ControllerFailed), 0);
     }
 
     #[test]

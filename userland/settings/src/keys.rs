@@ -21,7 +21,7 @@ use eggos_toolkit::theme::Theme;
 pub const APPEARANCE_THEME: &str = "appearance.theme";
 
 /// A value as it is printed and shown.
-pub type Value = Text<256>;
+pub type Value = Text<PLACEMENT_CAPACITY>;
 
 /// A setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

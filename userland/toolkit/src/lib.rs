@@ -25,6 +25,7 @@ pub mod input;
 pub mod menu;
 pub mod outline;
 pub mod panel;
+pub mod screen_names;
 pub mod table;
 pub mod text;
 pub mod text_area;

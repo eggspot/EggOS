@@ -40,6 +40,9 @@ const LOCAL_AT: usize = 8;
 const REMOTE_AT: usize = 10;
 const TOTAL_AT: usize = 12;
 const VALID_AT: usize = 14;
+const FLAGS_AT: usize = 16;
+const RESTART_DONE: u32 = 1 << 0;
+const RESTART_ACKNOWLEDGED: u32 = 1 << 1;
 const ENTRIES_AT: usize = 20;
 
 /// Why SMP2P could not be set up.
@@ -63,6 +66,7 @@ pub struct Smp2p<R: RegisterIo, D: Doorbell> {
     outbound: Item,
     inbound_item: u16,
     doorbell: D,
+    has_acknowledged: bool,
 }
 
 fn named(memory: &impl RegisterIo, at: usize, name: &[u8]) -> bool {
@@ -91,6 +95,7 @@ impl<R: RegisterIo, D: Doorbell> Smp2p<R, D> {
             outbound,
             inbound_item,
             doorbell,
+            has_acknowledged: false,
         };
         let memory = &smp2p.smem.memory;
         let at = smp2p.outbound.at;
@@ -140,13 +145,42 @@ impl<R: RegisterIo, D: Doorbell> Smp2p<R, D> {
         self.doorbell.ring();
     }
 
+    fn inbound_item(&self) -> Option<Item> {
+        let item = self.smem.get(&self.partition, self.inbound_item).ok()??;
+        let is_published = item.bytes >= ENTRIES_AT && self.smem.memory.read32(item.at) == MAGIC;
+        is_published.then_some(item)
+    }
+
+    /// Tells the remote that its restart was seen, when both sides speak of restarts and it
+    /// reports one not answered yet: each restart turns its bit over, and our answer follows.
+    pub fn acknowledge_restart(&mut self) {
+        let Some(item) = self.inbound_item() else {
+            return;
+        };
+        let memory = &self.smem.memory;
+        let theirs = memory.read32(item.at + VERSION_AT);
+        if theirs as u8 != VERSION || theirs >> 8 & FEATURES == 0 {
+            return;
+        }
+        let has_restarted = memory.read32(item.at + FLAGS_AT) & RESTART_DONE != 0;
+        if has_restarted == self.has_acknowledged {
+            return;
+        }
+        self.has_acknowledged = has_restarted;
+        let at = self.outbound.at + FLAGS_AT;
+        let answer = if has_restarted {
+            RESTART_ACKNOWLEDGED
+        } else {
+            0
+        };
+        memory.write32(at, memory.read32(at) & !RESTART_ACKNOWLEDGED | answer);
+        self.doorbell.ring();
+    }
+
     /// The remote's entry `name`, when it published its item and that entry.
     pub fn inbound(&self, name: &[u8]) -> Option<u32> {
-        let item = self.smem.get(&self.partition, self.inbound_item).ok()??;
+        let item = self.inbound_item()?;
         let memory = &self.smem.memory;
-        if item.bytes < ENTRIES_AT || memory.read32(item.at) != MAGIC {
-            return None;
-        }
         let valid = usize::from(memory.read16(item.at + VALID_AT)).min(ENTRIES);
         (0..valid)
             .map(|index| item.at + ENTRIES_AT + index * ENTRY_BYTES)
@@ -196,6 +230,15 @@ mod tests {
         }
         (&memory).write32(theirs + ENTRIES_AT + NAME_BYTES, q6::READY | q6::HANDOVER);
         assert_eq!(smp2p.inbound(SLAVE_KERNEL), Some(q6::READY | q6::HANDOVER));
+        (&memory).write32(theirs + FLAGS_AT, RESTART_DONE);
+        smp2p.acknowledge_restart();
+        assert_eq!((&memory).read32(ours + FLAGS_AT), 0);
+        (&memory).write32(theirs + VERSION_AT, FEATURES << 8 | u32::from(VERSION));
+        smp2p.acknowledge_restart();
+        assert_eq!((&memory).read32(ours + FLAGS_AT), RESTART_ACKNOWLEDGED);
+        (&memory).write32(theirs + FLAGS_AT, 0);
+        smp2p.acknowledge_restart();
+        assert_eq!((&memory).read32(ours + FLAGS_AT), 0);
         drop(smp2p);
         assert!(rings.0 >= 3);
     }

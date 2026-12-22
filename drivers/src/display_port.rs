@@ -109,6 +109,27 @@ fn status(link: &mut dyn Link) -> Result<([u8; 2], u8, [u8; 2]), TrainingError> 
     Ok(([bytes[0], bytes[1]], bytes[2], [bytes[4], bytes[5]]))
 }
 
+/// Where the DPCD says how the lanes fare, [`link_holds`]'s three bytes.
+pub const LANE_STATUS: u32 = dpcd::LANE0_1_STATUS;
+
+/// Whether the sink's `status` says all `lanes` lanes of a trained link still lock and align,
+/// one in 128b/132b coding when `uhbr`.
+pub fn link_holds(status: &[u8; 3], lanes: usize, uhbr: bool) -> bool {
+    let (state, aligned) = match uhbr {
+        true => (
+            CHANNEL_EQUALIZED | SYMBOL_LOCKED,
+            EQ_INTERLANE_ALIGNED | CDS_INTERLANE_ALIGNED,
+        ),
+        false => (
+            CLOCK_RECOVERY_DONE | CHANNEL_EQUALIZED | SYMBOL_LOCKED,
+            INTERLANE_ALIGNED,
+        ),
+    };
+    let lane_states = [status[0], status[1]];
+    status[2] & aligned == aligned
+        && (0..lanes.clamp(1, 4)).all(|lane| lane_status(&lane_states, lane) & state == state)
+}
+
 /// Trains a link of `lanes` lanes (1, 2 or 4) at link rate code `rate` (0x06, 0x0a, 0x14 or
 /// 0x1e): the drive it settled on.
 pub fn train(link: &mut dyn Link, lanes: usize, rate: u8) -> Result<Drive, TrainingError> {
@@ -156,12 +177,7 @@ pub fn train(link: &mut dyn Link, lanes: usize, rate: u8) -> Result<Drive, Train
     for _ in 0..EQUALIZATION_TRIES {
         link.pause(400);
         let (lane_states, align, adjust) = status(link)?;
-        let done = (0..lanes).all(|lane| {
-            let state = lane_status(&lane_states, lane);
-            state & (CLOCK_RECOVERY_DONE | CHANNEL_EQUALIZED | SYMBOL_LOCKED)
-                == CLOCK_RECOVERY_DONE | CHANNEL_EQUALIZED | SYMBOL_LOCKED
-        });
-        if done && align & INTERLANE_ALIGNED != 0 {
+        if link_holds(&[lane_states[0], lane_states[1], align], lanes, false) {
             link.send_pattern(PATTERN_OFF);
             link.write(dpcd::TRAINING_PATTERN_SET, &[PATTERN_OFF])
                 .then_some(())
@@ -175,7 +191,6 @@ pub fn train(link: &mut dyn Link, lanes: usize, rate: u8) -> Result<Drive, Train
     let _ = link.write(dpcd::TRAINING_PATTERN_SET, &[PATTERN_OFF]);
     Err(TrainingError::Equalization)
 }
-
 
 const CODING_128B132B: u8 = 1 << 1;
 const PATTERN_2_CDS: u8 = 3;
@@ -308,6 +323,17 @@ pub fn train_128b132b(link: &mut dyn Link, lanes: usize, rate: u8) -> Result<u8,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_holds_while_every_lane_it_uses_locks_and_aligns() {
+        assert!(link_holds(&[0x77, 0x77, 0x81], 4, false));
+        assert!(link_holds(&[0x77, 0x00, 0x01], 2, false));
+        assert!(!link_holds(&[0x77, 0x07, 0x01], 4, false));
+        assert!(!link_holds(&[0x77, 0x77, 0x00], 4, false));
+        assert!(!link_holds(&[0, 0, 0], 1, false));
+        assert!(link_holds(&[0x66, 0x66, 0x0c], 4, true));
+        assert!(!link_holds(&[0x66, 0x66, 0x04], 4, true));
+    }
 
     struct FakeLink {
         registers: [u8; 0x300],

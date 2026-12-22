@@ -120,10 +120,15 @@ pub fn sink_behind(
     read_extension: impl FnOnce(&mut [u8; crate::edid::BLOCK_BYTES]) -> bool,
 ) -> HdmiSink {
     let mut extension = [0u8; crate::edid::BLOCK_BYTES];
-    match extension_count(base) > 0 && read_extension(&mut extension) {
+    let read = extension_count(base) > 0 && read_extension(&mut extension);
+    match read && adds_up(&extension) {
         true => hdmi_sink(&extension),
         false => HdmiSink::default(),
     }
+}
+
+fn adds_up(block: &[u8; crate::edid::BLOCK_BYTES]) -> bool {
+    block.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)) == 0
 }
 
 /// Tells the sink through `write` (an SCDC register and its value, true when written) that an
@@ -275,11 +280,17 @@ impl Format {
     }
 }
 
-/// The CTA-861 timing of video format `vic`, for the 3840 by 2160 formats at 50, 60, 100 and
-/// 120 Hz and the 7680 by 4320 ones from 24 to 60 Hz.
+/// The CTA-861 timing of video format `vic`, for HD and full HD at 60 Hz, the 3840 by 2160
+/// formats at 50, 60, 100 and 120 Hz and the 7680 by 4320 ones from 24 to 60 Hz.
 pub fn vic_timing(vic: u8) -> Option<crate::edid::Timing> {
-    let format = FORMATS.iter().find(|format| format.vic == vic)?;
-    Some(format.timing())
+    match vic {
+        HD_VIC => Some(HD_60),
+        FULL_HD_VIC => Some(FULL_HD_60),
+        _ => FORMATS
+            .iter()
+            .find(|format| format.vic == vic)
+            .map(Format::timing),
+    }
 }
 
 /// The CTA-861 video format `timing` is, 0 when it is none this driver knows.
@@ -496,6 +507,26 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_extension_block_is_not_believed() {
+        let mut base = [0u8; 128];
+        base[126] = 1;
+        let mut extension = [0u8; 128];
+        extension[..8].copy_from_slice(&[CEA_EXTENSION, 3, 9, 0, 0x64, 0x03, 0x0c, 0x00]);
+        extension[127] = extension
+            .iter()
+            .fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+        let behind = |extension: [u8; 128]| {
+            sink_behind(&base, |out| {
+                *out = extension;
+                true
+            })
+        };
+        assert!(behind(extension).hdmi);
+        extension[20] ^= 1;
+        assert_eq!(behind(extension), HdmiSink::default());
+    }
+
+    #[test]
     fn an_8k_format_is_twice_a_uhd_one_and_is_named_in_a_version_3_infoframe() {
         let timing = vic_timing(199).unwrap();
         assert_eq!((timing.width, timing.height), (7680, 4320));
@@ -504,10 +535,7 @@ mod tests {
         assert_eq!(vic_timing(196).unwrap().refresh_mhz(), 30_000);
         assert_eq!(vic_timing(194).unwrap().refresh_mhz(), 24_000);
         for vic in [4, 16, 96, 97, 117, 118, 194, 197, 199] {
-            let known = [(4, HD_60), (16, FULL_HD_60)];
-            let known = known.into_iter().find(|(code, _)| *code == vic);
-            let timing = known.map_or_else(|| vic_timing(vic).unwrap(), |(_, timing)| timing);
-            assert_eq!(vic_of(&timing), vic);
+            assert_eq!(vic_of(&vic_timing(vic).unwrap()), vic);
         }
         assert_eq!(avi_infoframe(199)[1], 3);
         assert_eq!(avi_infoframe(97)[1], 2);

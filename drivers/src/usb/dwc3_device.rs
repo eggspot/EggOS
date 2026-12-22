@@ -115,7 +115,8 @@ const CONTROL_BUFFER_BYTES: usize = 0x400;
 const SEND_RING_AT: usize = 0x2000;
 const RECEIVE_RING_AT: usize = 0x2400;
 const SLOT_BYTES: usize = 64;
-const SLOTS: usize = 4;
+const SLOTS: usize = 5;
+const MOST_QUEUED: usize = SLOTS - 1;
 const RECEIVE_BLOCKS_AT: usize = 0x4000;
 const SEND_BLOCKS_AT: usize = RECEIVE_BLOCKS_AT + SLOTS * BLOCK_BYTES;
 /// The DMA memory a device needs.
@@ -519,7 +520,12 @@ impl<R: RegisterIo, M: DmaMemory> Dwc3Device<R, M> {
         for endpoint in [RECEIVE, SEND] {
             self.command(endpoint, COMMAND_CLEAR_STALL, [0, 0])?;
         }
-        for slot in 0..SLOTS {
+        for ring in [RECEIVE_RING_AT, SEND_RING_AT] {
+            for slot in 0..SLOTS {
+                write32(&self.memory, slot_at(ring, slot) + 12, 0);
+            }
+        }
+        for slot in 0..MOST_QUEUED {
             self.queue_block(RECEIVE, slot, BLOCK_BYTES)?;
         }
         self.notifications = self.function.notifications(true, self.speed).into();
@@ -799,7 +805,8 @@ impl<R: RegisterIo, M: DmaMemory> Dwc3Device<R, M> {
                 }
             }
             self.next_to_receive = (slot + 1) % SLOTS;
-            if self.queue_block(RECEIVE, slot, BLOCK_BYTES).is_err() {
+            let empty = (slot + MOST_QUEUED) % SLOTS;
+            if self.queue_block(RECEIVE, empty, BLOCK_BYTES).is_err() {
                 return None;
             }
         }
@@ -842,7 +849,7 @@ impl<R: RegisterIo, M: DmaMemory> Dwc3Device<R, M> {
         }
         self.reclaim_sent();
         for _ in 0..2 {
-            if self.in_flight == SLOTS {
+            if self.in_flight == MOST_QUEUED {
                 return Err(DeviceError::Full);
             }
             let at = SEND_BLOCKS_AT + self.next_to_send * BLOCK_BYTES;
@@ -949,7 +956,8 @@ mod tests {
     fn choosing_the_data_setting_brings_the_link_up_and_a_reset_takes_it_down() {
         let mut device = configured();
         assert!(device.is_link_up());
-        assert!(!device.is_done(RECEIVE_RING_AT, SLOTS - 1));
+        assert!(!device.is_done(RECEIVE_RING_AT, MOST_QUEUED - 1));
+        assert!(device.is_done(RECEIVE_RING_AT, MOST_QUEUED));
         report(&mut device, EVENT_OF_CONTROLLER | CONTROLLER_BUS_RESET << 8);
         assert!(!device.is_link_up());
         assert_eq!(device.transmit(&[0; 60]), Err(DeviceError::NoComputer));
@@ -996,6 +1004,7 @@ mod tests {
         assert_eq!(device.receive(&mut frame), Some(60));
         assert_eq!(frame[0], 8);
         assert_eq!(device.receive(&mut frame), None);
-        assert!(!device.is_done(RECEIVE_RING_AT, 0));
+        assert!(device.is_done(RECEIVE_RING_AT, 0));
+        assert!(!device.is_done(RECEIVE_RING_AT, MOST_QUEUED));
     }
 }

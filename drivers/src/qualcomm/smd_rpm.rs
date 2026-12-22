@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 pub const CHANNEL: &[u8] = b"rpm_requests";
 
 const SERVICE_REQUEST: u32 = 0x0071_6572;
+const MESSAGE_NUMBER: u32 = 0x2367_736d;
 const MESSAGE_ERROR: u32 = 0x0072_7265;
 const ACTIVE_SET: u32 = 0;
 const KEY_SWITCH_ENABLE: u32 = 0x6e65_7773;
@@ -125,17 +126,34 @@ pub fn accepted(reply: &[u8]) -> Result<(), RpmError> {
     if word(reply, 0) != Some(SERVICE_REQUEST) {
         return Err(RpmError::Refused);
     }
-    let end = (8 + word(reply, 4).ok_or(RpmError::Refused)? as usize).min(reply.len());
-    let mut at = 8;
-    while at + 8 <= end {
-        let kind = word(reply, at).ok_or(RpmError::Refused)?;
-        let length = word(reply, at + 4).ok_or(RpmError::Refused)? as usize;
-        if kind == MESSAGE_ERROR {
-            return Err(RpmError::Refused);
-        }
-        at = (at + 8 + length).next_multiple_of(4);
+    match messages(reply).any(|(kind, _)| kind == MESSAGE_ERROR) {
+        true => Err(RpmError::Refused),
+        false => Ok(()),
     }
-    Ok(())
+}
+
+fn messages(reply: &[u8]) -> impl Iterator<Item = (u32, usize)> {
+    let end = word(reply, 4)
+        .map_or(0, |bytes| (bytes as usize).saturating_add(8))
+        .min(reply.len());
+    let mut at = 8;
+    core::iter::from_fn(move || {
+        if at + 8 > end {
+            return None;
+        }
+        let kind = word(reply, at)?;
+        let length = word(reply, at + 4)? as usize;
+        let data = at + 8;
+        at = data.saturating_add(length).min(end).next_multiple_of(4);
+        Some((kind, data))
+    })
+}
+
+/// The number of the request that `reply` answers, when it names one.
+pub fn answered_request(reply: &[u8]) -> Option<u32> {
+    messages(reply)
+        .find(|&(kind, _)| kind == MESSAGE_NUMBER)
+        .and_then(|(_, data)| word(reply, data))
 }
 
 /// The RPM's request channel.
@@ -165,7 +183,10 @@ impl<R: RegisterIo, D: Doorbell> SmdRpm<R, D> {
         self.channel.send(&request(message, kind, number, pairs))?;
         loop {
             if let Some(reply) = self.channel.receive() {
-                return accepted(&reply);
+                if answered_request(&reply).is_none_or(|number| number == message) {
+                    return accepted(&reply);
+                }
+                continue;
             }
             if !keep_waiting() {
                 return Err(RpmError::TimedOut);
@@ -240,10 +261,11 @@ mod tests {
         assert_eq!(word(&packet, 8), Some(7));
         assert_eq!(word(&packet, 28), Some(KEY_SWITCH_ENABLE));
         let mut ok = Vec::new();
-        for value in [SERVICE_REQUEST, 12, 0x2367_736d, 4, 7] {
+        for value in [SERVICE_REQUEST, 12, MESSAGE_NUMBER, 4, 7] {
             ok.extend_from_slice(&value.to_le_bytes());
         }
         assert_eq!(accepted(&ok), Ok(()));
+        assert_eq!(answered_request(&ok), Some(7));
         let mut refused = ok.clone();
         refused[4..8].copy_from_slice(&40u32.to_le_bytes());
         for value in [MESSAGE_ERROR, 24] {

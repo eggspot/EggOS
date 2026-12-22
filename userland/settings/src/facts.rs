@@ -11,9 +11,9 @@ use eggos_settings_file::placement::Placement;
 use eggos_settings_file::{
     DisplayAccessibility, InputPreferences, KeyAccessibility, KeyboardLayoutSet, SwitchKey,
 };
+use eggos_toolkit::screen_names::{MOST_SCREENS, ScreenName};
 use eggos_toolkit::text::Text;
 use eggos_toolkit::theme::Theme;
-use eggos_toolkit::window::{MOST_SCREENS, ScreenName};
 
 /// The system's facts and the current choices.
 #[derive(Debug, Clone, Copy, PartialEq)]

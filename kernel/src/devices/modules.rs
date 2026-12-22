@@ -732,11 +732,7 @@ extern "C" fn probe_i2c_bus(context: usize, bus: *mut abi::I2cBus) -> bool {
     true
 }
 
-extern "C" fn probe_type_c_plug(
-    _context: usize,
-    phy_start: u64,
-    plug: *mut abi::TypeCPlugState,
-) -> bool {
+extern "C" fn host_type_c_plug(phy_start: u64, plug: *mut abi::TypeCPlugState) -> bool {
     let Some(reported) = reported_type_c_plug(phy_start) else {
         return false;
     };
@@ -756,6 +752,26 @@ extern "C" fn probe_type_c_plug(
 fn reported_type_c_plug(phy_start: u64) -> Option<eggos_drivers::gpu::qualcomm_qmp_dp::TypeCPlug> {
     #[cfg(any(test, feature = "qualcomm-adsp"))]
     return super::qualcomm_adsp::type_c_plug(phy_start);
+    #[cfg(not(any(test, feature = "qualcomm-adsp")))]
+    return None;
+}
+
+extern "C" fn host_with_type_c_phys(work: extern "C" fn(context: usize), context: usize) {
+    super::type_c_phys::hold_while(&mut || work(context));
+}
+
+extern "C" fn host_display_port_hot_plug(phy_start: u64) -> u32 {
+    match reported_hot_plug(phy_start) {
+        Some(true) => abi::SCREEN_PLUGGED,
+        Some(false) => abi::SCREEN_UNPLUGGED,
+        None => abi::SCREEN_UNREPORTED,
+    }
+}
+
+#[cfg_attr(not(any(test, feature = "qualcomm-adsp")), expect(unused_variables))]
+fn reported_hot_plug(phy_start: u64) -> Option<bool> {
+    #[cfg(any(test, feature = "qualcomm-adsp"))]
+    return super::qualcomm_adsp::display_port_hot_plug(phy_start);
     #[cfg(not(any(test, feature = "qualcomm-adsp")))]
     return None;
 }
@@ -867,6 +883,7 @@ impl crate::sound::SoundOutput for ModuleSound {
             abi::Jack::Headphone => "Headphones",
             abi::Jack::LineOut => "Line out",
             abi::Jack::Speaker => "Built-in speakers",
+            abi::Jack::Hdmi => "HDMI",
         }
     }
 
@@ -1117,7 +1134,7 @@ impl eggos_drivers::gpu::late_output::LateOutput for ModuleOutput {
         }
     }
 
-    fn darken(&mut self) {
+    fn darken(&mut self, _pause: &mut dyn FnMut(u32)) {
         (self.port.dark)(self.port.context);
     }
 
@@ -1579,6 +1596,9 @@ pub(crate) fn host<P: Platform>() -> &'static Host {
         publish_wireless_status: host_publish_wireless_status,
         install_input: host_install_input,
         dma_release: host_dma_release,
+        type_c_plug: host_type_c_plug,
+        display_port_hot_plug: host_display_port_hot_plug,
+        with_type_c_phys: host_with_type_c_phys,
         direct_map_offset: FRAMES
             .lock()
             .as_ref()
@@ -1956,7 +1976,6 @@ fn offer_with(
         i2c_target: probe_i2c_target,
         i2c_bus: probe_i2c_bus,
         bind_pin_interrupt: probe_bind_pin_interrupt,
-        type_c_plug: probe_type_c_plug,
         register_connector: probe_register_connector,
         name_screen: probe_name_screen,
         register_link: probe_register_link,

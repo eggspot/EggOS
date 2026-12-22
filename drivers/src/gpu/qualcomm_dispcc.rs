@@ -307,6 +307,27 @@ impl<R: RegisterIo> DisplayClocks<R> {
     }
 }
 
+impl<R: RegisterIo> DisplayClocks<R> {
+    /// Whether the link clock runs, without which the controller's link registers do not answer.
+    pub fn stream_runs(&self) -> bool {
+        self.regs.read32(self.places.link) & (BRANCH_ENABLED | CLOCK_OFF) == BRANCH_ENABLED
+    }
+
+    /// Stops the pixel and link clocks; the AUX clock runs on, for the next sink.
+    pub fn stop_stream(&self) {
+        let places = &self.places;
+        for branch in [places.pixel, places.link_interface, places.link] {
+            let value = self.regs.read32(branch);
+            self.regs.write32(branch, value & !BRANCH_ENABLED);
+        }
+        for root in [places.pixel_root, places.link_root] {
+            let command = self.regs.read32(root);
+            self.regs
+                .write32(root, command & !(ROOT_ENABLED | ROOT_UPDATE));
+        }
+    }
+}
+
 /// Where one chip keeps DSI host 0's byte, byte interface, pixel and escape clocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DsiClockPlaces {
@@ -470,6 +491,30 @@ mod tests {
         assert!(writes.contains(&(0x81d8 + ROOT_CONFIGURATION, 4 << 8 | DUAL_EDGE)));
         assert_eq!(DpClocks::of(b"qcom,sc7180-dispcc", 1), None);
         assert_eq!(DpClocks::of(b"qcom,sm8250-dispcc", 0), Some(SC7180_DP));
+    }
+
+    #[test]
+    fn a_stopped_stream_keeps_only_the_aux_clock() {
+        let clocks = DisplayClocks {
+            regs: FakeRegs::default(),
+            places: SC7180_DP,
+        };
+        assert!(!clocks.stream_runs());
+        clocks.regs.script_reads(
+            SC7180_DP.link,
+            &[BRANCH_ENABLED, BRANCH_ENABLED | CLOCK_OFF],
+        );
+        assert!(clocks.stream_runs());
+        assert!(!clocks.stream_runs());
+        clocks.regs.script_reads(SC7180_DP.link, &[BRANCH_ENABLED]);
+        clocks
+            .regs
+            .script_reads(SC7180_DP.link_root, &[ROOT_ENABLED]);
+        clocks.stop_stream();
+        let writes = clocks.regs.writes();
+        assert!(writes.contains(&(SC7180_DP.link, 0)));
+        assert!(writes.contains(&(SC7180_DP.link_root, 0)));
+        assert!(!writes.iter().any(|&(at, _)| at == SC7180_DP.aux));
     }
 
     #[test]

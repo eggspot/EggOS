@@ -22,6 +22,7 @@ use crate::devices::interrupts::DeviceEvents;
 use crate::sync::LeafSpinLock;
 use crate::terminal::{self, ViewMove};
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use eggos_drivers::desktop::Profile;
 use eggos_drivers::desktop::protocol::DEAD_KEY_CHARACTER;
@@ -883,12 +884,14 @@ pub const MOST_DEVICE_PREFERENCES: usize = 16;
 const NOT_A_POINTER: u8 = u8::MAX;
 
 static DEVICE_PREFERENCES: crate::sync::LeafSpinLock<[DevicePreferences; MOST_DEVICE_PREFERENCES]> =
-    crate::sync::LeafSpinLock::new_leaf([DevicePreferences {
-        pointer_speed: None,
-        acceleration: None,
-        left_handed: None,
-        natural_scrolling: None,
-    }; MOST_DEVICE_PREFERENCES]);
+    crate::sync::LeafSpinLock::new_leaf(
+        [DevicePreferences {
+            pointer_speed: None,
+            acceleration: None,
+            left_handed: None,
+            natural_scrolling: None,
+        }; MOST_DEVICE_PREFERENCES],
+    );
 
 static POINTER_ACCELERATION: AtomicBool = AtomicBool::new(true);
 
@@ -906,7 +909,10 @@ pub fn pointer_acceleration() -> bool {
 /// from 0, D601); `false` for a number past [`MOST_DEVICE_PREFERENCES`] or a speed out of 1 to
 /// 10.
 pub fn set_device_preferences(device: usize, preferences: DevicePreferences) -> bool {
-    if preferences.pointer_speed.is_some_and(|speed| !(1..=10).contains(&speed)) {
+    if preferences
+        .pointer_speed
+        .is_some_and(|speed| !(1..=10).contains(&speed))
+    {
         return false;
     }
     match DEVICE_PREFERENCES.lock().get_mut(device) {
@@ -1104,6 +1110,38 @@ impl InputState {
     /// Stops repeating the key held down: its device went away before it was let go (D563).
     pub fn stop_repeating(&mut self) {
         self.repeat = KeyRepeat::new();
+    }
+
+    /// Lets go of every key and button held, as the report of a device that went away before
+    /// they were let go would have (#239).
+    pub fn release_held(
+        &mut self,
+        capabilities: &Capabilities,
+        report: &mut PendingReport,
+        screen: Option<(u32, u32)>,
+        timing: Timing,
+        sink: &mut dyn InputSink,
+    ) {
+        let at_once = Timing {
+            slow_keys: 0,
+            bounce_keys: 0,
+            ..timing
+        };
+        self.slow = None;
+        let buttons_held = self.buttons_held;
+        let buttons = BUTTONS
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| buttons_held >> index & 1 != 0)
+            .map(|(_, &(_, code))| code);
+        let held: Vec<u16> = self.keyboard.held_keys().chain(buttons).collect();
+        for code in held {
+            let release = RawEvent::new(event_type::KEY, code, 0);
+            self.translate(release, capabilities, report, screen, at_once, sink);
+        }
+        let end = RawEvent::new(event_type::SYN, SYN_REPORT, 0);
+        self.translate(end, capabilities, report, screen, at_once, sink);
+        self.stop_repeating();
     }
 
     /// Has the arrow keys send `mode`'s forms, as the terminal's program asked.
@@ -1737,7 +1775,9 @@ impl InputState {
             }
             (
                 event_type::ABS,
-                code @ (absolute::MT_POSITION_X | absolute::MT_POSITION_Y | absolute::MT_TRACKING_ID),
+                code @ (absolute::MT_POSITION_X
+                | absolute::MT_POSITION_Y
+                | absolute::MT_TRACKING_ID),
             ) => {
                 if let Some(index) = extra_finger(report.touch_slot) {
                     let finger = &mut report.extra[index];
@@ -1769,7 +1809,10 @@ impl InputState {
         self.accept_slow_key(timing, sink);
         if self.mouse_keys.next().is_some() {
             let held = self.mouse_keys_held();
-            if let Some((dx, dy)) = self.mouse_keys.due(timing.now, timing.mouse_keys_tick, held) {
+            if let Some((dx, dy)) = self
+                .mouse_keys
+                .due(timing.now, timing.mouse_keys_tick, held)
+            {
                 self.move_pointer_by(dx, dy, sink);
             }
         }
@@ -2304,10 +2347,16 @@ fn poll_devices<P: Platform>(
             input.state.set_layouts(layouts, switch_key);
             let mut more = false;
             for slot in input.sources.iter_mut() {
-                if slot.as_ref().is_some_and(|source| source.device.is_gone()) {
-                    *slot = None;
-                    input.state.stop_repeating();
-                }
+                let Some(mut gone) = slot.take_if(|source| source.device.is_gone()) else {
+                    continue;
+                };
+                input.state.release_held(
+                    &gone.capabilities,
+                    &mut gone.report,
+                    screen,
+                    timing,
+                    &mut sink,
+                );
             }
             for source in input.sources.iter_mut().flatten() {
                 let budget = (POLL_BUDGET_BYTES - sink.length) / KeyBytes::CAPACITY;

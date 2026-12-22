@@ -320,6 +320,7 @@ struct Dcp {
     picture: (u32, u32),
     crashed: bool,
     attached: bool,
+    left: bool,
     frame: Option<LateFrame>,
     mapped: Vec<MappedFrame>,
 }
@@ -508,7 +509,7 @@ impl Dcp {
             self.crashed = true;
             return;
         }
-        let mut replug = false;
+        let mut replug = self.service.take_spoken();
         while let Some((endpoint, payload)) = self.waiting.pop_front() {
             if endpoint != dcp::ENDPOINT {
                 continue;
@@ -532,6 +533,7 @@ impl Dcp {
         });
         if let Ok(plugged) = plugged {
             self.attached = plugged.is_some();
+            self.left |= !self.attached;
         }
     }
 
@@ -586,17 +588,21 @@ impl Dcp {
             .dart
             .find_free(FIRST_SHARED_ADDRESS, bytes)
             .ok_or("no room in the DCP's DART")?;
-        let mapped = self.memory.dart.map(address, physical, bytes).is_ok()
-            && self.display_dart.map(address, physical, bytes).is_ok();
+        let unmapped = "the framebuffer could not be mapped";
+        self.memory
+            .dart
+            .map(address, physical, bytes)
+            .map_err(|_| unmapped)?;
+        if self.display_dart.map(address, physical, bytes).is_err() {
+            let _ = self.memory.dart.unmap(address, bytes);
+            return Err(unmapped);
+        }
         self.mapped.push(MappedFrame {
             physical,
             address,
             bytes,
         });
-        match mapped {
-            true => Ok(address + offset),
-            false => Err("the framebuffer could not be mapped"),
-        }
+        Ok(address + offset)
     }
 
     fn show_frame(&mut self, physical: u64) -> Result<(), &'static str> {
@@ -689,7 +695,11 @@ impl LateEngine for DcpFrames {
 
 impl LateOutput for DcpOutput {
     fn sink_present(&mut self) -> bool {
-        with_dcp(self.index, |dcp| dcp.attached && !dcp.crashed).unwrap_or(false)
+        with_dcp(self.index, |dcp| {
+            let left = core::mem::take(&mut dcp.left);
+            dcp.attached && !left && !dcp.crashed
+        })
+        .unwrap_or(false)
     }
 
     fn preferred_timing(
@@ -710,20 +720,20 @@ impl LateOutput for DcpOutput {
         timing: &Timing,
         frame: (u64, u32),
         _keep_waiting: &mut dyn FnMut() -> bool,
-        _pause: &mut dyn FnMut(u32),
+        pause: &mut dyn FnMut(u32),
     ) -> Result<Box<dyn LateEngine>, &'static str> {
         let lit = with_dcp(self.index, |dcp| {
             dcp.light_beside(frame, (timing.width, timing.height))
         })
         .ok_or("no such DCP")?;
         if let Err(reason) = lit {
-            self.darken();
+            self.darken(pause);
             return Err(reason);
         }
         Ok(Box::new(DcpFrames { index: self.index }))
     }
 
-    fn darken(&mut self) {
+    fn darken(&mut self, _pause: &mut dyn FnMut(u32)) {
         let _ = with_dcp(self.index, |dcp| dcp.darken());
     }
 
@@ -1036,6 +1046,7 @@ fn light(
         picture: (0, 0),
         crashed: false,
         attached: false,
+        left: false,
         frame: None,
         mapped: Vec::new(),
     };

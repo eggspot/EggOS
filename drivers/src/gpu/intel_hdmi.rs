@@ -104,6 +104,34 @@ pub fn read_at<R: RegisterIo>(
     out: &mut [u8],
     keep_waiting: &mut dyn FnMut() -> bool,
 ) -> Result<(), GmbusError> {
+    read_device(regs, pins, (EDID_ADDRESS, index), out, keep_waiting)
+}
+
+/// Reads the sink's SCDC register `register` over GMBUS.
+pub fn read_scdc<R: RegisterIo>(
+    regs: &R,
+    pins: u32,
+    register: u8,
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> Result<u8, GmbusError> {
+    let mut value = [0u8];
+    read_device(
+        regs,
+        pins,
+        (SCDC_ADDRESS, register),
+        &mut value,
+        keep_waiting,
+    )?;
+    Ok(value[0])
+}
+
+fn read_device<R: RegisterIo>(
+    regs: &R,
+    pins: u32,
+    (address, index): (u32, u8),
+    out: &mut [u8],
+    keep_waiting: &mut dyn FnMut() -> bool,
+) -> Result<(), GmbusError> {
     regs.write32(GMBUS_SELECT, pins);
     regs.write32(
         GMBUS_COMMAND,
@@ -112,7 +140,7 @@ pub fn read_at<R: RegisterIo>(
             | CYCLE_INDEX
             | (out.len() as u32) << BYTE_COUNT_SHIFT
             | u32::from(index) << INDEX_SHIFT
-            | EDID_ADDRESS << 1
+            | address << 1
             | READ,
     );
     let mut read = (|| {

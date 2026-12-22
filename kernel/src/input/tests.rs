@@ -1353,3 +1353,30 @@ fn a_device_s_own_preferences_are_kept_by_its_place() {
     ));
     assert!(set_device_preferences(3, DevicePreferences::default()));
 }
+
+#[test]
+fn what_an_unplugged_device_held_is_let_go() {
+    let mut state = InputState::new();
+    let mut device = Device::keyboard();
+    send(&mut state, &mut device, &press(key::LEFT_SHIFT), SCREEN, 0);
+    send(&mut state, &mut device, &press(button::LEFT), SCREEN, 0);
+    assert!(state.anything_held());
+    let mut recorded = Recorded::default();
+    state.release_held(
+        &device.capabilities,
+        &mut device.report,
+        SCREEN,
+        timing(10),
+        &mut recorded,
+    );
+    assert!(!state.anything_held());
+    assert!(recorded.events.iter().any(|event| matches!(
+        event,
+        InputEvent::Key {
+            code: key::LEFT_SHIFT,
+            pressed: false,
+            ..
+        }
+    )));
+    assert_eq!(state.next_repeat(), None);
+}

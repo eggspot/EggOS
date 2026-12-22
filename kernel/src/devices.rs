@@ -63,6 +63,7 @@ pub mod soc_display;
 pub mod sound;
 #[cfg(any(test, feature = "nvme", feature = "ahci"))]
 pub mod storage;
+pub mod type_c_phys;
 #[cfg(any(test, feature = "xhci"))]
 pub mod usb;
 #[cfg(any(test, feature = "vendor-gpus"))]

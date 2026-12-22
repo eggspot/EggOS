@@ -118,11 +118,13 @@ impl Model {
     }
 }
 
-/// A SuperSpeed PHY, through its registers in `regs`.
+/// A SuperSpeed PHY, through its registers in `regs`. `exclusively` runs its argument while
+/// DisplayPort's driver leaves the registers both share alone.
 #[derive(Debug)]
 pub struct Usb3Phy<R: RegisterIo> {
     pub regs: R,
     pub model: Model,
+    pub exclusively: fn(&mut dyn FnMut()),
 }
 
 impl<R: RegisterIo> Usb3Phy<R> {
@@ -180,7 +182,7 @@ impl<R: RegisterIo> Usb3Phy<R> {
         let layout = self.model.layout();
         let settings = self.model.settings();
         if self.model.is_shared() {
-            self.take_lanes(reversed);
+            (self.exclusively)(&mut || self.take_lanes(reversed));
         }
         self.set_bits(layout.coding + layout.power_down, POWERED);
         self.write_all(layout.serdes, settings.serdes);
@@ -212,8 +214,10 @@ impl<R: RegisterIo> Usb3Phy<R> {
         self.clear_bits(layout.coding + layout.start, SERDES_AND_CODING_START);
         self.clear_bits(layout.coding + layout.power_down, POWERED);
         if self.model.is_shared() {
-            self.set_bits(RESET_OVERRIDE, USB3_RESET);
-            self.clear_bits(PHY_MODE, USB3_MODE);
+            (self.exclusively)(&mut || {
+                self.set_bits(RESET_OVERRIDE, USB3_RESET);
+                self.clear_bits(PHY_MODE, USB3_MODE);
+            });
         }
     }
 }
@@ -227,6 +231,7 @@ mod tests {
         Usb3Phy {
             regs: FakeRegs::default(),
             model: Model::X1e80100Combo,
+            exclusively: |work| work(),
         }
     }
 
@@ -268,6 +273,7 @@ mod tests {
         let phy = Usb3Phy {
             regs: FakeRegs::default(),
             model: Model::Msm8996,
+            exclusively: |work| work(),
         };
         phy.regs
             .script_reads(MSM8996.coding + MSM8996.status, &[NOT_READY]);

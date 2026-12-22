@@ -976,12 +976,16 @@ pub enum Vop2Hdmi<R: RegisterIo> {
 
 /// The HDMI outputs of `vop`'s chip no video port feeds yet, each with a free video port to
 /// light it on: `lit` when `vop` shows the first screen, whose port is taken. The RK3588's
-/// second port comes last, so the first can take it for a line wider than its own.
+/// second port comes last, so the first can take it for a line wider than its own. None beside a
+/// screen on a port without windows, whose window the others could take away.
 pub fn free_hdmi_outputs<V: RegisterIo>(
     vop: &Vop2<V>,
     chip: Chip,
     lit: bool,
 ) -> Vec<(usize, usize)> {
+    if lit && vop.output_port() >= rockchip_vop2::PORTS_WITH_WINDOWS {
+        return Vec::new();
+    }
     let outputs = match chip {
         Chip::Rk3588 => 2,
         Chip::Rk3566 | Chip::Rk3568 => 1,
@@ -1079,7 +1083,7 @@ impl<R: RegisterIo + Send + Sync + 'static> LateOutput for LateVop2Hdmi<R> {
         lit.map(|()| Box::new(vop) as Box<dyn LateEngine>)
     }
 
-    fn darken(&mut self) {
+    fn darken(&mut self, _pause: &mut dyn FnMut(u32)) {
         self.port_of_vop().stop();
         self.widest = rockchip_vop2::WIDEST_SPLIT;
         if let Vop2Hdmi::Rk3588(hdmi) = &self.hdmi {

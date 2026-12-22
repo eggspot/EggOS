@@ -7,6 +7,8 @@
 //! `sec_mi2s` function.
 
 use super::{FRAME_BYTES, PcmFormat};
+use crate::dma::DmaMemory;
+use crate::gpio::qualcomm as tlmm;
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` string of the LPASS's audio interface.
@@ -15,6 +17,12 @@ pub const COMPATIBLE: &[u8] = b"qcom,apq8016-lpass-cpu";
 /// The device tree `compatible` string of the DragonBoard 410c's sound card, whose registers
 /// are the microphone and speaker I/O muxes.
 pub const SOUND_CARD_COMPATIBLE: &[u8] = b"qcom,apq8016-sbc-sndcard";
+
+/// The device tree `compatible` string of the MSM8916's pin controller.
+pub const PINCTRL_COMPATIBLE: &[u8] = b"qcom,msm8916-pinctrl";
+
+/// The bytes of the ring a [`LpassPlayer`] plays, which must lie below 4 GiB.
+pub const RING_BYTES: usize = 16 * 1024;
 
 /// The quaternary MI2S port, wired to the ADV7533.
 pub const QUATERNARY: usize = 3;
@@ -31,6 +39,8 @@ pub const FORMAT: PcmFormat = PcmFormat {
     channels: 2,
 };
 
+const PERIOD_BYTES: u32 = 4 * 1024;
+const I2S_PIN_MILLIAMPS: u32 = 8;
 const I2S_CONTROL: usize = 0x1000;
 const I2S_STRIDE: usize = 0x1000;
 const SPEAKER_ENABLED: u32 = 1 << 14;
@@ -193,10 +203,156 @@ impl Ring {
     }
 }
 
+/// The register blocks a [`LpassPlayer`] works through.
+#[derive(Debug)]
+pub struct LpassBlocks<R: RegisterIo> {
+    /// The audio interface ([`COMPATIBLE`]).
+    pub interface: R,
+    /// The global clock controller.
+    pub clocks: R,
+    /// The board's I/O muxes ([`SOUND_CARD_COMPATIBLE`]).
+    pub io_mux: R,
+    /// The pin controller ([`PINCTRL_COMPATIBLE`]).
+    pub pins: R,
+}
+
+/// The sound the quaternary MI2S port plays from a ring in `memory`, in [`FORMAT`].
+#[derive(Debug)]
+pub struct LpassPlayer<R: RegisterIo, M: DmaMemory> {
+    lpass: Lpass<R>,
+    ring: Ring,
+    memory: M,
+    write_back: fn(&[u8]),
+}
+
+impl<R: RegisterIo, M: DmaMemory> LpassPlayer<R, M> {
+    /// Starts the port's clocks and plays the zeroed `memory` (at least [`RING_BYTES`], below
+    /// 4 GiB) round and round; `write_back` writes the CPU's cache lines of written samples
+    /// back to memory. `None` when a clock stays off or the memory does not fit.
+    pub fn start(
+        blocks: LpassBlocks<R>,
+        memory: M,
+        write_back: fn(&[u8]),
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<Self> {
+        let address = memory.dma_addr().get();
+        if memory.len() < RING_BYTES || u32::try_from(address + RING_BYTES as u64 - 1).is_err() {
+            return None;
+        }
+        for pin in I2S_PINS {
+            let place = tlmm::pin_place(PINCTRL_COMPATIBLE, pin)?;
+            tlmm::select_function(
+                &blocks.pins,
+                place.offset,
+                I2S_PIN_FUNCTION,
+                I2S_PIN_MILLIAMPS,
+            );
+        }
+        let clocks = AudioClocks {
+            regs: blocks.clocks,
+        };
+        if !clocks.start(keep_waiting) {
+            return None;
+        }
+        route_quaternary_to_pins(&blocks.io_mux);
+        let lpass = Lpass {
+            regs: blocks.interface,
+        };
+        lpass.start_playback(QUATERNARY, (address, RING_BYTES as u32), PERIOD_BYTES);
+        Some(Self {
+            lpass,
+            ring: Ring {
+                bytes: RING_BYTES,
+                written: 0,
+            },
+            memory,
+            write_back,
+        })
+    }
+
+    /// Queues the start of `samples`, whole frames as the ring has room: how many bytes.
+    pub fn write(&mut self, samples: &[u8]) -> usize {
+        let room = self.ring.room(self.lpass.position() % RING_BYTES);
+        let count = samples.len().min(room) / FRAME_BYTES * FRAME_BYTES;
+        let mut taken = 0;
+        for (at, length) in self.ring.pieces(count) {
+            if length == 0 {
+                continue;
+            }
+            // SAFETY: `at + length` stays inside the ring, whose memory this player alone writes.
+            let place = unsafe {
+                core::slice::from_raw_parts_mut(self.memory.as_mut_ptr().add(at), length)
+            };
+            place.copy_from_slice(&samples[taken..taken + length]);
+            (self.write_back)(place);
+            taken += length;
+        }
+        self.ring.advance(count);
+        count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dma::DmaAddr;
+    use crate::dma::fake::HostDma;
     use crate::io::fake::FakeRegs;
+
+    struct RingAt(HostDma, u64);
+
+    // SAFETY: the memory is the `HostDma`'s own; no device reaches the address in a host test.
+    unsafe impl DmaMemory for RingAt {
+        fn as_mut_ptr(&self) -> *mut u8 {
+            self.0.as_mut_ptr()
+        }
+
+        fn dma_addr(&self) -> DmaAddr {
+            DmaAddr::new(self.1)
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    fn player(address: u64) -> Option<LpassPlayer<FakeRegs, RingAt>> {
+        let blocks = LpassBlocks {
+            interface: FakeRegs::default(),
+            clocks: FakeRegs::default(),
+            io_mux: FakeRegs::default(),
+            pins: FakeRegs::default(),
+        };
+        let memory = RingAt(HostDma::zeroed(RING_BYTES / 4096), address);
+        LpassPlayer::start(blocks, memory, |_| {}, &mut || false)
+    }
+
+    #[test]
+    fn the_player_takes_whole_frames_until_its_ring_is_full() {
+        let mut player = player(0x9000_0000).unwrap();
+        let samples = [7u8; RING_BYTES + 3];
+        assert_eq!(player.write(&samples[..FRAME_BYTES + 1]), FRAME_BYTES);
+        assert_eq!(player.write(&samples), RING_BYTES - 2 * FRAME_BYTES);
+        assert_eq!(player.write(&samples), 0);
+        // SAFETY: the ring is the player's, `RING_BYTES` long, and nothing writes it now.
+        let ring = unsafe { core::slice::from_raw_parts(player.memory.as_mut_ptr(), RING_BYTES) };
+        assert!(
+            ring[..RING_BYTES - FRAME_BYTES]
+                .iter()
+                .all(|&byte| byte == 7)
+        );
+        assert!(
+            ring[RING_BYTES - FRAME_BYTES..]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+    }
+
+    #[test]
+    fn a_ring_the_dma_cannot_reach_is_refused() {
+        assert!(player((1 << 32) - RING_BYTES as u64).is_some());
+        assert!(player((1 << 32) - 4096).is_none());
+    }
 
     #[test]
     fn the_quaternary_port_plays_its_ring_through_read_dma_channel_0() {

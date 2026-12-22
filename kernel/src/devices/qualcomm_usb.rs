@@ -61,6 +61,8 @@ const SETTLE_MS: u64 = 300;
 const ATTACH_TIMEOUT_MS: u64 = 5_000;
 const CONTROLLER_RESET_US: u32 = 200;
 const HUB_LOOK_MS: u64 = 1_000;
+const RETRY_MS: u64 = 1_000;
+const MOST_RETRIES: u32 = 3;
 const POLL_MS: u64 = 10;
 const IDLE_LOOK_MS: u64 = 60_000;
 const LONGEST_SPIN_US: u32 = 1_000;
@@ -101,6 +103,7 @@ struct Usb3Place {
     phy: Usb3Phy<Mmio>,
     lines: Lines,
     start: u64,
+    is_clocked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +132,9 @@ struct Port {
     is_host_running: bool,
     network: NetworkSlot,
     is_network_attached: bool,
+    is_bus_powered: bool,
+    retry: Option<Deadline>,
+    tries_left: u32,
     macs: [MacAddress; 2],
 }
 
@@ -299,7 +305,9 @@ fn port_place(
                 phy: Usb3Phy {
                     regs: map(probe, place.registers)?,
                     model: place.model,
+                    exclusively: super::type_c_phys::hold_while,
                 },
+                is_clocked: false,
                 lines: lines(probe, tree, &place.needs)
                     .ok_or(refused("the USB3 PHY's clocks could not be mapped"))?,
                 start: place.registers.0,
@@ -326,8 +334,11 @@ fn port_place(
         setting: None,
         host: None,
         is_host_running: false,
-        network: Arc::new(SleepLock::new(None, Sleeping::spinning())),
+        network: Arc::new(SleepLock::new(None, Sleeping::once_scheduled())),
         is_network_attached: false,
+        is_bus_powered: false,
+        retry: None,
+        tries_left: MOST_RETRIES,
         macs: mac_addresses(tree, port.core.0),
     })
 }
@@ -399,6 +410,12 @@ impl Lines {
         })
     }
 
+    fn are_clocks_running(&self) -> bool {
+        self.clocks.iter().all(|clock| {
+            !clock.controller.has_clock(clock.index) || clock.controller.clock_runs(clock.index)
+        })
+    }
+
     fn pulse_resets<P: Platform>(&self, microseconds: u32) {
         for held in [true, false] {
             for reset in &self.resets {
@@ -452,9 +469,15 @@ impl Port {
                 xhci.attach_devices(&mut || settle.keep_waiting(), &mut || attach.keep_waiting());
                 self.host = Some(UsbHost::new(xhci, self.is_interrupting));
                 self.is_host_running = true;
+                for place in &mut self.usb3 {
+                    place.is_clocked = place.lines.are_clocks_running();
+                }
                 self.setting = Some(Setting {
                     role: Role::Host,
-                    is_reversed: self.usb3.iter().any(|place| place.phy.is_reversed()),
+                    is_reversed: self
+                        .usb3
+                        .iter()
+                        .any(|place| place.is_clocked && place.phy.is_reversed()),
                     has_usb3: !self.usb3.is_empty(),
                 });
                 set_status(self.core_start, "a host, as the firmware left it");
@@ -488,6 +511,31 @@ impl Port {
             .map_err(|_| "no memory for the USB controller's rings")
     }
 
+    fn connector(&self) -> Option<qualcomm_adsp::Connector> {
+        self.usb3
+            .iter()
+            .find_map(|place| qualcomm_adsp::connector(place.start))
+    }
+
+    fn is_plugged(&self) -> bool {
+        self.connector()
+            .and_then(|connector| connector.status)
+            .is_none_or(|status| status.connected)
+    }
+
+    fn follow_bus_power(&mut self) {
+        let is_plugged = self.is_plugged();
+        if self.is_bus_powered != is_plugged {
+            self.is_bus_powered = is_plugged;
+            self.glue.set_bus_powered(is_plugged);
+        }
+    }
+
+    fn try_again_later<P: Platform>(&mut self) {
+        self.retry = (self.tries_left > 0).then(|| Deadline::after::<P>(RETRY_MS));
+        self.tries_left = self.tries_left.saturating_sub(1);
+    }
+
     fn wanted(&self) -> Setting {
         let current = self.setting.unwrap_or(Setting {
             role: Role::Host,
@@ -499,11 +547,7 @@ impl Port {
             Roles::Device => Some(Role::Device),
             Roles::Either => None,
         };
-        let connector = self
-            .usb3
-            .iter()
-            .find_map(|place| qualcomm_adsp::connector(place.start));
-        let Some(connector) = connector else {
+        let Some(connector) = self.connector() else {
             return Setting {
                 role: role.unwrap_or(current.role),
                 ..current
@@ -530,14 +574,26 @@ impl Port {
         let wanted = self.wanted();
         let is_in_use =
             self.is_host_running && self.host.as_ref().is_some_and(UsbHost::has_mounted_disk);
-        if self.setting == Some(wanted) || is_in_use {
+        let is_changed = self.setting != Some(wanted);
+        let is_due = self
+            .retry
+            .as_mut()
+            .is_some_and(|retry| !retry.keep_waiting());
+        if is_in_use || !(is_changed || is_due) {
             return;
         }
+        if is_changed {
+            self.tries_left = MOST_RETRIES;
+        }
+        self.retry = None;
         self.stop::<P>();
         self.setting = Some(wanted);
         let words = match self.start::<P>(wanted) {
             Ok(words) => words,
-            Err(words) => words,
+            Err(words) => {
+                self.try_again_later::<P>();
+                words
+            }
         };
         set_status(self.core_start, words);
     }
@@ -553,20 +609,19 @@ impl Port {
         if let Some(mut network) = network {
             let mut deadline = Deadline::after::<P>(STEP_TIMEOUT_MS);
             let halted = network.disconnect(&mut || deadline.keep_waiting());
+            self.is_bus_powered = false;
             self.glue.set_bus_powered(false);
             if halted {
                 // SAFETY: the controller halted, so it no longer reaches its memory.
                 unsafe { network.into_memory().free() };
             }
         }
-        if self.setting.is_some() {
-            for place in &self.usb3 {
-                place.phy.stop();
-            }
+        for place in self.usb3.iter().filter(|place| place.is_clocked) {
+            place.phy.stop();
         }
     }
 
-    fn start_phys<P: Platform>(&self, setting: Setting) -> Result<bool, &'static str> {
+    fn start_phys<P: Platform>(&mut self, setting: Setting) -> Result<bool, &'static str> {
         for place in &self.usb2 {
             if !place.lines.power_up::<P>() || !place.lines.start_clocks::<P>() {
                 return Err("the USB 2 PHY's clocks did not start");
@@ -588,10 +643,11 @@ impl Port {
         if !setting.has_usb3 {
             return Ok(false);
         }
-        Ok(self.usb3.iter().all(|place| {
+        Ok(self.usb3.iter_mut().all(|place| {
             if !place.lines.power_up::<P>() || !place.lines.start_clocks::<P>() {
                 return false;
             }
+            place.is_clocked = true;
             if !place.phy.display_port_runs() {
                 place.lines.pulse_resets::<P>(RESET_US);
             }
@@ -657,7 +713,7 @@ impl Port {
                 unsafe { memory.free() };
                 error.description()
             })?;
-        self.glue.set_bus_powered(true);
+        self.follow_bus_power();
         let mut deadline = Deadline::after::<P>(STEP_TIMEOUT_MS);
         let connected = device.connect(has_usb3, &mut || deadline.keep_waiting());
         *self.network.lock() = Some(device);
@@ -682,9 +738,13 @@ impl Port {
             if !host.service::<P>(look_at_hubs) {
                 self.host = None;
                 self.is_host_running = false;
+                self.try_again_later::<P>();
                 set_status(self.core_start, "the USB controller stopped answering");
             }
             return;
+        }
+        if self.network.lock().is_some() {
+            self.follow_bus_power();
         }
         let mut network = self.network.lock();
         if let Some(device) = network.as_mut() {
@@ -696,8 +756,9 @@ impl Port {
 
     fn look_after_ms(&self) -> u64 {
         let is_polled = !self.is_interrupting && self.network.lock().is_some();
-        let has_hubs = self.is_host_running && self.host.as_ref().is_some_and(UsbHost::has_hubs);
-        match (is_polled, has_hubs, self.is_interrupting) {
+        let needs_looks = self.retry.is_some()
+            || self.is_host_running && self.host.as_ref().is_some_and(UsbHost::needs_looks);
+        match (is_polled, needs_looks, self.is_interrupting) {
             (true, _, _) => POLL_MS,
             (false, true, _) | (false, false, false) => HUB_LOOK_MS,
             (false, false, true) => IDLE_LOOK_MS,

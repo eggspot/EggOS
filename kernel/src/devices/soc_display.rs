@@ -13,10 +13,10 @@
 //! split across two layer mixers when one does not reach, and an MSM8916's left dark lights its
 //! DSI-to-HDMI bridge. The DPU of the Snapdragon 845 and later, Snapdragon X included, is taken
 //! over the same way; one the firmware left dark lights its eDP panel at the panel's own mode
-//! (#199), or else the first monitor that answers on a DisplayPort connector or USB-C port of
-//! its display subsystem (#225). An
-//! RK3399 VOP left dark with no HDMI screen lights the board's built-in panel over eDP or DSI,
-//! powered as its device tree says (#222).
+//! (#199); the monitors on the DisplayPort connectors and USB-C ports of its display subsystem
+//! (#225) are lit as further screens, with or without a first. An RK3399 VOP left dark with no
+//! HDMI screen lights the board's built-in panel over eDP or DSI, powered as its device tree
+//! says (#222).
 //!
 //! Outputs the first screen leaves free become further screens (#236): the RK3568's and
 //! RK3588's HDMI outputs on video ports of their own, the A64's HDMI on its second mixer beside
@@ -59,6 +59,7 @@ use eggos_drivers::gpu::qualcomm_display::{
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
+use eggos_drivers::gpu::qualcomm_dpu_routes::Parts;
 use eggos_drivers::gpu::qualcomm_dsi::{
     self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks,
 };
@@ -68,6 +69,7 @@ use eggos_drivers::gpu::qualcomm_dsi_phy_14nm::{self, Dsi14nmPhy};
 use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
+use eggos_drivers::gpu::qualcomm_late_dp::{DpuConnector, DpuOutputs, EDP_CONTROLLER, PortManager};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Scanout};
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::qualcomm_qmp_dp::{self, QmpDpPhy};
@@ -82,8 +84,7 @@ use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
 use eggos_drivers::gpu::rockchip_vop2::{self, Chip, Vop2};
 use eggos_drivers::i2c::qup::QupI2c;
 use eggos_drivers::io::Mmio;
-use eggos_drivers::sound::FRAME_BYTES;
-use eggos_drivers::sound::qualcomm_lpass::{self, AudioClocks, Lpass, Ring};
+use eggos_drivers::sound::qualcomm_lpass::{self, LpassBlocks, LpassPlayer};
 use eggos_hal::PhysicalRange;
 use eggos_hal::fdt;
 
@@ -838,7 +839,7 @@ fn light_mdp5_dsi(
                     .start_bridge_audio(&timing, channels, &mut || deadline.keep_waiting())
                     .is_ok()
                 && !crate::sound::is_present()
-                && let Some(sound) = lpass_output(probe)
+                && let Some(sound) = bridge_sound(probe)
             {
                 let _ = crate::sound::install(alloc::boxed::Box::new(sound));
             }
@@ -847,19 +848,11 @@ fn light_mdp5_dsi(
     )
 }
 
-const LPASS_RING_BYTES: usize = 16 * 1024;
-const LPASS_PERIOD_BYTES: u32 = 4 * 1024;
 const LPASS_CLOCK_MS: u64 = 10;
-const I2S_PIN_MILLIAMPS: u32 = 8;
-const MSM8916_PINCTRL: &[u8] = b"qcom,msm8916-pinctrl";
 
-struct LpassOutput {
-    lpass: Lpass<Mmio>,
-    ring: Ring,
-    memory: DmaRegion,
-}
+struct BridgeSound(LpassPlayer<Mmio, DmaRegion>);
 
-impl crate::sound::SoundOutput for LpassOutput {
+impl crate::sound::SoundOutput for BridgeSound {
     fn id(&self) -> &'static str {
         "lpass0-out"
     }
@@ -873,64 +866,29 @@ impl crate::sound::SoundOutput for LpassOutput {
     }
 
     fn write(&mut self, samples: &[u8]) -> usize {
-        let room = self.ring.room(self.lpass.position());
-        let count = samples.len().min(room) / FRAME_BYTES * FRAME_BYTES;
-        let mut taken = 0;
-        for (at, length) in self.ring.pieces(count) {
-            if length == 0 {
-                continue;
-            }
-            // SAFETY: `at + length` stays inside the ring, which this output alone owns.
-            let place = unsafe {
-                core::slice::from_raw_parts_mut(self.memory.as_mut_ptr().add(at), length)
-            };
-            place.copy_from_slice(&samples[taken..taken + length]);
-            // SAFETY: `place` lies in the ring, memory the LPASS's DMA reads.
-            unsafe { eggos_hal::cache::write_back_for_device(place.as_ptr(), length) };
-            taken += length;
-        }
-        self.ring.advance(count);
-        count
+        self.0.write(samples)
     }
 }
 
-fn lpass_output(probe: &mut dyn Probe) -> Option<LpassOutput> {
+fn write_back_samples(samples: &[u8]) {
+    // SAFETY: `samples` lies in the player's ring, mapped memory the LPASS's DMA only reads.
+    unsafe { eggos_hal::cache::write_back_for_device(samples.as_ptr(), samples.len()) }
+}
+
+fn bridge_sound(probe: &mut dyn Probe) -> Option<BridgeSound> {
     let blob = probe.device_tree()?;
-    let lpass = Lpass {
-        regs: mapped_node(probe, blob, qualcomm_lpass::COMPATIBLE)?,
+    let blocks = LpassBlocks {
+        interface: mapped_node(probe, blob, qualcomm_lpass::COMPATIBLE)?,
+        clocks: mapped_node(probe, blob, qualcomm_dsi::GCC_COMPATIBLE)?,
+        io_mux: mapped_node(probe, blob, qualcomm_lpass::SOUND_CARD_COMPATIBLE)?,
+        pins: mapped_node(probe, blob, qualcomm_lpass::PINCTRL_COMPATIBLE)?,
     };
-    let clocks = AudioClocks {
-        regs: mapped_node(probe, blob, qualcomm_dsi::GCC_COMPATIBLE)?,
-    };
-    let mux = mapped_node(probe, blob, qualcomm_lpass::SOUND_CARD_COMPATIBLE)?;
-    let pins = mapped_node(probe, blob, MSM8916_PINCTRL)?;
-    let memory = DmaRegion::allocate(LPASS_RING_BYTES)
-        .ok()
-        .filter(|region| region.physical() + LPASS_RING_BYTES as u64 <= FOUR_GIGABYTES)?;
-    for pin in qualcomm_lpass::I2S_PINS {
-        let place = tlmm::pin_place(MSM8916_PINCTRL, pin)?;
-        tlmm::select_function(
-            &pins,
-            place.offset,
-            qualcomm_lpass::I2S_PIN_FUNCTION,
-            I2S_PIN_MILLIAMPS,
-        );
-    }
+    let memory = DmaRegion::allocate(qualcomm_lpass::RING_BYTES).ok()?;
     let mut deadline = probe.deadline(LPASS_CLOCK_MS);
-    if !clocks.start(&mut || deadline.keep_waiting()) {
-        return None;
-    }
-    qualcomm_lpass::route_quaternary_to_pins(&mux);
-    let ring = (memory.physical(), LPASS_RING_BYTES as u32);
-    lpass.start_playback(qualcomm_lpass::QUATERNARY, ring, LPASS_PERIOD_BYTES);
-    Some(LpassOutput {
-        lpass,
-        ring: Ring {
-            bytes: LPASS_RING_BYTES,
-            written: 0,
-        },
-        memory,
+    LpassPlayer::start(blocks, memory, write_back_samples, &mut || {
+        deadline.keep_waiting()
     })
+    .map(BridgeSound)
 }
 
 fn mdp5_panel_power(probe: &mut dyn Probe) -> Option<super::qualcomm_pmic::Backlight> {
@@ -1043,7 +1001,7 @@ pub static QUALCOMM_DPU_DRIVER: DriverDescriptor = DriverDescriptor {
 };
 
 struct DpuEngine {
-    dpu: Dpu<Mmio>,
+    dpu: SharedDpu,
     scanout: qualcomm_dpu::Scanout,
 }
 
@@ -1058,7 +1016,6 @@ impl FlipEngine for DpuEngine {
 }
 
 const DEFAULT_WIRED_LANES: u32 = 4;
-const EDP_CONTROLLER: usize = 3;
 const SUBSYSTEM_WINDOW: u64 = !0xf_ffff;
 
 type DpController = (usize, fdt::Node<'static>, usize);
@@ -1067,8 +1024,7 @@ fn dp_controllers(blob: &'static [u8], dpu_start: u64) -> alloc::vec::Vec<DpCont
     let Ok(tree) = fdt::Fdt::new(blob) else {
         return alloc::vec::Vec::new();
     };
-    let mut found: alloc::vec::Vec<DpController> = tree
-        .nodes()
+    tree.nodes()
         .map_while(Result::ok)
         .enumerate()
         .filter_map(|(ordinal, node)| {
@@ -1086,9 +1042,7 @@ fn dp_controllers(blob: &'static [u8], dpu_start: u64) -> alloc::vec::Vec<DpCont
                 qualcomm_dp_output::controller_of_address(start)?,
             ))
         })
-        .collect();
-    found.sort_by_key(|&(_, _, number)| number != EDP_CONTROLLER);
-    found
+        .collect()
 }
 
 fn wired_lanes(tree: &fdt::Fdt<'_>, controller: usize) -> u32 {
@@ -1148,6 +1102,7 @@ fn dp_phy(
             regs,
             version,
             plug,
+            exclusively: super::type_c_phys::hold_while,
         }));
     }
     let version = if phy_node.is_compatible(qualcomm_edp_phy::VERSION_6_COMPATIBLE) {
@@ -1208,17 +1163,24 @@ fn dp_output(
     })
 }
 
+type SharedDpu = Dpu<Arc<Mmio>>;
 type DpuLit = (u32, u32, u32, [Buffer; 2], qualcomm_dpu::Scanout);
 
-fn light_dp_output(
+fn light_edp_panel(
     probe: &mut dyn Probe,
-    dpu: &Dpu<Mmio>,
-    output: &DpOutput<Mmio>,
+    dpu: &SharedDpu,
+    parts: Parts,
+    dpu_start: u64,
 ) -> Option<Result<DpuLit, ProbeError>> {
+    let blob = probe.device_tree()?;
+    let controller = dp_controllers(blob, dpu_start)
+        .into_iter()
+        .find(|&(_, _, number)| number == EDP_CONTROLLER)?;
+    let output = dp_output(probe, blob, controller)?;
     let mut deadline = probe.deadline(SINK_ANSWER_MS);
     let mut keep_waiting = || deadline.keep_waiting();
     let mut pause = |microseconds| pause_on(&*probe, microseconds);
-    let (timing, link) = output.preferred_timing(&mut keep_waiting, &mut pause)?;
+    let (timing, link) = output.preferred_timing(parts.widest(), &mut keep_waiting, &mut pause)?;
     let stride = timing.width * 4;
     let bytes = u64::from(stride) * u64::from(timing.height);
     Some((|| -> Result<DpuLit, ProbeError> {
@@ -1230,7 +1192,7 @@ fn light_dp_output(
         let scanout = output
             .light(
                 dpu,
-                qualcomm_dpu::FIRST_ROUTE,
+                parts.first_route(timing.width),
                 (&timing, link),
                 (buffers[0].address, stride),
                 &mut || deadline.keep_waiting(),
@@ -1241,25 +1203,17 @@ fn light_dp_output(
     })())
 }
 
-fn light_qualcomm_dp(
-    probe: &mut dyn Probe,
-    dpu: &Dpu<Mmio>,
-    dpu_start: u64,
-) -> Option<(usize, Result<DpuLit, ProbeError>)> {
-    let blob = probe.device_tree()?;
-    dp_controllers(blob, dpu_start)
-        .into_iter()
-        .find_map(|controller| {
-            let number = controller.2;
-            let output = dp_output(probe, blob, controller)?;
-            Some((number, light_dp_output(probe, dpu, &output)?))
-        })
+struct AdspPorts;
+
+impl PortManager for AdspPorts {
+    fn plug(&self, phy_start: u64) -> Option<qualcomm_qmp_dp::TypeCPlug> {
+        type_c_plug(phy_start)
+    }
+
+    fn screen_plugged(&self, phy_start: u64) -> Option<bool> {
+        usb_c_hot_plug(phy_start)
+    }
 }
-
-const SHOWN_BY_FIRMWARE: u16 = u16::MAX;
-
-static SPARE_ROUTE_TAKEN: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
 
 #[cfg_attr(not(any(test, feature = "qualcomm-adsp")), expect(unused_variables))]
 fn usb_c_hot_plug(phy_start: u64) -> Option<bool> {
@@ -1269,171 +1223,43 @@ fn usb_c_hot_plug(phy_start: u64) -> Option<bool> {
     return None;
 }
 
-fn pause_after(template: &super::Deadline, microseconds: u32) {
-    let mut deadline = template.again_after(u64::from(microseconds.div_ceil(1000)));
-    while deadline.keep_waiting() {
-        core::hint::spin_loop();
-    }
-}
-
-struct DpConnector {
-    dpu_window: (usize, usize),
-    generation: Generation,
-    output: DpOutput<Mmio>,
-    name: alloc::string::String,
-    route: qualcomm_dpu::Scanout,
-    phy_start: u64,
-    template: super::Deadline,
-    buffers: Option<(u64, [Buffer; 2])>,
-}
-
-impl DpConnector {
-    fn dpu(&self) -> Dpu<Mmio> {
-        // SAFETY: the DPU's register block stays mapped for good; each route has its own registers.
-        let regs = unsafe { Mmio::new(self.dpu_window.0, self.dpu_window.1) };
-        Dpu::new(regs, self.generation)
-    }
-
-    fn frame_buffers(&mut self, bytes: u64) -> Option<[Buffer; 2]> {
-        if let Some((held, buffers)) = self.buffers
-            && held >= bytes
-        {
-            return Some(buffers);
-        }
-        let buffers = crate::display::flipping::late_buffers(bytes, true)?;
-        self.buffers = Some((bytes, buffers));
-        Some(buffers)
-    }
-
-    fn light_route(&mut self) -> Option<alloc::boxed::Box<dyn crate::display::Scanout>> {
-        if let DpPhy::Combo(phy) = &mut self.output.phy {
-            phy.plug = type_c_plug(self.phy_start);
-        }
-        let template = self.template;
-        let mut pause = |microseconds| pause_after(&template, microseconds);
-        let mut deadline = template.again_after(SINK_ANSWER_MS);
-        let (timing, link) = self
-            .output
-            .preferred_timing(&mut || deadline.keep_waiting(), &mut pause)?;
-        let stride = timing.width * 4;
-        let buffers = self.frame_buffers(u64::from(stride) * u64::from(timing.height))?;
-        let dpu = self.dpu();
-        let mut deadline = template.again_after(MODE_SET_MS);
-        let scanout = self
-            .output
-            .light(
-                &dpu,
-                self.route,
-                (&timing, link),
-                (buffers[0].address, stride),
-                &mut || deadline.keep_waiting(),
-                &mut pause,
-            )
-            .ok()?;
-        crate::display::flipping::flipping_scanout(
-            DpuEngine { dpu, scanout },
-            (timing.width, timing.height, stride),
-            buffers,
-        )
-    }
-}
-
-impl crate::display::hot_plug::Connector for DpConnector {
-    fn name(&self) -> alloc::string::String {
-        self.name.clone()
-    }
-
-    fn sink_present(&mut self) -> bool {
-        usb_c_hot_plug(self.phy_start).unwrap_or_else(|| self.output.dp.sink_connected())
-    }
-
-    fn light(&mut self) -> Option<alloc::boxed::Box<dyn crate::display::Scanout>> {
-        use core::sync::atomic::Ordering;
-        if SPARE_ROUTE_TAKEN.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        let lit = self.light_route();
-        if lit.is_none() {
-            SPARE_ROUTE_TAKEN.store(false, Ordering::Release);
-        }
-        lit
-    }
-
-    fn dark(&mut self, scanout: alloc::boxed::Box<dyn crate::display::Scanout>) {
-        drop(scanout);
-        SPARE_ROUTE_TAKEN.store(false, core::sync::atomic::Ordering::Release);
-    }
-}
-
-fn dpu_window(probe: &mut dyn Probe, id: DeviceId) -> Option<(usize, usize)> {
-    let region = probe.table().get(id)?.regions().next()?;
-    let virt = probe.map_window(region).ok()?;
-    Some((virt, region.len() as usize))
-}
-
-struct ConnectorPlan {
-    generation: Generation,
-    dpu_start: u64,
-    lit_controller: Option<usize>,
-    route: qualcomm_dpu::Scanout,
-    firmware_lit: bool,
-}
-
-fn register_dp_connectors(probe: &mut dyn Probe, id: DeviceId, plan: ConnectorPlan) {
+fn register_dp_outputs(probe: &mut dyn Probe, outputs: &DpuOutputs<Mmio>, dpu_start: u64) -> bool {
     let Some(blob) = probe.device_tree() else {
-        return;
+        return false;
     };
     let Ok(tree) = fdt::Fdt::new(blob) else {
-        return;
+        return false;
     };
-    let Some(window) = dpu_window(probe, id) else {
-        return;
-    };
-    let template = probe.deadline(0);
-    for controller in dp_controllers(blob, plan.dpu_start) {
+    let mut registered = false;
+    for controller in dp_controllers(blob, dpu_start) {
         let (ordinal, _, number) = controller;
-        if number == EDP_CONTROLLER || Some(number) == plan.lit_controller {
-            continue;
-        }
-        let phy = device_tree::follow(&tree, ordinal, b"phys");
-        let phy_start = phy
+        let phy_start = device_tree::follow(&tree, ordinal, b"phys")
             .and_then(|phy| tree.registers(phy))
             .map_or(0, |(start, _)| start);
-        let usb_c = phy.is_some_and(|phy| {
-            tree.property(phy, b"compatible").is_some_and(|list| {
-                list.split(|&byte| byte == 0)
-                    .any(|compatible| qualcomm_qmp_dp::Version::of_compatible(compatible).is_some())
-            })
-        });
         let Some(output) = dp_output(probe, blob, controller) else {
             continue;
         };
-        let mut deadline = template.again_after(SINK_ANSWER_MS);
-        if !output.clocks.start_aux(&mut || deadline.keep_waiting()) {
-            continue;
-        }
-        output.dp.enable_hot_plug();
-        let name = match usb_c {
-            true => alloc::format!("USB-C {}", number + 1),
-            false => alloc::format!("DisplayPort {}", number + 1),
-        };
-        let mut connector = DpConnector {
-            dpu_window: window,
-            generation: plan.generation,
+        let mut deadline = probe.deadline(SINK_ANSWER_MS);
+        let connector = outputs.connector(
             output,
-            name,
-            route: plan.route,
-            phy_start,
-            template,
-            buffers: None,
-        };
-        let shown =
-            plan.firmware_lit && crate::display::hot_plug::Connector::sink_present(&mut connector);
-        crate::display::hot_plug::register(
-            alloc::boxed::Box::new(connector),
-            shown.then_some(SHOWN_BY_FIRMWARE),
+            (number, phy_start),
+            Box::new(AdspPorts),
+            &mut || deadline.keep_waiting(),
+            &mut |microseconds| pause_on(&*probe, microseconds),
         );
+        match connector {
+            Some(DpuConnector::Free(name, late)) => {
+                register_late(&*probe, (&name, ScreenKind::External), Box::new(late));
+                registered = true;
+            }
+            Some(DpuConnector::Shown(link)) => {
+                let link = BootLink::new(Box::new(link), probe.deadline(0));
+                crate::display::hot_plug::look_after(Box::new(link));
+            }
+            None => {}
+        }
     }
+    registered
 }
 
 const DSI_COMMAND_BYTES: usize = 4096;
@@ -1577,7 +1403,7 @@ fn bonded_link(
 
 fn light_dsi_panel(
     probe: &mut dyn Probe,
-    dpu: &Dpu<Mmio>,
+    dpu: &SharedDpu,
     dpu_start: u64,
 ) -> Option<Result<DpuLit, ProbeError>> {
     let blob = probe.device_tree()?;
@@ -1645,49 +1471,49 @@ fn panel_power(
 }
 
 fn probe_qualcomm_dpu(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
-    let generation = Generation::of_compatible(first_compatible(probe, id))
-        .ok_or(ProbeError::Refused("not a DPU this driver knows"))?;
+    let unknown = || ProbeError::Refused("not a DPU this driver knows");
+    let compatible = first_compatible(probe, id);
+    let generation = Generation::of_compatible(compatible).ok_or_else(unknown)?;
+    let parts = Parts::of_compatible(compatible).ok_or_else(unknown)?;
     let dpu_start = probe
         .table()
         .get(id)
         .and_then(|node| node.regions().next())
         .map_or(0, |region| region.start);
-    let dpu = Dpu::new(registers(probe, id)?, generation);
-    let (lit_controller, lighted) = match dpu.lit_pipe() {
-        Some(_) => (None, None),
-        None => match light_qualcomm_dp(probe, &dpu, dpu_start) {
-            Some((number, lit)) => (Some(number), Some(lit)),
-            None => (None, light_dsi_panel(probe, &dpu, dpu_start)),
-        },
+    let regs = Arc::new(registers(probe, id)?);
+    let dpu = Dpu::new(regs.clone(), generation);
+    let firmware = dpu.lit_pipe();
+    let lighted = match firmware {
+        Some(_) => None,
+        None => light_edp_panel(probe, &dpu, parts, dpu_start)
+            .or_else(|| light_dsi_panel(probe, &dpu, dpu_start)),
     };
-    let firmware_route = dpu.lit_pipe().map(|lit| lit.scanout);
-    let bonded_panel = matches!(&lighted, Some(Ok(lit)) if lit.4.bonded);
-    let route = match firmware_route {
-        _ if bonded_panel => qualcomm_dpu::THIRD_ROUTE,
-        Some(lit) if lit == qualcomm_dpu::SECOND_ROUTE => qualcomm_dpu::FIRST_ROUTE,
-        _ => qualcomm_dpu::SECOND_ROUTE,
+    let first = match &lighted {
+        Some(Ok(lit)) => Some(lit.4),
+        _ => None,
     };
-    let plan = ConnectorPlan {
-        generation,
-        dpu_start,
-        lit_controller,
-        route,
-        firmware_lit: firmware_route.is_some() && lighted.is_none(),
+    let outputs = DpuOutputs::of_compatible(compatible, regs, first, firmware.is_none())
+        .ok_or_else(unknown)?;
+    let registered = register_dp_outputs(probe, &outputs, dpu_start);
+    let shown = match (lighted, firmware) {
+        (Some(Ok((width, height, stride, buffers, scanout))), _) => {
+            install_flipping(DpuEngine { dpu, scanout }, (width, height, stride), buffers)
+        }
+        (_, Some(lit)) => {
+            let plane = (lit.address, lit.width, lit.height, lit.stride);
+            let engine = DpuEngine {
+                dpu,
+                scanout: lit.scanout,
+            };
+            crate::display::flipping::take_over(probe, engine, plane, true)
+        }
+        (Some(Err(error)), None) => Err(error),
+        (None, None) => Err(ProbeError::Refused("the firmware lit no 32-bit pipe")),
     };
-    register_dp_connectors(probe, id, plan);
-    if let Some(lit) = lighted {
-        let (width, height, stride, buffers, scanout) = lit?;
-        return install_flipping(DpuEngine { dpu, scanout }, (width, height, stride), buffers);
+    match shown {
+        Err(_) if registered => Ok(()),
+        shown => shown,
     }
-    let lit = dpu
-        .lit_pipe()
-        .ok_or(ProbeError::Refused("the firmware lit no 32-bit pipe"))?;
-    let plane = (lit.address, lit.width, lit.height, lit.stride);
-    let engine = DpuEngine {
-        dpu,
-        scanout: lit.scanout,
-    };
-    crate::display::flipping::take_over(probe, engine, plane, true)
 }
 
 pub static ROCKCHIP_VOP2_DRIVER: DriverDescriptor = DriverDescriptor {

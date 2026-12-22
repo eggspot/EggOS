@@ -3,7 +3,8 @@
 //! second whether a sink is there. A sink that came is lit and added beside the main screen,
 //! one that left is taken away and its connector turned off; the desktop then takes its new
 //! size, moves its shell onto the main screen and says what changed. A sink that could not be
-//! lit three times is left alone until it is plugged in again. The same thread looks after the
+//! lit three times is left alone until it is plugged in again. When the last screen leaves, the
+//! desktop waits in memory for the next one. The same thread looks after the
 //! links of lit screens that ask for it (#237), five times a second while one is an HDMI 2.1
 //! link, whose screen may want it trained again and gives up when nobody looks for 250 ms.
 
@@ -133,19 +134,29 @@ fn poll<P: Platform>() -> Polled {
                     entry.failed_tries += 1;
                     continue;
                 };
-                entry.failed_tries = 0;
                 let name = entry.connector.name();
-                entry.screen = super::add_screen::<P>(&name, entry.connector.kind(), scanout);
-                if let Some(id) = entry.screen {
-                    crate::devices::screen_changed::<P>(&name);
-                    said = Some(connected_notice(&name, id));
+                match super::add_screen::<P>(&name, entry.connector.kind(), scanout) {
+                    Ok(id) => {
+                        entry.failed_tries = 0;
+                        entry.screen = Some(id);
+                        crate::devices::screen_changed::<P>(&name);
+                        said = Some(connected_notice(&name, id));
+                    }
+                    Err(refused) => {
+                        entry.failed_tries += 1;
+                        entry.connector.dark(refused);
+                    }
                 }
             }
             (false, None) => entry.failed_tries = 0,
             (false, Some(id)) => {
-                entry.screen = None;
-                entry.failed_tries = 0;
-                if let Some(scanout) = super::remove_screen::<P>(id) {
+                let removed = super::remove_screen::<P>(id);
+                let is_kept = removed.is_none() && super::has_screen(id);
+                if !is_kept {
+                    entry.screen = None;
+                    entry.failed_tries = 0;
+                }
+                if let Some(scanout) = removed {
                     let name = entry.connector.name();
                     crate::devices::screen_changed::<P>(&name);
                     entry.connector.dark(scanout);

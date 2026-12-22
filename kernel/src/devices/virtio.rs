@@ -928,6 +928,18 @@ mod gpu {
                 .ok()?;
             modes.get(self.index).copied().flatten()
         }
+
+        fn retract(&mut self) {
+            let mut deadline = self.template.again_after(ANSWER_TIMEOUT_MS);
+            let retracted = self
+                .gpu
+                .lock()
+                .retract(self.index, &mut || deadline.keep_waiting());
+            if let Ok(Some(framebuffer)) = retracted {
+                // SAFETY: `retract` hands it back once the device destroyed its resource.
+                unsafe { framebuffer.free() };
+            }
+        }
     }
 
     impl Connector for ScanoutConnector {
@@ -950,9 +962,10 @@ mod gpu {
                     deadline.keep_waiting()
                 });
             if let Err((_, framebuffer)) = extended {
-                if let Some(framebuffer) = framebuffer {
+                match framebuffer {
                     // SAFETY: `extend` hands it back only when the device never had it.
-                    unsafe { framebuffer.free() };
+                    Some(framebuffer) => unsafe { framebuffer.free() },
+                    None => self.retract(),
                 }
                 return None;
             }
@@ -965,15 +978,7 @@ mod gpu {
 
         fn dark(&mut self, scanout: alloc::boxed::Box<dyn Scanout>) {
             drop(scanout);
-            let mut deadline = self.template.again_after(ANSWER_TIMEOUT_MS);
-            let retracted = self
-                .gpu
-                .lock()
-                .retract(self.index, &mut || deadline.keep_waiting());
-            if let Ok(Some(framebuffer)) = retracted {
-                // SAFETY: `retract` hands it back once the device destroyed its resource.
-                unsafe { framebuffer.free() };
-            }
+            self.retract();
         }
     }
 

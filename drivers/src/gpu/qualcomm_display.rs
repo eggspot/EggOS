@@ -208,7 +208,7 @@ impl<R: RegisterIo + Send + Sync + 'static> LateOutput for LateMsm8996Hdmi<R> {
         Ok(Box::new(LateMdp5 { mdp, scanout }))
     }
 
-    fn darken(&mut self) {
+    fn darken(&mut self, _pause: &mut dyn FnMut(u32)) {
         self.hdmi.hdmi.disable();
         if let Some(mdp) = Mdp5::new(&*self.mdp) {
             mdp.stop_interface(HDMI_INTERFACE);
@@ -356,6 +356,14 @@ impl<R: RegisterIo> Mdp5Dsi<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Option<(crate::edid::Timing, bool)> {
         let lanes = u32::from(self.lanes);
+        let links = match self.second {
+            Some(_) => 2,
+            None => 1,
+        };
+        let phy = &self.phy;
+        let carried = |timing: &crate::edid::Timing| {
+            timing.width <= MDP5_MIXER_WIDTH * links && phy.reaches(timing.clock_khz / links, lanes)
+        };
         let (timing, hdmi) = match &mut self.sink {
             DsiSink::Bridge {
                 i2c,
@@ -377,19 +385,13 @@ impl<R: RegisterIo> Mdp5Dsi<R> {
                     bridge.read_edid(1, extension, keep_waiting).is_ok()
                 });
                 let timing = hdmi_sink::mode_for(preferred, |timing| {
-                    timing.clock_khz <= adv7533::FASTEST_KHZ
+                    timing.clock_khz <= adv7533::FASTEST_KHZ && carried(timing)
                 })?;
                 (timing, sink.hdmi)
             }
-            DsiSink::Panel { timing, .. } => (*timing, false),
+            DsiSink::Panel { timing, .. } => (Some(*timing).filter(carried)?, false),
         };
-        let links = match self.second {
-            Some(_) => 2,
-            None => 1,
-        };
-        let fits = timing.width <= MDP5_MIXER_WIDTH * links
-            && self.phy.reaches(timing.clock_khz / links, lanes);
-        fits.then_some((timing, hdmi))
+        Some((timing, hdmi))
     }
 
     /// Starts the ADV7533's I2S audio input for the mode at `timing`, `channels` channels at

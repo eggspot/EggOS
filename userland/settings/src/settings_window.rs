@@ -1860,7 +1860,7 @@ impl SettingsWindow {
         if self.pane != DISPLAY {
             return;
         }
-        let parent = eggos_toolkit::tree::element_of(self.panes[DISPLAY]);
+        let parent = eggos_toolkit::tree::element_of(self.widgets.panes[DISPLAY]);
         crate::input_panes::describe_screens(self.facts(), parent, tree);
     }
 
@@ -1990,7 +1990,7 @@ impl SettingsWindow {
     pub fn screens_changed(
         &mut self,
         screens: (
-            [eggos_toolkit::window::ScreenName; eggos_toolkit::window::MOST_SCREENS],
+            [eggos_toolkit::screen_names::ScreenName; eggos_toolkit::screen_names::MOST_SCREENS],
             usize,
         ),
         settings: [usize; 3],
@@ -2201,6 +2201,7 @@ impl SettingsWindow {
             _ => Vec::new(),
         };
         controls.extend(self.display.control(key));
+        controls.extend(self.display.further_controls(key).into_iter().flatten());
         controls.extend(self.inputs.control(key));
         controls.extend(self.power.control(key));
         controls.extend_from_slice(self.accessibility.controls(key));

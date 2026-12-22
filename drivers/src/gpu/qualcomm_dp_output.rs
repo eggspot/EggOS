@@ -9,18 +9,21 @@
 //! DisplayPort interface lit, and the stream sent. A USB-C plug the PHY may own the orientation
 //! of is tried the firmware's way first and reversed when the link does not train.
 
+use super::late_output::FULL_HD_60;
 use super::qualcomm_dispcc::DisplayClocks;
 use super::qualcomm_dp::{QualcommDp, TrainingLink};
 use super::qualcomm_dpu::{Dpu, Output, Scanout};
 use super::qualcomm_edp_phy::{self, EdpPhy};
 use super::qualcomm_qmp_dp::{self, QmpDpPhy};
-use crate::display_port::{self, Drive};
+use crate::display_port::{self, Drive, LANE_STATUS};
 use crate::io::RegisterIo;
 
 const MAX_LINK_RATE: u32 = 0x001;
 const RATE_CODE_KHZ: u32 = 27_000;
 const LANE_COUNT_MASK: u8 = 0x1f;
-const LARGEST_WIDTH: u32 = 5120;
+const LINK_SET: u32 = 0x100;
+const IDLE_US: u32 = 20_000;
+const SLOWEST_FRAME_US: u32 = 42_000;
 const LARGEST_HEIGHT: u32 = 4096;
 const AUX_ATTEMPTS: usize = 3;
 
@@ -107,6 +110,10 @@ impl<R: RegisterIo> DpPhy<R> {
         }
     }
 
+    fn is_embedded(&self) -> bool {
+        matches!(self, Self::Edp(phy) if phy.embedded)
+    }
+
     fn orientations(&self) -> ([bool; 2], usize) {
         match self {
             Self::Edp(_) => ([false, true], 1),
@@ -180,9 +187,11 @@ impl<R: RegisterIo> DpOutput<R> {
     }
 
     /// The sink's preferred timing and the link it runs on, when a sink answers and the
-    /// hardware reaches the mode: up to 5120 by 4096 within the sink's link and the wiring.
+    /// hardware reaches the mode: up to `widest` by 4096 within the sink's link and the wiring.
+    /// A monitor whose preferred mode is out of reach is shown 1920 by 1080.
     pub fn preferred_timing(
         &self,
+        widest: u32,
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> Option<(crate::edid::Timing, LinkChoice)> {
@@ -197,13 +206,95 @@ impl<R: RegisterIo> DpOutput<R> {
         let sink_lanes = capabilities[1] & LANE_COUNT_MASK;
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         self.dp.read_edid(0, &mut block, keep_waiting).ok()?;
-        let timing = crate::edid::Edid::parse(&block)?.preferred?;
-        if timing.width > LARGEST_WIDTH || timing.height > LARGEST_HEIGHT {
-            return None;
-        }
+        let preferred = crate::edid::Edid::parse(&block)?.preferred;
         let most_lanes = self.phy.most_lanes().min(self.wired_lanes);
-        let link = link_for(timing.clock_khz, sink_rate, sink_lanes, most_lanes)?;
-        Some((timing, link))
+        let fallback = (!self.phy.is_embedded()).then_some(FULL_HD_60);
+        [preferred, fallback]
+            .into_iter()
+            .flatten()
+            .filter(|timing| timing.width <= widest && timing.height <= LARGEST_HEIGHT)
+            .find_map(|timing| {
+                let link = link_for(timing.clock_khz, sink_rate, sink_lanes, most_lanes)?;
+                Some((timing, link))
+            })
+    }
+
+    /// The link the sink was trained to, on an output lit already.
+    pub fn trained_link(&self, keep_waiting: &mut dyn FnMut() -> bool) -> Option<LinkChoice> {
+        let mut set = [0u8; 2];
+        self.dp.read_dpcd(LINK_SET, &mut set, keep_waiting).ok()?;
+        let link = LinkChoice {
+            rate_khz: u32::from(set[0]) * RATE_CODE_KHZ,
+            lanes: u32::from(set[1] & LANE_COUNT_MASK),
+        };
+        let is_known = qualcomm_edp_phy::RATES.contains(&link.rate_khz);
+        (is_known && matches!(link.lanes, 1 | 2 | 4)).then_some(link)
+    }
+
+    /// Whether the sink still holds `link`; `None` when it does not answer.
+    pub fn holds_link(
+        &self,
+        link: LinkChoice,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<bool> {
+        let mut status = [0u8; 3];
+        self.dp
+            .read_dpcd(LANE_STATUS, &mut status, keep_waiting)
+            .ok()?;
+        Some(display_port::link_holds(
+            &status,
+            link.lanes as usize,
+            false,
+        ))
+    }
+
+    fn train(
+        &self,
+        link: LinkChoice,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Result<(), &'static str> {
+        let phy = &self.phy;
+        let mut set_drive = |drive: Drive| {
+            phy.set_drive(link.rate_khz, drive);
+        };
+        let mut training = TrainingLink {
+            dp: &self.dp,
+            set_drive: &mut set_drive,
+            pause,
+            keep_waiting,
+        };
+        let rate_code = (link.rate_khz / RATE_CODE_KHZ) as u8;
+        display_port::train(&mut training, link.lanes as usize, rate_code)
+            .map_err(|_| "the DisplayPort link did not train")
+            .map(|_| ())
+    }
+
+    /// Trains a lit output's `link` again and sends its stream on: whether both worked.
+    pub fn retrain(
+        &self,
+        link: LinkChoice,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        self.dp.push_idle();
+        let trained = self.train(link, keep_waiting, pause).is_ok();
+        self.dp.send_video(keep_waiting) && trained
+    }
+
+    /// Turns the output off, lit through `route` of `dpu` or left halfway there: the stream
+    /// idles, the interface stops after its frame, then the link and its clocks.
+    pub fn darken<M: RegisterIo>(&self, dpu: &Dpu<M>, route: Scanout, pause: &mut dyn FnMut(u32)) {
+        if !self.clocks.stream_runs() {
+            return;
+        }
+        self.dp.push_idle();
+        pause(IDLE_US);
+        dpu.stop_interface(Output::DisplayPort(self.interface));
+        pause(SLOWEST_FRAME_US);
+        dpu.unmerge(route);
+        self.dp.stop_link();
+        self.clocks.stop_stream();
     }
 
     fn bring_up_link(
@@ -223,20 +314,7 @@ impl<R: RegisterIo> DpOutput<R> {
             return Err("the DisplayPort link and pixel clocks did not start");
         }
         self.dp.configure_stream(timing, link.lanes, link.rate_khz);
-        let rate = link.rate_khz;
-        let phy = &self.phy;
-        let mut set_drive = |drive: Drive| {
-            phy.set_drive(rate, drive);
-        };
-        let mut training = TrainingLink {
-            dp: &self.dp,
-            set_drive: &mut set_drive,
-            pause: &mut *pause,
-            keep_waiting: &mut *keep_waiting,
-        };
-        let rate_code = (link.rate_khz / RATE_CODE_KHZ) as u8;
-        display_port::train(&mut training, link.lanes as usize, rate_code)
-            .map_err(|_| "the DisplayPort link did not train")
+        self.train(link, keep_waiting, pause)
     }
 
     /// Shows the frame at `address` (below 4 GiB, rows `stride` bytes apart) on the sink at

@@ -120,3 +120,9 @@ The transmitter's HDMI mode with infoframes and audio packets (`qualcomm_hdmi.rs
 clock regeneration and infoframe registers and how the infoframes are laid out in them were learned from
 Linux 6.6's `drivers/gpu/drm/msm/hdmi/hdmi_audio.c`, `hdmi_bridge.c` and `hdmi.xml.h` (GPL-2.0 and MIT); no
 code was copied.
+
+The DPU's 3D merge, the interface and link stop order, and which layer mixers, pipes and control
+paths each chip has (`qualcomm_dpu.rs`, `qualcomm_dpu_routes.rs`, `qualcomm_late_dp.rs`, #236) were
+learned from Linux's `drivers/gpu/drm/msm/disp/dpu1/` (`dpu_hw_ctl.c`, `dpu_hw_merge3d.c`,
+`dpu_encoder.c` and the `catalog/` headers) and `drivers/gpu/drm/msm/dp/` (GPL-2.0), read as facts
+about the hardware; nothing from them is copied.

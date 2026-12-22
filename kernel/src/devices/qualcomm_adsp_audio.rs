@@ -34,6 +34,7 @@ const CHANNEL_TIMEOUT_MS: u64 = 10_000;
 const OPEN_TIMEOUT_MS: u64 = 5_000;
 const ANSWER_TIMEOUT_MS: u64 = 1_000;
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const LATE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const MOST_READY_TRIES: u32 = 60;
 const PERIODS_KEPT_WAITING: usize = 2;
 const SILENT_STRETCH_MS: u64 = 16;
@@ -223,6 +224,20 @@ impl Stream {
         }
         Ok(())
     }
+
+    fn sit_out<P: Platform>(&mut self, signals: &Signals, stopped: Stopped, changes: u32) {
+        let Stopped::Failed(reason) = stopped else {
+            return;
+        };
+        set_status(reason);
+        let mut seen = ADSP_EVENTS.raised();
+        while !signals.crashed() && SCREEN_CHANGES.load(Ordering::Acquire) == changes {
+            self.take_played();
+            wait_for_signal::<P>(&mut seen);
+        }
+        self.playback.stop();
+        let _ = self.run_steps::<P>(signals);
+    }
 }
 
 struct AdspOutput {
@@ -312,7 +327,8 @@ fn play<P: Platform>(
         }
         stream.playback.start();
         if let Err(stopped) = stream.run_steps::<P>(signals) {
-            return (stream, stopped);
+            stream.sit_out::<P>(signals, stopped, changes);
+            continue;
         }
         if !install::<P>() {
             return (stream, Stopped::Failed("another sound output is in use"));
@@ -321,8 +337,43 @@ fn play<P: Platform>(
         stream = play_until_the_screen_changes::<P>(stream, signals, changes);
         stream.playback.stop();
         if let Err(stopped) = stream.run_steps::<P>(signals) {
-            return (stream, stopped);
+            stream.sit_out::<P>(signals, stopped, changes);
         }
+    }
+}
+
+type Parts = (Smem<Mmio>, Mailbox<Mmio>);
+
+fn open_channel<P: Platform>(
+    mut parts: Parts,
+    signals: &Signals,
+    edge: SmdEdge,
+) -> Result<SmdChannel<Mmio, Mailbox<Mmio>>, Parts> {
+    let mut deadline = Deadline::after::<P>(CHANNEL_TIMEOUT_MS);
+    loop {
+        if signals.crashed() {
+            return Err(parts);
+        }
+        if find_channel(&parts.0, edge, qualcomm_q6::CHANNEL).is_some() {
+            let mut opening = Deadline::after::<P>(OPEN_TIMEOUT_MS);
+            let mut seen = ADSP_EVENTS.raised();
+            let mut keep_waiting = || !signals.crashed() && nap::<P>(&mut opening, &mut seen);
+            let (smem, doorbell) = parts;
+            let name = qualcomm_q6::CHANNEL;
+            parts = match SmdChannel::open(smem, doorbell, edge, name, &mut keep_waiting) {
+                Ok(channel) => return Ok(channel),
+                Err((_, smem, doorbell)) => (smem, doorbell),
+            };
+            set_status("the ADSP did not open its audio channel");
+        }
+        let interval = match deadline.keep_waiting() {
+            true => RETRY_INTERVAL,
+            false => {
+                set_status("the ADSP offers no audio services");
+                LATE_RETRY_INTERVAL
+            }
+        };
+        crate::thread::sleep::<P>(interval);
     }
 }
 
@@ -334,30 +385,9 @@ pub(super) fn serve<P: Platform>(
     audio: &mut AudioPlace,
 ) -> Ended {
     set_status("waiting for the ADSP's audio services");
-    let mut deadline = Deadline::after::<P>(CHANNEL_TIMEOUT_MS);
-    while find_channel(&smem, audio.edge, qualcomm_q6::CHANNEL).is_none() {
-        if signals.crashed() {
-            return Ended::Crashed(smem, doorbell);
-        }
-        if !deadline.keep_waiting() {
-            set_status("the ADSP offers no audio services");
-            return Ended::Failed;
-        }
-        crate::thread::sleep::<P>(RETRY_INTERVAL);
-    }
-    let mut deadline = Deadline::after::<P>(OPEN_TIMEOUT_MS);
-    let mut seen = ADSP_EVENTS.raised();
-    let mut keep_waiting = || nap::<P>(&mut deadline, &mut seen);
-    let opened = SmdChannel::open(
-        smem,
-        doorbell,
-        audio.edge,
-        qualcomm_q6::CHANNEL,
-        &mut keep_waiting,
-    );
-    let Ok(channel) = opened else {
-        set_status("the ADSP did not open its audio channel");
-        return Ended::Failed;
+    let channel = match open_channel::<P>((smem, doorbell), signals, audio.edge) {
+        Ok(channel) => channel,
+        Err((smem, doorbell)) => return Ended::Crashed(smem, doorbell),
     };
     let Some(buffer) = audio.buffer.take() else {
         return Ended::Failed;

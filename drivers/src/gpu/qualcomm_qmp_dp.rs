@@ -650,12 +650,14 @@ pub struct TypeCPlug {
 }
 
 /// The PHY, through its register window in `regs`, and the plug the port controller reported,
-/// when it did.
+/// when it did. `exclusively` runs its argument while USB3's driver leaves the registers both
+/// share alone.
 #[derive(Debug)]
 pub struct QmpDpPhy<R: RegisterIo> {
     pub regs: R,
     pub version: Version,
     pub plug: Option<TypeCPlug>,
+    pub exclusively: fn(&mut dyn FnMut()),
 }
 
 impl<R: RegisterIo> QmpDpPhy<R> {
@@ -740,6 +742,10 @@ impl<R: RegisterIo> QmpDpPhy<R> {
     }
 
     fn take_display_port(&self, reversed: bool) {
+        (self.exclusively)(&mut || self.take_lanes(reversed));
+    }
+
+    fn take_lanes(&self, reversed: bool) {
         if self.shares_with_usb3() {
             self.regs.write32(PHY_MODE, USB3_MODE | DP_MODE);
             self.clear_bits(RESET_OVERRIDE, DP_RESET);
@@ -1004,6 +1010,7 @@ mod tests {
             regs,
             version: Version::Six,
             plug: None,
+            exclusively: |work| work(),
         };
         assert_eq!(phy.most_lanes(), 2);
         phy.power_up_aux(&mut |_| {});
@@ -1029,6 +1036,7 @@ mod tests {
                 reversed: true,
                 lanes: 4,
             }),
+            exclusively: |work| work(),
         };
         assert_eq!(phy.most_lanes(), 4);
         assert!(phy.reversed());
@@ -1060,6 +1068,7 @@ mod tests {
             regs: FakeRegs::default(),
             version: Version::Three,
             plug: None,
+            exclusively: |work| work(),
         };
         assert!(phy.set_drive(162_000, 1, 1));
         let swing = (0x2200 + 0x01c, 0x1e | LEVEL_FROM_REGISTER);

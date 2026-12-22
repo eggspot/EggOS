@@ -30,6 +30,7 @@ use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
@@ -71,7 +72,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const NAP: Duration = Duration::from_millis(1);
 const STATUS_EVERY_POLLS: u32 = 600;
 const STATUS_EVERY_MS: u64 = 30_000;
-const STOP_TIMEOUT_MS: u64 = 5_000;
 const CRASH_REASON_ITEM: u16 = 423;
 const CRASH_REASON_BYTES: usize = 64;
 const SMP2P_COMPATIBLE: &[u8] = b"qcom,smp2p";
@@ -120,7 +120,7 @@ struct Port {
     phy_start: u64,
     plug: Option<TypeCPlug>,
     reversed: Option<bool>,
-    hot_plug: bool,
+    hot_plug: Option<bool>,
     status: Option<ConnectorStatus>,
 }
 
@@ -161,7 +161,7 @@ pub fn display_port_hot_plug(phy_start: u64) -> Option<bool> {
         .lock()
         .iter()
         .find(|port| port.phy_start == phy_start)
-        .map(|port| port.hot_plug)
+        .and_then(|port| port.hot_plug)
 }
 
 /// A USB-C connector as the ADSP last reported it: UCSI's status, whether the plug is reversed
@@ -267,15 +267,15 @@ fn images(
     (peripheral, dtb_peripheral): (u32, u32),
 ) -> Result<Vec<Image>, ProbeError> {
     let mut regions = carveouts(probe, tree, node).into_iter();
-    let names: Vec<String> = match tree.property(node, b"firmware-name") {
-        Some(value) => strings(value)
-            .map(|name| String::from_utf8_lossy(name).into_owned())
-            .collect(),
-        None => DEFAULT_FIRMWARE
-            .iter()
-            .map(|&name| String::from(name))
-            .collect(),
-    };
+    let mut names: Vec<String> = tree
+        .property(node, b"firmware-name")
+        .into_iter()
+        .flat_map(strings)
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    if names.is_empty() {
+        names.extend(DEFAULT_FIRMWARE.map(String::from));
+    }
     let main = regions
         .next()
         .ok_or(refused("the ADSP has no memory region"))?;
@@ -345,7 +345,7 @@ fn note_ports(tree: &fdt::Fdt<'static>) {
             phy_start,
             plug: None,
             reversed: None,
-            hot_plug: false,
+            hot_plug: None,
             status: None,
         });
     }
@@ -705,12 +705,12 @@ fn record_port(report: &PortReport) {
     };
     let hot_plug = report.display_port.is_some_and(|mode| mode.hot_plug);
     let interrupt = report.display_port.is_some_and(|mode| mode.hot_plug_irq);
-    if hot_plug != port.hot_plug || interrupt {
+    if Some(hot_plug) != port.hot_plug || interrupt {
         HOT_PLUG_EVENTS.fetch_add(1, Ordering::Release);
     }
     port.plug = report.plug();
     port.reversed = report.reversed;
-    port.hot_plug = hot_plug;
+    port.hot_plug = Some(hot_plug);
 }
 
 fn answer<P: Platform>(message: &[u8], outgoing: &mut VecDeque<Vec<u8>>, full_charge: &mut u32) {
@@ -756,8 +756,8 @@ fn record_connectors(ucsi: &Ucsi) {
 }
 
 pub(super) struct Signals {
-    smp2p: Option<Smp2p<Mmio, Mailbox<Mmio>>>,
-    stop_entry: Option<usize>,
+    smp2p: RefCell<Option<Smp2p<Mmio, Mailbox<Mmio>>>>,
+    left_over: Cell<u32>,
     handed_over: bool,
 }
 
@@ -788,36 +788,38 @@ impl Signals {
             if let Some((mutex, lock)) = mutex {
                 mutex.unlock(*lock);
             }
-            made.ok()
+            let mut smp2p = made.ok()?;
+            smp2p.entry(smp2p::MASTER_KERNEL).ok()?;
+            Some(smp2p)
         });
-        let mut signals = Self {
-            smp2p,
-            stop_entry: None,
+        Self {
+            smp2p: RefCell::new(smp2p),
+            left_over: Cell::new(0),
             handed_over: false,
-        };
-        signals.stop_entry = signals
-            .smp2p
-            .as_mut()
-            .and_then(|state| state.entry(smp2p::MASTER_KERNEL).ok());
-        signals
+        }
     }
 
     fn remote(&self) -> u32 {
-        self.smp2p
-            .as_ref()
-            .and_then(|smp2p| smp2p.inbound(smp2p::SLAVE_KERNEL))
-            .unwrap_or(0)
+        let mut smp2p = self.smp2p.borrow_mut();
+        let Some(smp2p) = smp2p.as_mut() else {
+            return 0;
+        };
+        smp2p.acknowledge_restart();
+        let bits = smp2p.inbound(smp2p::SLAVE_KERNEL).unwrap_or(0);
+        let left_over = self.left_over.get() & bits;
+        self.left_over.set(left_over);
+        bits & !left_over
+    }
+
+    fn expect_new_start(&mut self) {
+        self.left_over.set(u32::MAX);
+        self.remote();
+        self.handed_over = false;
     }
 
     /// Whether the ADSP said it crashed.
     pub(super) fn crashed(&self) -> bool {
         self.remote() & q6::FATAL != 0
-    }
-
-    fn set_stop(&mut self, stop: bool) {
-        if let (Some(smp2p), Some(entry)) = (self.smp2p.as_mut(), self.stop_entry) {
-            smp2p.update(entry, q6::STOP, if stop { q6::STOP } else { 0 });
-        }
     }
 }
 
@@ -948,27 +950,12 @@ fn note_crash_reason(smem: &Smem<Mmio>, remote: u16) {
     *LAST_CRASH.lock() = String::from_utf8_lossy(&reason[..end]).into_owned();
 }
 
-fn stop<P: Platform>(scm: &mut Scm<Monitor<P>>, signals: &mut Signals, peripheral: u32) {
-    signals.set_stop(true);
-    let mut deadline = Deadline::after::<P>(STOP_TIMEOUT_MS);
-    let mut seen = ADSP_EVENTS.raised();
-    while signals.remote() & q6::STOP_ACKNOWLEDGED == 0 {
-        let ahead = match ADSP_INTERRUPTS.load(Ordering::Acquire) {
-            true => deadline.sleep_until_raised(&ADSP_EVENTS, &mut seen),
-            false => {
-                crate::thread::sleep::<P>(POLL_INTERVAL);
-                deadline.keep_waiting()
-            }
-        };
-        if !ahead {
-            break;
+fn shut_down<P: Platform>(scm: &mut Scm<Monitor<P>>, images: &[Image]) {
+    for image in images.iter().rev() {
+        if scm.pas_shutdown(image.peripheral).is_err() {
+            set_status("TrustZone did not shut the ADSP down");
         }
     }
-    if scm.pas_shutdown(peripheral).is_err() {
-        set_status("TrustZone did not shut the ADSP down");
-    }
-    signals.set_stop(false);
-    signals.handed_over = false;
 }
 
 fn boot<P: Platform>(
@@ -1000,7 +987,6 @@ fn bring_up<P: Platform>(found: Found) {
     let mut scm = Scm::new(Monitor::<P>(PhantomData));
     let mut signals = Signals::new(smp2p, &mutex, remote);
     let mut parts = (smem, mailbox);
-    let peripheral = images.first().map_or(0, |image| image.peripheral);
     loop {
         if matches!(services, Services::AudioOverSmd(_))
             && !qualcomm_pmic::vote_smd_core_rail(&Deadline::after::<P>(0))
@@ -1026,7 +1012,8 @@ fn bring_up<P: Platform>(found: Found) {
         set_status("the ADSP crashed: restarting it");
         parts = (smem, mailbox);
         note_crash_reason(&parts.0, remote);
-        stop::<P>(&mut scm, &mut signals, peripheral);
+        shut_down(&mut scm, &images);
+        signals.expect_new_start();
         if let Some((mutex, lock)) = &mutex {
             mutex.bust(*lock, remote);
         }

@@ -4,8 +4,9 @@
 //! pipe the firmware lit at its mode, flips between the firmware's surface and a second one in
 //! video memory, drives the hardware cursor, changes modes over DisplayPort or through the
 //! scaler, and loads the display microcontroller (DMCUB) once the kernel can read its firmware,
-//! then reads the sink's EDID and trains its link again when it must. Its free DisplayPort and
-//! USB-C connectors light further screens on pipes of their own (#236).
+//! then reads the sink's EDID and trains its link again when it must. Its free DisplayPort,
+//! USB-C, HDMI and DVI connectors light further screens on pipes of their own, the display
+//! clock raised when they need it (#236).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -20,9 +21,11 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use eggos_drivers::display::{Mode, Rect};
+use eggos_drivers::display_port::{LANE_STATUS, link_holds};
 use eggos_drivers::edid::Timing;
 use eggos_drivers::gpu::amd_atom::{AtomBios, DisplayPath, MOST_PATHS};
 use eggos_drivers::gpu::amd_atom_interpreter::Interpreter;
+use eggos_drivers::gpu::amd_clock::DisplayClock;
 use eggos_drivers::gpu::amd_dcn::{self, DisplayEngine, LitOutput, Refusal};
 use eggos_drivers::gpu::amd_discovery::{
     OFFSET_FROM_TOP, display_block, dmcub_file_name, dmcub_firmware,
@@ -253,9 +256,9 @@ impl AmdDisplay {
             ));
             self.preferred = edid.preferred;
         }
-        let mut status = [0u8; LINK_STATUS_BYTES];
-        let trained =
-            aux.read_dpcd(LANE_STATUS, &mut status).is_ok() && link_holds(&status, output.lanes);
+        let mut status = [0u8; 3];
+        let trained = aux.read_dpcd(LANE_STATUS, &mut status).is_ok()
+            && link_holds(&status, output.lanes, false);
         if trained {
             return;
         }
@@ -290,16 +293,6 @@ impl AmdDisplay {
 }
 
 const RECEIVER_CAPABILITY_BYTES: usize = 16;
-const LANE_STATUS: u32 = 0x202;
-const LINK_STATUS_BYTES: usize = 3;
-const LANE_DONE: u8 = 0x7;
-const INTERLANE_ALIGNED: u8 = 1;
-
-fn link_holds(status: &[u8; LINK_STATUS_BYTES], lanes: usize) -> bool {
-    let lane = |index: usize| status[index / 2] >> (4 * (index % 2)) & 0xf;
-    (0..lanes.clamp(1, 4)).all(|index| lane(index) & LANE_DONE == LANE_DONE)
-        && status[2] & INTERLANE_ALIGNED != 0
-}
 
 impl AmdDisplay {
     fn flush(
@@ -671,6 +664,13 @@ fn take(
         dmcub: Dmcub::new(Arc::clone(&regs), segments.pipes),
         mailbox: None::<SharedMailbox>,
     }));
+    let clock = DisplayClock::new(
+        Arc::clone(&regs),
+        length,
+        version,
+        segments.clocks,
+        firmware_pixel_hz.div_ceil(1000),
+    );
     let frames = surface(pool);
     let board = Board {
         version,
@@ -679,6 +679,7 @@ fn take(
         first_back_end,
         firmware_pixel_hz,
         firmware: Arc::clone(&firmware),
+        clock: clock.map(|clock| Arc::new(Shared::new(clock))),
         frames: Arc::new(FramePool::new(room, frames.address, frames.pixels)),
     };
     let ((name, built_in), outputs) = board.outputs(&regs);

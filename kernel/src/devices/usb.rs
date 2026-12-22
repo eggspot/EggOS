@@ -2,7 +2,8 @@
 //! installed as one input device ([`crate::input`]) and each USB flash drive as one of the
 //! kernel's disks ([`crate::block`], D264), both sharing the controller behind one lock.
 //! Devices may be plugged in and out at any time (#239): a thread sleeps until a port changes,
-//! detaches what left, attaches what came and has the input device and the disks follow. The
+//! detaches what left, attaches what came and has the input device and the disks follow, the
+//! input device anew when anything left so that keys and buttons held on it are let go. The
 //! drivers of controllers elsewhere (`qualcomm_usb`) serve theirs through [`UsbHost`] too.
 
 use super::dma::DmaRegion;
@@ -191,6 +192,7 @@ pub(super) struct UsbHost {
     input: Option<ShownInput>,
     disks: Vec<(AttachedDisk, usize)>,
     is_interrupting: bool,
+    retry: Option<Deadline>,
 }
 
 impl UsbHost {
@@ -199,17 +201,18 @@ impl UsbHost {
     pub(super) fn new(xhci: Xhci<Mmio, DmaRegion>, is_interrupting: bool) -> Self {
         let mut host = Self {
             controller: Arc::new(Controller {
-                xhci: SleepLock::new(xhci, Sleeping::spinning()),
+                xhci: SleepLock::new(xhci, Sleeping::once_scheduled()),
             }),
             input: None,
             disks: Vec::new(),
             is_interrupting,
+            retry: None,
         };
-        host.follow_devices();
+        host.follow_devices(false);
         host
     }
 
-    fn follow_devices(&mut self) {
+    fn follow_devices(&mut self, has_left: bool) {
         let (capabilities, attached) = {
             let xhci = self.controller.lock();
             (xhci.capabilities(), xhci.disks().collect::<Vec<_>>())
@@ -234,11 +237,11 @@ impl UsbHost {
                 self.disks.push((disk, place));
             }
         }
-        if self
+        let is_unchanged = self
             .input
             .as_ref()
-            .is_none_or(|shown| shown.capabilities != capabilities)
-        {
+            .is_some_and(|shown| shown.capabilities == capabilities);
+        if has_left || !is_unchanged {
             self.replace_input(capabilities);
         }
     }
@@ -263,10 +266,11 @@ impl UsbHost {
         });
     }
 
-    /// Whether a hub is attached, whose ports only [`Self::service`] with `look_at_hubs` sees
-    /// change.
-    pub(super) fn has_hubs(&self) -> bool {
-        self.controller.lock().has_hubs()
+    /// Whether [`Self::service`] has something to look at that raises no event: a hub, whose
+    /// ports it sees change only with `look_at_hubs`, or a device to be tried again.
+    pub(super) fn needs_looks(&self) -> bool {
+        let xhci = self.controller.lock();
+        xhci.has_hubs() || xhci.has_waiting()
     }
 
     /// Whether a file system is mounted from one of the disks.
@@ -298,15 +302,26 @@ impl UsbHost {
             self.forget_devices();
             return false;
         }
-        if changes.arrived {
-            crate::thread::sleep::<P>(PLUG_SETTLES);
+        let is_due = changes.waits
+            && self
+                .retry
+                .as_mut()
+                .is_none_or(|retry| !retry.keep_waiting());
+        let attaches = changes.arrived || is_due;
+        if attaches {
+            if changes.arrived {
+                crate::thread::sleep::<P>(PLUG_SETTLES);
+            }
             let mut deadline = Deadline::after::<P>(ATTACH_TIMEOUT_MS);
-            self.controller
-                .lock()
-                .attach_waiting(&mut || deadline.keep_waiting());
+            let still_waits = {
+                let mut xhci = self.controller.lock();
+                xhci.attach_waiting(&mut || deadline.keep_waiting());
+                xhci.has_waiting()
+            };
+            self.retry = still_waits.then(|| Deadline::after::<P>(HUB_LOOK_MS));
         }
-        if changes.left || changes.arrived {
-            self.follow_devices();
+        if changes.left || attaches {
+            self.follow_devices(changes.left);
             crate::input::DEVICE_EVENTS.raise::<P>();
         }
         true
@@ -341,14 +356,15 @@ impl UsbHost {
                 xhci.enable_interrupts();
             }
         }
-        self.follow_devices();
+        self.follow_devices(false);
         Ok(())
     }
 }
 
 /// Lets the input devices and disks of USB controllers wake the threads that serve them on
-/// platform `P`.
+/// platform `P`, and those threads sleep while another uses the controller.
 pub(super) fn set_wakes<P: Platform>() {
+    crate::sync::let_waiters_sleep::<P>();
     *WAKES.lock() = Some(Wakes {
         ports: || PORT_EVENTS.raise::<P>(),
         input: || crate::input::DEVICE_EVENTS.raise::<P>(),
@@ -377,8 +393,12 @@ fn serve_ports<P: Platform>() {
         let mut seen = PORT_EVENTS.raised();
         hosts.append(&mut PCI_HOSTS.lock());
         hosts.retain_mut(|host| host.service::<P>(true));
-        let has_hubs = hosts.iter().any(UsbHost::has_hubs);
-        let look_after = if has_hubs { HUB_LOOK_MS } else { IDLE_LOOK_MS };
+        let needs_looks = hosts.iter().any(UsbHost::needs_looks);
+        let look_after = if needs_looks {
+            HUB_LOOK_MS
+        } else {
+            IDLE_LOOK_MS
+        };
         Deadline::after::<P>(look_after).sleep_until_raised(&PORT_EVENTS, &mut seen);
     }
 }

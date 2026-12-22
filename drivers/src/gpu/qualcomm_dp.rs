@@ -24,8 +24,12 @@ pub const COMPATIBLE: [&[u8]; 9] = [
 
 /// Where a controller whose device tree node gives one register range keeps its AHB, AUX,
 /// link and pixel blocks: offset and length within that range.
-pub const SINGLE_RANGE_BLOCKS: [(u64, u64); 4] =
-    [(0x0000, 0x200), (0x0200, 0x200), (0x0400, 0x600), (0x1000, 0x400)];
+pub const SINGLE_RANGE_BLOCKS: [(u64, u64); 4] = [
+    (0x0000, 0x200),
+    (0x0200, 0x200),
+    (0x0400, 0x600),
+    (0x1000, 0x400),
+];
 
 const HPD_CONTROL: usize = 0x00;
 const HPD_ENABLED: u32 = 1 << 0;
@@ -67,6 +71,7 @@ const FLUSH_ON_PERIPHERAL: u32 = 3 << 23;
 const FLUSH_ON_SDP: u32 = 1 << 23;
 const STATE_CONTROL: usize = 0x04;
 const SEND_VIDEO: u32 = 1 << 7;
+const PUSH_IDLE: u32 = 1 << 8;
 const CONFIGURATION: usize = 0x08;
 const SYNCHRONOUS_CLOCK: u32 = 1 << 0;
 const STATIC_MN: u32 = 1 << 1;
@@ -149,8 +154,10 @@ pub fn transfer_unit(pixel_khz: u32, width: u32, link_khz: u32, lanes: u32) -> T
     let shortfall = valid * ratio_denominator - scaled;
     let extra_bytes = ceiling((units + 1) * shortfall, ratio_denominator);
     let extra_pixel_clocks = ceiling(extra_bytes * 8, 24);
-    let extra_link_clocks =
-        ceiling(extra_pixel_clocks * u128::from(link_khz), u128::from(pixel_khz.max(1)));
+    let extra_link_clocks = ceiling(
+        extra_pixel_clocks * u128::from(link_khz),
+        u128::from(pixel_khz.max(1)),
+    );
     let buffer_margin = ceiling(4 * u128::from(link_khz), u128::from(pixel_khz.max(1)));
     let filler = u128::from(size) - valid;
     TransferUnit {
@@ -279,7 +286,9 @@ impl<R: RegisterIo> QualcommDp<R> {
             true => &[][..],
             false => &bytes[..length],
         };
-        let words = header.into_iter().chain(payload.iter().map(|&byte| u32::from(byte)));
+        let words = header
+            .into_iter()
+            .chain(payload.iter().map(|&byte| u32::from(byte)));
         for (index, byte) in words.enumerate() {
             let mut word = (byte & 0xff) << DATA_SHIFT;
             if index == 0 {
@@ -296,8 +305,7 @@ impl<R: RegisterIo> QualcommDp<R> {
         if read {
             let pending = self.aux.read32(AUX_TRANSACTION) & !TRANSACTION_GO;
             self.aux.write32(AUX_TRANSACTION, pending);
-            self.aux
-                .write32(AUX_DATA, DATA_INDEX_WRITE | DATA_READ);
+            self.aux.write32(AUX_DATA, DATA_INDEX_WRITE | DATA_READ);
             self.aux.read32(AUX_DATA);
             for byte in bytes.iter_mut().take(length) {
                 *byte = (self.aux.read32(AUX_DATA) >> DATA_SHIFT) as u8;
@@ -345,8 +353,8 @@ impl<R: RegisterIo> QualcommDp<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Result<(), AuxError> {
         for (index, chunk) in out.chunks_mut(AUX_CHUNK).enumerate() {
-            let mut offset = [(usize::from(block) * crate::edid::BLOCK_BYTES
-                + index * AUX_CHUNK) as u8];
+            let mut offset =
+                [(usize::from(block) * crate::edid::BLOCK_BYTES + index * AUX_CHUNK) as u8];
             self.transaction(true, EDID_ADDRESS, &mut offset, false, keep_waiting)?;
             self.transaction(true, EDID_ADDRESS, chunk, true, keep_waiting)?;
         }
@@ -401,14 +409,12 @@ impl<R: RegisterIo> QualcommDp<R> {
                 | SYNCHRONOUS_CLOCK,
         );
         let misc = self.link.read32(MISC) & !MISC_BIT_DEPTH;
-        self.link
-            .write32(MISC, misc | 1 << 5 | MISC_SYNCHRONOUS);
+        self.link.write32(MISC, misc | 1 << 5 | MISC_SYNCHRONOUS);
         let h_total = timing.width + timing.horizontal_blank;
         let v_total = timing.height + timing.vertical_blank;
         let h_start = h_total - timing.width - timing.horizontal_sync_offset;
         let v_start = v_total - timing.height - timing.vertical_sync_offset;
-        let mut widths =
-            timing.vertical_sync_width << 16 | timing.horizontal_sync_width;
+        let mut widths = timing.vertical_sync_width << 16 | timing.horizontal_sync_width;
         if !timing.horizontal_sync_positive {
             widths |= 1 << 15;
         }
@@ -427,12 +433,23 @@ impl<R: RegisterIo> QualcommDp<R> {
         self.link.write32(SOFTWARE_NVID, nvid);
         self.pixel.write32(COMPRESSION_DTO, 0);
         let unit = transfer_unit(timing.clock_khz, timing.width, link_khz, lanes);
-        self.link.write32(
-            VALID_BOUNDARY,
-            unit.delay_start << 16 | unit.valid_symbols,
-        );
+        self.link
+            .write32(VALID_BOUNDARY, unit.delay_start << 16 | unit.valid_symbols);
         self.link.write32(TRANSFER_UNIT, unit.size - 1);
         self.link.write32(VALID_BOUNDARY_2, 0);
+    }
+
+    /// Sends the idle pattern in place of the stream from the next frame on.
+    pub fn push_idle(&self) {
+        self.link.write32(STATE_CONTROL, PUSH_IDLE);
+    }
+
+    /// Switches the main link off, nothing sent on it.
+    pub fn stop_link(&self) {
+        self.link.write32(STATE_CONTROL, 0);
+        let control = self.link.read32(MAINLINK_CONTROL);
+        self.link
+            .write32(MAINLINK_CONTROL, control & !MAINLINK_ENABLED);
     }
 
     /// Starts the stream after training: whether the controller reported the link ready for
@@ -480,11 +497,15 @@ impl<R: RegisterIo> Link for TrainingLink<'_, R> {
     }
 
     fn read(&mut self, address: u32, out: &mut [u8]) -> bool {
-        self.dp.read_dpcd(address, out, &mut *self.keep_waiting).is_ok()
+        self.dp
+            .read_dpcd(address, out, &mut *self.keep_waiting)
+            .is_ok()
     }
 
     fn write(&mut self, address: u32, bytes: &[u8]) -> bool {
-        self.dp.write_dpcd(address, bytes, &mut *self.keep_waiting).is_ok()
+        self.dp
+            .write_dpcd(address, bytes, &mut *self.keep_waiting)
+            .is_ok()
     }
 }
 
@@ -545,6 +566,23 @@ mod tests {
         assert!(!dp.sink_connected());
         dp.aux.script_reads(HPD_STATUS, &[SINK_CONNECTED | 1 << 29]);
         assert!(dp.sink_connected());
+    }
+
+    #[test]
+    fn a_link_stops_sending_before_it_is_switched_off() {
+        let dp = controller();
+        dp.link
+            .script_reads(MAINLINK_CONTROL, &[MAINLINK_ENABLED | FRAME_BOUNDARY]);
+        dp.push_idle();
+        dp.stop_link();
+        assert_eq!(
+            dp.link.writes(),
+            vec![
+                (STATE_CONTROL, PUSH_IDLE),
+                (STATE_CONTROL, 0),
+                (MAINLINK_CONTROL, FRAME_BOUNDARY),
+            ]
+        );
     }
 
     #[test]

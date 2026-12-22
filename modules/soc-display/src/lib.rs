@@ -11,10 +11,11 @@
 //! are idle is lit on HDMI at the screen's own mode, split across two layer mixers when one does
 //! not reach. The DPU of the Snapdragon 845 and later, Snapdragon X included, is taken over
 //! the same way; one the firmware left dark lights its eDP panel at the panel's own mode
-//! (#199), or else the first monitor that answers on a DisplayPort connector or USB-C port of
-//! its display subsystem (#225). An RK3399 VOP left dark with no HDMI screen lights the board's
-//! built-in panel over eDP or DSI, powered as its device tree says (#222). An MSM8916's MDP5
-//! left dark lights its DSI-to-HDMI bridge (#224). HDMI outputs the first screen leaves free are
+//! (#199); the monitors on the DisplayPort connectors and USB-C ports of its display subsystem
+//! (#225) are registered as connectors, with or without a first screen. An RK3399 VOP left dark
+//! with no HDMI screen lights the board's built-in panel over eDP or DSI, powered as its device
+//! tree says (#222). An MSM8916's MDP5 left dark lights its DSI-to-HDMI bridge (#224), which
+//! also plays the machine's sound (#234). HDMI outputs the first screen leaves free are
 //! registered as connectors the kernel lights when a screen is plugged in, beside the first
 //! (#236).
 
@@ -28,6 +29,7 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use eggos_drivers::device_tree::{self, Tree};
+use eggos_drivers::dma::{DmaAddr, DmaMemory};
 use eggos_drivers::edid::Timing;
 use eggos_drivers::gpio::qualcomm as tlmm;
 use eggos_drivers::gpu::adv7533;
@@ -52,6 +54,7 @@ use eggos_drivers::gpu::qualcomm_display::{
 use eggos_drivers::gpu::qualcomm_dp::{self, QualcommDp};
 use eggos_drivers::gpu::qualcomm_dp_output::{self, DpOutput, DpPhy, LinkChoice};
 use eggos_drivers::gpu::qualcomm_dpu::{self, Dpu, Generation};
+use eggos_drivers::gpu::qualcomm_dpu_routes::Parts;
 use eggos_drivers::gpu::qualcomm_dsi::{
     self, CommandBuffer, Dsi28nmPhy, DsiHost, Msm8916DisplayClocks,
 };
@@ -61,6 +64,7 @@ use eggos_drivers::gpu::qualcomm_dsi_phy_14nm::{self, Dsi14nmPhy};
 use eggos_drivers::gpu::qualcomm_edp_phy::{self, EdpPhy, PllVersion};
 use eggos_drivers::gpu::qualcomm_hdmi::{self, QualcommHdmi};
 use eggos_drivers::gpu::qualcomm_hdmi_phy::{self, HdmiPhy};
+use eggos_drivers::gpu::qualcomm_late_dp::{DpuConnector, DpuOutputs, EDP_CONTROLLER, PortManager};
 use eggos_drivers::gpu::qualcomm_mdp5::{self, DSI_INTERFACE, HDMI_INTERFACE, Mdp5, Scanout};
 use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::qualcomm_qmp_dp::{self, QmpDpPhy};
@@ -76,9 +80,10 @@ use eggos_drivers::gpu::rockchip_vop2::{self, Chip, PortWindows, Vop2};
 use eggos_drivers::i2c::qup::QupI2c;
 use eggos_drivers::io::Mmio;
 use eggos_drivers::module::abi::{
-    self, Device, DeviceKind, Driver, FlipPort, Host, Module, Outcome, ProbeCalls,
+    self, Device, DeviceKind, Driver, FlipPort, Host, Module, Outcome, ProbeCalls, SoundPort,
 };
 use eggos_drivers::module::connector;
+use eggos_drivers::sound::qualcomm_lpass::{self, LpassBlocks, LpassPlayer};
 use eggos_hal::fdt;
 
 static HOST: AtomicPtr<Host> = AtomicPtr::new(core::ptr::null_mut());
@@ -236,7 +241,7 @@ enum VopScreen {
 }
 
 const PANEL_MS: u64 = 2000;
-const BRIDGE_AUDIO_CHANNELS: u8 = 2;
+const LPASS_CLOCK_MS: u64 = 10;
 
 static PANEL_TAKEN: AtomicBool = AtomicBool::new(false);
 static WIDEST_LINE: AtomicU32 = AtomicU32::new(rockchip_vop2::WIDEST_SPLIT);
@@ -398,6 +403,7 @@ struct Mdp5DsiScreen {
     output: Mdp5Dsi<Mmio>,
     timing: Timing,
     hdmi: bool,
+    has_sound: bool,
     commands: abi::DmaBlock,
 }
 
@@ -540,7 +546,7 @@ extern "C" fn light(context: usize, address: u64) -> bool {
             let lit = match screen {
                 DpuScreen::DisplayPort(output, timing, link) => output.light(
                     dpu,
-                    qualcomm_dpu::FIRST_ROUTE,
+                    *scanout,
                     (timing, *link),
                     (address, stride),
                     &mut waiting(MODE_SET_MS),
@@ -610,11 +616,14 @@ extern "C" fn light(context: usize, address: u64) -> bool {
                         &mut pause,
                     );
                     if lit.is_ok() && screen.hdmi {
-                        let _ = screen.output.start_bridge_audio(
-                            &screen.timing,
-                            BRIDGE_AUDIO_CHANNELS,
-                            &mut waiting(MODE_SET_MS),
-                        );
+                        screen.has_sound = screen
+                            .output
+                            .start_bridge_audio(
+                                &screen.timing,
+                                qualcomm_lpass::FORMAT.channels,
+                                &mut waiting(MODE_SET_MS),
+                            )
+                            .is_ok();
                     }
                     lit
                 }
@@ -1003,14 +1012,39 @@ fn mdp5_dsi_sink(
     Some((sink, lanes as u8))
 }
 
-fn reported_plug(calls: &ProbeCalls, phy_start: u64) -> Option<qualcomm_qmp_dp::TypeCPlug> {
-    let mut state = abi::TypeCPlugState::default();
-    (calls.type_c_plug)(calls.context, phy_start, &mut state).then_some(
-        qualcomm_qmp_dp::TypeCPlug {
+extern "C" fn run_work(context: usize) {
+    // SAFETY: `hold_type_c_phys` passes its own live `work`, and waits until this returns.
+    let work = unsafe { &mut *(context as *mut &mut dyn FnMut()) };
+    work();
+}
+
+fn hold_type_c_phys(work: &mut dyn FnMut()) {
+    let mut work = work;
+    match host() {
+        Some(host) => (host.with_type_c_phys)(run_work, &raw mut work as usize),
+        None => work(),
+    }
+}
+
+struct HostPorts;
+
+impl PortManager for HostPorts {
+    fn plug(&self, phy_start: u64) -> Option<qualcomm_qmp_dp::TypeCPlug> {
+        let mut state = abi::TypeCPlugState::default();
+        let reported = (host()?.type_c_plug)(phy_start, &mut state);
+        reported.then_some(qualcomm_qmp_dp::TypeCPlug {
             reversed: state.reversed,
             lanes: u32::from(state.lanes),
-        },
-    )
+        })
+    }
+
+    fn screen_plugged(&self, phy_start: u64) -> Option<bool> {
+        match (host()?.display_port_hot_plug)(phy_start) {
+            abi::SCREEN_PLUGGED => Some(true),
+            abi::SCREEN_UNPLUGGED => Some(false),
+            _ => None,
+        }
+    }
 }
 
 const DUAL_DSI: &[u8] = b"qcom,dual-dsi-mode";
@@ -1082,8 +1116,79 @@ fn mdp5_dsi_screen(host: &Host, calls: &ProbeCalls, mdp: &Mdp5<Mmio>) -> Option<
         output,
         timing,
         hdmi,
+        has_sound: false,
         commands,
     }))
+}
+
+struct SoundRing(abi::DmaBlock);
+
+// SAFETY: the host's block is mapped memory kept for good, and this player's alone.
+unsafe impl DmaMemory for SoundRing {
+    fn as_mut_ptr(&self) -> *mut u8 {
+        self.0.cpu
+    }
+
+    fn dma_addr(&self) -> DmaAddr {
+        DmaAddr::new(self.0.physical)
+    }
+
+    fn len(&self) -> usize {
+        self.0.bytes
+    }
+}
+
+type BridgeSound = LpassPlayer<Mmio, SoundRing>;
+
+extern "C" fn write_sound(context: usize, samples: *const u8, bytes: usize) -> usize {
+    // SAFETY: `context` is this module's leaked player; the sound output's lock serializes calls.
+    let player = unsafe { &mut *(context as *mut BridgeSound) };
+    // SAFETY: the kernel passes `bytes` readable bytes at `samples` for the call.
+    player.write(unsafe { core::slice::from_raw_parts(samples, bytes) })
+}
+
+fn write_back_samples(samples: &[u8]) {
+    if let Some(host) = host() {
+        (host.write_back)(samples.as_ptr(), samples.len());
+    }
+}
+
+fn install_bridge_sound(host: &Host, calls: &ProbeCalls) -> Option<()> {
+    let blob = device_tree(calls)?;
+    let blocks = LpassBlocks {
+        interface: mapped_node(calls, blob, qualcomm_lpass::COMPATIBLE)?,
+        clocks: mapped_node(calls, blob, qualcomm_dsi::GCC_COMPATIBLE)?,
+        io_mux: mapped_node(calls, blob, qualcomm_lpass::SOUND_CARD_COMPATIBLE)?,
+        pins: mapped_node(calls, blob, qualcomm_lpass::PINCTRL_COMPATIBLE)?,
+    };
+    let mut ring = abi::DmaBlock {
+        cpu: core::ptr::null_mut(),
+        device: 0,
+        bytes: 0,
+        physical: 0,
+    };
+    if !(host.dma_allocate)(qualcomm_lpass::RING_BYTES, &mut ring) {
+        return None;
+    }
+    let physical = ring.physical;
+    let Some(player) = LpassPlayer::start(
+        blocks,
+        SoundRing(ring),
+        write_back_samples,
+        &mut waiting(LPASS_CLOCK_MS),
+    ) else {
+        (host.dma_release)(physical);
+        return None;
+    };
+    let port = SoundPort {
+        context: Box::leak(Box::new(player)) as *mut BridgeSound as usize,
+        id: abi::name("lpass0-out"),
+        jack: abi::Jack::Hdmi,
+        rate: qualcomm_lpass::FORMAT.rate,
+        channels: qualcomm_lpass::FORMAT.channels,
+        write: write_sound,
+    };
+    (host.install_sound)(&port).then_some(())
 }
 
 fn node_entries<const N: usize>(calls: &ProbeCalls, node: fdt::Node<'_>) -> Option<[Mmio; N]> {
@@ -1113,7 +1218,6 @@ fn map_ordinal(calls: &ProbeCalls, tree: &fdt::Fdt<'_>, node: usize) -> Option<M
 }
 
 const DEFAULT_WIRED_LANES: u32 = 4;
-const EDP_CONTROLLER: usize = 3;
 const SUBSYSTEM_WINDOW: u64 = !0xf_ffff;
 
 type DpController = (usize, fdt::Node<'static>, usize);
@@ -1122,8 +1226,7 @@ fn dp_controllers(blob: &'static [u8], dpu_start: u64) -> Vec<DpController> {
     let Ok(tree) = fdt::Fdt::new(blob) else {
         return Vec::new();
     };
-    let mut found: Vec<DpController> = tree
-        .nodes()
+    tree.nodes()
         .map_while(Result::ok)
         .enumerate()
         .filter_map(|(ordinal, node)| {
@@ -1141,9 +1244,7 @@ fn dp_controllers(blob: &'static [u8], dpu_start: u64) -> Vec<DpController> {
                 qualcomm_dp_output::controller_of_address(start)?,
             ))
         })
-        .collect();
-    found.sort_by_key(|&(_, _, number)| number != EDP_CONTROLLER);
-    found
+        .collect()
 }
 
 fn wired_lanes(tree: &fdt::Fdt<'_>, controller: usize) -> u32 {
@@ -1195,7 +1296,8 @@ fn dp_phy(
         return Some(DpPhy::Combo(QmpDpPhy {
             regs,
             version,
-            plug: reported_plug(calls, phy_start),
+            plug: HostPorts.plug(phy_start),
+            exclusively: hold_type_c_phys,
         }));
     }
     let version = if phy_node.is_compatible(qualcomm_edp_phy::VERSION_6_COMPATIBLE) {
@@ -1247,16 +1349,19 @@ fn dp_output(
     })
 }
 
-fn dp_screen(calls: &ProbeCalls, dpu_start: u64) -> Option<(DpOutput<Mmio>, Timing, LinkChoice)> {
+fn edp_screen(
+    calls: &ProbeCalls,
+    parts: Parts,
+    dpu_start: u64,
+) -> Option<(DpOutput<Mmio>, Timing, LinkChoice)> {
     let blob = device_tree(calls)?;
-    dp_controllers(blob, dpu_start)
+    let controller = dp_controllers(blob, dpu_start)
         .into_iter()
-        .find_map(|controller| {
-            let output = dp_output(calls, blob, controller)?;
-            let (timing, link) =
-                output.preferred_timing(&mut waiting(SINK_ANSWER_MS), &mut pause)?;
-            Some((output, timing, link))
-        })
+        .find(|&(_, _, number)| number == EDP_CONTROLLER)?;
+    let output = dp_output(calls, blob, controller)?;
+    let (timing, link) =
+        output.preferred_timing(parts.widest(), &mut waiting(SINK_ANSWER_MS), &mut pause)?;
+    Some((output, timing, link))
 }
 
 const DSI_COMMAND_BYTES: usize = 4096;
@@ -1568,12 +1673,15 @@ fn found(
         };
         return Ok((engine, plane, true, false));
     }
-    if let Some(generation) = Generation::of_compatible(identifier) {
+    if let (Some(generation), Some(parts)) = (
+        Generation::of_compatible(identifier),
+        Parts::of_compatible(identifier),
+    ) {
         let dpu = Dpu::new(regs, generation);
         let lit = dpu.lit_pipe();
         let screen = match lit {
             Some(_) => None,
-            None => dp_screen(calls, start)
+            None => edp_screen(calls, parts, start)
                 .map(|(output, timing, link)| DpuScreen::DisplayPort(output, timing, link))
                 .or_else(|| dsi_screen(host, calls, start)),
         };
@@ -1582,7 +1690,10 @@ fn found(
             let plane = (0, timing.width, timing.height, timing.width * 4);
             let engine = Engine::Dpu {
                 dpu,
-                scanout: qualcomm_dpu::FIRST_ROUTE,
+                scanout: match &screen {
+                    DpuScreen::DisplayPort(..) => parts.first_route(timing.width),
+                    DpuScreen::Dsi(..) => qualcomm_dpu::FIRST_ROUTE,
+                },
                 screen: Some(screen),
             };
             return Ok((engine, plane, true, true));
@@ -1643,6 +1754,9 @@ fn late_vop2_outputs(
     let (Some(tree), Some(regs)) = (device_tree(calls), registers(calls, device)) else {
         return false;
     };
+    if shown.is_some_and(|(port, _)| port >= rockchip_vop2::PORTS_WITH_WINDOWS) {
+        return false;
+    }
     let regs = Arc::new(regs);
     let windows = shown.map_or_else(
         || Vop2::new(regs.clone(), chip).port_windows(),
@@ -1705,20 +1819,74 @@ fn late_msm8996_output(calls: &ProbeCalls, device: &Device) -> bool {
         .is_some_and(|output| register_late(calls, HDMI_SCREENS[0], Box::new(output)))
 }
 
-fn register_late_outputs(
-    calls: &ProbeCalls,
-    device: &Device,
-    shown: Option<ShownPort>,
-    lit: bool,
-) -> bool {
+fn late_dpu_outputs(calls: &ProbeCalls, device: &Device, first: &First) -> bool {
+    let (Some(host), Some(blob), Some(regs)) =
+        (host(), device_tree(calls), registers(calls, device))
+    else {
+        return false;
+    };
+    let Ok(tree) = fdt::Fdt::new(blob) else {
+        return false;
+    };
+    let outputs = DpuOutputs::of_compatible(
+        device.identifier(),
+        Arc::new(regs),
+        first.route,
+        first.was_dark,
+    );
+    let Some(outputs) = outputs else {
+        return false;
+    };
+    let mut registered = false;
+    for controller in dp_controllers(blob, device.regions[0].physical) {
+        let (ordinal, _, number) = controller;
+        let phy_start = device_tree::follow(&tree, ordinal, b"phys")
+            .and_then(|phy| tree.registers(phy))
+            .map_or(0, |(start, _)| start);
+        let Some(output) = dp_output(calls, blob, controller) else {
+            continue;
+        };
+        let connector = outputs.connector(
+            output,
+            (number, phy_start),
+            Box::new(HostPorts),
+            &mut waiting(SINK_ANSWER_MS),
+            &mut pause,
+        );
+        match connector {
+            Some(DpuConnector::Free(name, late)) => {
+                registered |= register_late(calls, (&name, false), Box::new(late));
+            }
+            Some(DpuConnector::Shown(link)) => {
+                connector::look_after(host, calls, Box::new(link));
+            }
+            None => {}
+        }
+    }
+    registered
+}
+
+/// What the first screen takes of its display controller: a VOP2's port or a DPU's route.
+#[derive(Default)]
+struct First {
+    port: Option<ShownPort>,
+    route: Option<qualcomm_dpu::Scanout>,
+    is_lit: bool,
+    was_dark: bool,
+}
+
+fn register_late_outputs(calls: &ProbeCalls, device: &Device, first: &First) -> bool {
     let identifier = device.identifier();
+    if Generation::of_compatible(identifier).is_some() {
+        return late_dpu_outputs(calls, device, first);
+    }
     if let Some(chip) = Chip::of_compatible(identifier) {
-        return late_vop2_outputs(calls, device, chip, shown);
+        return late_vop2_outputs(calls, device, chip, first.port);
     }
     if identifier == qualcomm_mdp5::COMPATIBLE {
         return late_msm8996_output(calls, device);
     }
-    !lit && late_mixer_output(calls, device)
+    !first.is_lit && late_mixer_output(calls, device)
 }
 
 extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) -> Outcome {
@@ -1733,7 +1901,11 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
         match found(host, calls, device.identifier(), (regs, start)) {
             Ok(found) => found,
             Err(reason) => {
-                return match register_late_outputs(calls, device, None, false) {
+                let dark = First {
+                    was_dark: true,
+                    ..First::default()
+                };
+                return match register_late_outputs(calls, device, &dark) {
                     true => Outcome::bound(),
                     false => Outcome::refused(reason),
                 };
@@ -1782,7 +1954,24 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
         if let Some(link) = link {
             connector::look_after(host, calls, Box::new(link));
         }
-        register_late_outputs(calls, device, shown, true);
+        let (route, has_sound) = match self::engine(port.context) {
+            Engine::Dpu { scanout, .. } => (Some(*scanout), false),
+            Engine::Mdp5 {
+                screen: Some(Mdp5Screen::Dsi(screen)),
+                ..
+            } => (None, screen.has_sound),
+            _ => (None, false),
+        };
+        if has_sound {
+            install_bridge_sound(host, calls);
+        }
+        let first = First {
+            port: shown,
+            route,
+            is_lit: true,
+            was_dark: own_buffers,
+        };
+        register_late_outputs(calls, device, &first);
     }
     outcome
 }

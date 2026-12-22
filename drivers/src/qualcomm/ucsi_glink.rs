@@ -25,7 +25,9 @@ const MESSAGE_IN: usize = 16;
 const CONNECTOR_SHIFT: u32 = 1;
 const CONNECTOR_MASK: u32 = 0x7f;
 const RESET_COMPLETE: u32 = 1 << 27;
+const NOT_SUPPORTED: u32 = 1 << 25;
 const ACKNOWLEDGE_COMPLETE: u32 = 1 << 29;
+const COMMAND_FAILED: u32 = 1 << 30;
 const COMMAND_COMPLETE: u32 = 1 << 31;
 const PPM_RESET: u64 = 0x01;
 const ACKNOWLEDGE: u64 = 0x04;
@@ -95,8 +97,8 @@ impl ConnectorStatus {
         let word = u32::from_le_bytes(message_in.get(..4)?.try_into().ok()?);
         let partner = match word >> PARTNER_TYPE_SHIFT {
             1 => Partner::Host,
-            2 => Partner::Device,
-            3 | 4 => Partner::Cable,
+            2 | 4 => Partner::Device,
+            3 => Partner::Cable,
             5 | 6 => Partner::Accessory,
             _ => Partner::Nothing,
         };
@@ -181,6 +183,7 @@ pub struct Ucsi {
     connectors: u8,
     pub statuses: [Option<ConnectorStatus>; MOST_CONNECTORS],
     changed: bool,
+    reported: u32,
 }
 
 impl Ucsi {
@@ -232,14 +235,22 @@ impl Ucsi {
         };
         let message_in = buffer.get(MESSAGE_IN..).unwrap_or(&[]);
         let connector = (cci >> CONNECTOR_SHIFT & CONNECTOR_MASK) as u8;
-        let mut out = Vec::new();
-        if connector != 0 && usize::from(connector) <= MOST_CONNECTORS {
-            let already = self.queued.contains(&Command::Status(connector))
-                || self.in_flight == Some(Command::Status(connector));
-            if !already {
-                out.extend(self.issue(Command::Status(connector)));
+        let reports_change = connector != 0 && usize::from(connector) <= MOST_CONNECTORS;
+        if reports_change {
+            self.reported |= 1 << connector;
+        }
+        let mut out = self.on_completion(cci, message_in);
+        if reports_change && self.reported & 1 << connector != 0 {
+            let status = Command::Status(connector);
+            if self.in_flight != Some(status) && !self.queued.contains(&status) {
+                out.extend(self.issue(status));
             }
         }
+        out
+    }
+
+    fn on_completion(&mut self, cci: u32, message_in: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
         let completed = match self.in_flight {
             Some(Command::Reset) => cci & RESET_COMPLETE != 0,
             Some(Command::Acknowledge { .. }) => cci & ACKNOWLEDGE_COMPLETE != 0,
@@ -249,6 +260,10 @@ impl Ucsi {
         if !completed {
             return out;
         }
+        let message_in = match cci & (COMMAND_FAILED | NOT_SUPPORTED) {
+            0 => message_in,
+            _ => &[],
+        };
         match self.in_flight {
             Some(Command::Reset) => {
                 self.in_flight = None;
@@ -276,7 +291,9 @@ impl Ucsi {
                     *slot = Some(status);
                 }
                 self.in_flight = None;
-                out.extend(self.issue(Command::Acknowledge { change: true }));
+                let change = self.reported & 1 << connector != 0;
+                self.reported &= !(1 << connector);
+                out.extend(self.issue(Command::Acknowledge { change }));
             }
             Some(Command::Notifications) => {
                 self.in_flight = None;
@@ -348,10 +365,7 @@ mod tests {
         let sent = ucsi
             .on_message(&read_answer(COMMAND_COMPLETE, &status))
             .unwrap();
-        assert_eq!(
-            control_of(&sent[0]),
-            ACKNOWLEDGE | ACKNOWLEDGE_CONNECTOR_CHANGE | ACKNOWLEDGE_COMMAND
-        );
+        assert_eq!(control_of(&sent[0]), ACKNOWLEDGE | ACKNOWLEDGE_COMMAND);
         let first = ucsi.statuses[0].unwrap();
         assert!(first.connected && first.providing_power && first.is_host());
         assert_eq!(
@@ -360,5 +374,39 @@ mod tests {
         );
         assert!(ucsi.take_changed());
         assert!(!ucsi.take_changed());
+    }
+
+    fn following(connectors: u8) -> Ucsi {
+        Ucsi {
+            connectors,
+            ..Ucsi::default()
+        }
+    }
+
+    #[test]
+    fn a_reported_change_is_read_then_acknowledged_with_its_command() {
+        let mut ucsi = following(2);
+        let changed = 2 << CONNECTOR_SHIFT;
+        let sent = ucsi.on_message(&read_answer(changed, &[])).unwrap();
+        assert_eq!(control_of(&sent[0]), GET_CONNECTOR_STATUS | 2 << 16);
+        let cable_with_device = (4u32 << PARTNER_TYPE_SHIFT | CONNECTED).to_le_bytes();
+        let answer = read_answer(changed | COMMAND_COMPLETE, &cable_with_device);
+        let sent = ucsi.on_message(&answer).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            control_of(&sent[0]),
+            ACKNOWLEDGE | ACKNOWLEDGE_CONNECTOR_CHANGE | ACKNOWLEDGE_COMMAND
+        );
+        assert_eq!(ucsi.statuses[1].unwrap().partner, Partner::Device);
+    }
+
+    #[test]
+    fn a_failed_command_changes_no_status_and_is_acknowledged() {
+        let mut ucsi = following(1);
+        ucsi.on_message(&read_answer(1 << CONNECTOR_SHIFT, &[]));
+        let failed = COMMAND_COMPLETE | COMMAND_FAILED;
+        let sent = ucsi.on_message(&read_answer(failed, &[0xff; 9])).unwrap();
+        assert_eq!(control_of(&sent[0]) & 0xff, ACKNOWLEDGE);
+        assert_eq!(ucsi.statuses[0], None);
     }
 }

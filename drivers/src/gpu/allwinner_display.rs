@@ -163,7 +163,7 @@ impl<R: RegisterIo + Send + Sync + 'static> LateOutput for LateAllwinnerHdmi<R> 
         Ok(Box::new(LateMixer { mixer, channel }))
     }
 
-    fn darken(&mut self) {
+    fn darken(&mut self, _pause: &mut dyn FnMut(u32)) {
         self.hdmi.tcon.stop();
     }
 

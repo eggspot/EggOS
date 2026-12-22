@@ -133,20 +133,23 @@ pub fn find_channel<R: RegisterIo>(
 
 impl<R: RegisterIo, D: Doorbell> SmdChannel<R, D> {
     /// Opens channel `name` on `edge`: finds its items, resets our side, and waits for the
-    /// remote to open its end before `keep_waiting` gives up.
+    /// remote to open its end before `keep_waiting` gives up. On failure the shared memory and
+    /// the doorbell come back, our end closed.
     pub fn open(
         smem: Smem<R>,
         doorbell: D,
         edge: SmdEdge,
         name: &[u8],
         keep_waiting: &mut dyn FnMut() -> bool,
-    ) -> Result<Self, SmdError> {
-        let (info, fifo) = find_channel(&smem, edge, name).ok_or(SmdError::NoChannel)?;
+    ) -> Result<Self, (SmdError, Smem<R>, D)> {
+        let Some((info, fifo)) = find_channel(&smem, edge, name) else {
+            return Err((SmdError::NoChannel, smem, doorbell));
+        };
         let word = info.bytes == WORD_INFO_BYTES;
         let side_bytes = info.bytes / 2;
         let fifo_bytes = fifo.bytes / 2;
         if side_bytes == 0 || !fifo_bytes.is_power_of_two() {
-            return Err(SmdError::NoChannel);
+            return Err((SmdError::NoChannel, smem, doorbell));
         }
         let mut channel = Self {
             smem,
@@ -160,12 +163,21 @@ impl<R: RegisterIo, D: Doorbell> SmdChannel<R, D> {
             receive_fifo: fifo.at + fifo_bytes,
             fifo_bytes,
         };
-        channel.reset();
-        channel.set_state(OPENING);
-        channel.wait_for_remote(&[OPENING, OPENED], keep_waiting)?;
-        channel.set_state(OPENED);
-        channel.wait_for_remote(&[OPENED], keep_waiting)?;
-        Ok(channel)
+        match channel.join_remote(keep_waiting) {
+            Ok(()) => Ok(channel),
+            Err(error) => {
+                channel.set_state(CLOSED);
+                Err((error, channel.smem, channel.doorbell))
+            }
+        }
+    }
+
+    fn join_remote(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> Result<(), SmdError> {
+        self.reset();
+        self.set_state(OPENING);
+        self.wait_for_remote(&[OPENING, OPENED], keep_waiting)?;
+        self.set_state(OPENED);
+        self.wait_for_remote(&[OPENED], keep_waiting)
     }
 
     /// Gives the shared memory and the doorbell back after the remote crashed, its end marked
@@ -420,8 +432,8 @@ mod tests {
             number: RPM_EDGE,
             remote: None,
         };
-        let mut channel =
-            SmdChannel::open(smem, &mut rings, edge, b"rpm_requests", &mut || false).unwrap();
+        let mut channel = SmdChannel::open(smem, &mut rings, edge, b"rpm_requests", &mut || false)
+            .unwrap_or_else(|(error, ..)| panic!("{error:?}"));
         assert_eq!((&memory).read32(0x3000), OPENED);
         channel.send(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         assert_eq!((&memory).read32(0x4000), 8);

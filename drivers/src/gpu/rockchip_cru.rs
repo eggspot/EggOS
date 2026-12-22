@@ -345,12 +345,13 @@ const RK3588_MOST_POST_SHIFT: u32 = 6;
 const RK3588_FRACTION_ONE: u64 = 1 << 16;
 
 /// An RK3588 PLL's setting: the 24 MHz crystal divided by `pre_divider`, multiplied by
-/// `multiplier` and `fraction`/65536, the oscillator then halved `post_shift` times.
+/// `multiplier` and `fraction`/65536 (half at most, either way), the oscillator then halved
+/// `post_shift` times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rk3588PllSetting {
     pub pre_divider: u32,
     pub multiplier: u32,
-    pub fraction: u32,
+    pub fraction: i32,
     pub post_shift: u32,
 }
 
@@ -359,8 +360,8 @@ impl Rk3588PllSetting {
     pub fn hz(&self) -> u64 {
         let reference = REFERENCE_HZ / u64::from(self.pre_divider);
         let whole = reference * u64::from(self.multiplier);
-        let part = reference * u64::from(self.fraction) / RK3588_FRACTION_ONE;
-        (whole + part) >> self.post_shift
+        let part = reference as i64 * i64::from(self.fraction) / RK3588_FRACTION_ONE as i64;
+        whole.saturating_add_signed(part) >> self.post_shift
     }
 }
 
@@ -377,10 +378,16 @@ pub fn rk3588_pll_setting(hz: u64) -> Option<Rk3588PllSetting> {
         return None;
     }
     let reference = REFERENCE_HZ / u64::from(RK3588_PLL_PRE_DIVIDER);
+    let fraction = oscillator % reference * RK3588_FRACTION_ONE / reference;
+    let up = fraction >= RK3588_FRACTION_ONE / 2;
+    let whole = match up {
+        true => RK3588_FRACTION_ONE,
+        false => 0,
+    };
     Some(Rk3588PllSetting {
         pre_divider: RK3588_PLL_PRE_DIVIDER,
-        multiplier: (oscillator / reference) as u32,
-        fraction: (oscillator % reference * RK3588_FRACTION_ONE / reference) as u32,
+        multiplier: (oscillator / reference) as u32 + u32::from(up),
+        fraction: (fraction as i64 - whole as i64) as i32,
         post_shift,
     })
 }
@@ -464,8 +471,10 @@ impl<R: RegisterIo> Rk3588Clocks<R> {
             control(1),
             masked(setting.pre_divider, 0x3f, 0) | masked(setting.post_shift, 0x7, 6),
         );
-        self.regs
-            .write32(control(2), masked(setting.fraction, 0xffff, 0));
+        self.regs.write32(
+            control(2),
+            masked(setting.fraction as u32 & 0xffff, 0xffff, 0),
+        );
         self.regs
             .write32(control(1), masked(0, 0x1, RK3588_PLL_POWER_DOWN_BIT));
         let locked = loop {
@@ -525,16 +534,26 @@ mod tests {
         );
         assert_eq!(quarter.hz(), 297_000_000);
         let odd = rk3588_pll_setting(533_250_000).unwrap();
-        assert!(odd.fraction != 0 && odd.hz().abs_diff(533_250_000) < 200);
+        assert_eq!(
+            (odd.multiplier, odd.fraction, odd.hz()),
+            (356, -32_768, 533_250_000)
+        );
+        let below_half = rk3588_pll_setting(241_500_000).unwrap();
+        assert!((-32_768..32_768).contains(&below_half.fraction));
+        assert!(below_half.hz().abs_diff(241_500_000) < 200);
         assert_eq!(rk3588_pll_setting(0), None);
         let regs = FakeRegs::default();
-        regs.script_reads(RK3588_V0PLL + RK3588_PLL_STATUS, &[0, RK3588_PLL_LOCKED]);
+        let locks = [0, RK3588_PLL_LOCKED, RK3588_PLL_LOCKED];
+        regs.script_reads(RK3588_V0PLL + RK3588_PLL_STATUS, &locks);
         let clocks = Rk3588Clocks { regs };
         assert!(clocks.set_video_pll_0(&quarter, &mut || true));
         let writes = clocks.regs.writes();
         assert_eq!(writes.first(), Some(&(RK3588_PLL_MODE, 0x3 << 20)));
         assert_eq!(writes.last(), Some(&(RK3588_PLL_MODE, 0x3 << 20 | 1 << 4)));
         assert!(writes.contains(&(RK3588_V0PLL, 0x3ff << 16 | 198)));
+        assert!(clocks.set_video_pll_0(&odd, &mut || true));
+        let writes = clocks.regs.writes();
+        assert!(writes.contains(&(RK3588_V0PLL + 8, 0xffff << 16 | 0x8000)));
     }
 
     #[test]

@@ -481,13 +481,15 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
         }
         self.header(0, command::GET_DISPLAY_INFO);
         self.put32(DISPLAY_INFO, 0);
-        self.post(REQUESTS, HEADER_BYTES, DISPLAY_INFO, DISPLAY_INFO_BYTES).map(|_| ())?;
+        self.post(REQUESTS, HEADER_BYTES, DISPLAY_INFO, DISPLAY_INFO_BYTES)
+            .map(|_| ())?;
         self.wait(1, keep_waiting)?;
         let mut modes = [None; MAX_SCANOUTS];
         if self.get32(DISPLAY_INFO) != response::OK_DISPLAY_INFO {
             return Ok(modes);
         }
-        let count = (self.transport.read_config32(CONFIG_NUM_SCANOUTS_OFFSET) as usize).min(MAX_SCANOUTS);
+        let count =
+            (self.transport.read_config32(CONFIG_NUM_SCANOUTS_OFFSET) as usize).min(MAX_SCANOUTS);
         for (index, mode) in modes.iter_mut().enumerate().take(count) {
             let entry = DISPLAY_INFO + HEADER_BYTES + index * 24;
             let (width, height) = (self.get32(entry + 8), self.get32(entry + 12));
@@ -512,7 +514,10 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
     /// to each monitor (mirroring: no copy, one resource on several scanouts), and stops
     /// showing it on the ones that were unplugged (D563). Called when the device reports a
     /// display change. Returns the scanouts mirrored after it.
-    pub fn follow_scanouts(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> Result<u16, Error> {
+    pub fn follow_scanouts(
+        &mut self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Result<u16, Error> {
         let Some((resource, mode)) = self.shown().map(|scanout| (scanout.resource, scanout.mode))
         else {
             return Ok(self.mirrored);
@@ -574,6 +579,9 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
         let request = self.header(0, command::RESOURCE_ATTACH_BACKING);
         self.put32(request + 24, resource);
         let Some(attach_bytes) = self.put_backing(request, &framebuffer) else {
+            let request = self.header(0, command::RESOURCE_UNREF);
+            self.put32(request + 24, resource);
+            let _ = self.run(1, RESOURCE_ONLY_BYTES, keep_waiting);
             return Err((Error::MemoryTooSmall, Some(framebuffer)));
         };
         self.extended[index] = Some(Scanout {
@@ -1100,7 +1108,12 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
                 true => TRANSFER_TO_HOST_2D_BYTES,
                 false => RESOURCE_FLUSH_BYTES,
             };
-            let posted = self.post(REQUESTS + slot * REQUEST_SLOT, bytes, response, HEADER_BYTES);
+            let posted = self.post(
+                REQUESTS + slot * REQUEST_SLOT,
+                bytes,
+                response,
+                HEADER_BYTES,
+            );
             match posted {
                 Ok(head) => started.heads[index] = head,
                 Err(error) => {
@@ -1147,7 +1160,11 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
     /// Gives up on the started flushes that were never answered: the device is treated as
     /// wedged, as when a wait times out.
     pub fn abandon_flush(&mut self) {
-        if self.started.iter_mut().any(|flight| flight.take().is_some()) {
+        if self
+            .started
+            .iter_mut()
+            .any(|flight| flight.take().is_some())
+        {
             self.unanswered = true;
         }
         for flight in &mut self.started {
@@ -1378,9 +1395,11 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
                 posted.answered = true;
                 continue;
             }
-            let flight = self.started.iter_mut().flatten().find(|started| {
-                started.heads[..started.commands].contains(&used.head)
-            });
+            let flight = self
+                .started
+                .iter_mut()
+                .flatten()
+                .find(|started| started.heads[..started.commands].contains(&used.head));
             match flight {
                 Some(started) => started.answered += 1,
                 None => others += 1,
@@ -1578,7 +1597,8 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
     fn query_display(&mut self, keep_waiting: &mut dyn FnMut() -> bool) -> Result<Mode, Error> {
         self.header(0, command::GET_DISPLAY_INFO);
         self.put32(DISPLAY_INFO, 0);
-        self.post(REQUESTS, HEADER_BYTES, DISPLAY_INFO, DISPLAY_INFO_BYTES).map(|_| ())?;
+        self.post(REQUESTS, HEADER_BYTES, DISPLAY_INFO, DISPLAY_INFO_BYTES)
+            .map(|_| ())?;
         self.wait(1, keep_waiting)?;
         if self.get32(DISPLAY_INFO) != response::OK_DISPLAY_INFO {
             return Ok(FALLBACK_MODE);

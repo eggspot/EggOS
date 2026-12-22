@@ -12,8 +12,7 @@ use crate::tree::{COPIED_BYTES, PointerShape, Response, WidgetTree};
 use crate::widget::Kind;
 use crate::window::{Window, WindowServer, now_ms};
 use eggos_element_tree::{
-    Action, MAX_TEXT_BYTES, MAX_TREE_BYTES, Outcome, Query, TreeWriter,
-    query_kind, tree_answer,
+    Action, MAX_TEXT_BYTES, MAX_TREE_BYTES, Outcome, Query, TreeWriter, query_kind, tree_answer,
 };
 use eggos_runtime::errno::Errno;
 
@@ -41,16 +40,13 @@ fn record_word(record: &[u8; RECORD_SIZE], offset: usize) -> u32 {
 
 /// A program's window: its widgets (with `A` text stores) and what it does with their
 /// responses.
-/// The first element id a program's own elements ([`Application::describe_more`]) take: past
-/// every widget's and below the menus' nested range.
-pub const EXTRA_ELEMENTS: u32 = 1 << 30;
-
 pub trait Application<const N: usize, const A: usize = 0> {
     /// The window's widgets.
     fn tree(&mut self) -> &mut WidgetTree<N, A>;
 
     /// Writes elements of the program's own after its widgets' for an agent (#236), such as a
-    /// read-only list drawn nowhere; their ids from [`EXTRA_ELEMENTS`] up. None by default.
+    /// read-only list drawn nowhere; their ids from [`crate::tree::EXTRA_ELEMENTS`] up. None by
+    /// default.
     fn describe_more(&mut self, _tree: &mut TreeWriter<'_>) {}
 
     /// Acts on what an input did to the widgets.

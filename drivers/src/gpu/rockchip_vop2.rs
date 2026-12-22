@@ -106,7 +106,8 @@ const PORT_LAYERS_NONE: u32 = 8;
 const PORT_LAYERS_SHIFT: u32 = 4;
 const PORT_FIELDS: u32 = 0xffff_0000;
 const MOST_WINDOWS: usize = 8;
-const PORTS_WITH_WINDOWS: usize = 3;
+/// The video ports the driver has windows for; the RK3588's fourth has none.
+pub const PORTS_WITH_WINDOWS: usize = 3;
 const MIXER_STRIDE: usize = 0x10;
 const BACKGROUND_MIX: usize = 0x06e0;
 const BACKGROUND_DELAY_SHIFT: u32 = 24;
@@ -351,8 +352,11 @@ impl<R: RegisterIo> Vop2<R> {
     }
 
     /// The widest line this instance lights: two ports' together when it has the RK3588's first
-    /// and nothing shows on the second.
+    /// and nothing shows on the second, none when its port reads the first one's right half.
     pub fn widest_line(&self) -> u32 {
+        if self.home_port == RIGHT_HALF_PORT && self.line_split() {
+            return 0;
+        }
         let free = self.line_split() || !self.shows_window(RIGHT_HALF_PORT);
         match self.chip == Chip::Rk3588 && self.home_port == 0 && free {
             true => WIDEST_SPLIT,
@@ -988,6 +992,10 @@ mod tests {
         assert!(writes.contains(&(0x1a14, 0x5000_3c00)));
         let second = Vop2::on_port(FakeRegs::default(), Chip::Rk3588, 2, PortWindows::HOME);
         assert_eq!(second.widest_line(), WIDEST_PORT);
+        let regs = FakeRegs::default();
+        regs.script_reads(SPLIT_LINE, &[SPLIT_LINE_ON]);
+        let right_half = Vop2::on_port(regs, Chip::Rk3588, RIGHT_HALF_PORT, PortWindows::HOME);
+        assert_eq!(right_half.widest_line(), 0);
     }
 
     #[test]

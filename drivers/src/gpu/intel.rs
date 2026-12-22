@@ -1501,12 +1501,51 @@ impl<R: RegisterIo> DisplayEngine<R> {
         self.regs.write32(at(PLANE_SURF), surface & SURFACE_MASK);
     }
 
-    /// A pipe [`Self::set_mode`] may light: not the lit one and not on.
+    /// The surface the engine's plane was last told to show, 0 for none.
+    pub fn asked_surface(&self) -> u32 {
+        self.plane(PLANE_SURF, self.pipe) & SURFACE_MASK
+    }
+
+    /// A pipe [`Self::set_mode`] may light: not the lit one, not on and driving no port.
     pub fn free_pipe(&self) -> Option<usize> {
         (0..MAX_PIPES - 1).find(|&pipe| {
             pipe != self.pipe
                 && self.regs.read32(PIPE_CONF + pipe * PIPE_STRIDE) & PIPE_CONF_ENABLE == 0
+                && self.regs.read32(DDI_FUNC_CTL + pipe * TRANSCODER_STRIDE) & DDI_FUNC_ENABLE == 0
         })
+    }
+
+    /// Whether the DisplayPort sink on digital port `port` still holds its link of `lanes` lanes
+    /// at rate code `rate`; one that does not answer is not said to have lost it.
+    pub fn link_holds(
+        &self,
+        port: usize,
+        (lanes, rate): (usize, u8),
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let mut status = [0u8; 3];
+        let read = super::intel_aux::read_dpcd(
+            &self.regs,
+            self.aux_channel(port),
+            crate::display_port::LANE_STATUS,
+            &mut status,
+            keep_waiting,
+        );
+        let uhbr = super::intel_modeset::is_uhbr(rate);
+        read.is_err() || crate::display_port::link_holds(&status, lanes, uhbr)
+    }
+
+    /// Whether the HDMI sink on digital port `port` is set to descramble, when it answers.
+    pub fn sink_descrambles(
+        &self,
+        port: usize,
+        keep_waiting: &mut dyn FnMut() -> bool,
+    ) -> Option<bool> {
+        let pins = super::intel_hdmi::gmbus_pins(port)?;
+        let (register, value) = super::intel_hdmi::scdc_tmds_config(true);
+        super::intel_hdmi::read_scdc(&self.regs, pins, register, keep_waiting)
+            .ok()
+            .map(|held| held & value == value)
     }
 
     /// Whether the plane scans out `surface` now.

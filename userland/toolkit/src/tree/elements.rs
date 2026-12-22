@@ -29,6 +29,9 @@ const NESTED_TITLE_MASK: u32 = 0x7;
 const NESTED_STEP_SHIFTS: [u32; MAX_PATH] = [14, 9, 4];
 const NESTED_STEP_MASK: u32 = 0x1F;
 const MORE_TITLE: usize = 7;
+/// The first element id a program's own elements take: past every widget's and below the menus'
+/// nested range.
+pub const EXTRA_ELEMENTS: u32 = 1 << 30;
 /// The most entry positions from a title's menu to a nested entry: three levels.
 pub const MAX_PATH: usize = 3;
 

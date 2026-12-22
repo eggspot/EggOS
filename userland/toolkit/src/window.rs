@@ -4,6 +4,7 @@
 use crate::damage::Damage;
 use crate::geometry::Rect;
 use crate::input::RECORD_SIZE;
+use crate::screen_names::{MOST_SCREENS, ScreenName};
 use crate::tree::PointerShape;
 use core::ffi::CStr;
 use eggos_element_tree::{MAX_TEXT_BYTES, answer_query, read_query, request, size};
@@ -57,28 +58,14 @@ const ON_SCREEN_KEYBOARD: usize = 0xc014_7731;
 const ON_SCREEN_KEYBOARD_SET_MODE: u32 = 3;
 const SET_ROTATION: usize = 0x4004_7732;
 const SET_SCREENS: usize = 0x4008_7747;
-const SET_SCREEN_PLACEMENT: usize = 0x4104_7749;
-const PLACEMENT_BYTES: usize = 256;
+const SET_SCREEN_PLACEMENT: usize = 0x4144_7749;
+const PLACEMENT_BYTES: usize = 320;
 const GET_SCREEN_NAMES: usize = 0x8104_7748;
 const SCREEN_NAMES_BYTES: usize = 260;
 const SCREEN_ENTRY: usize = 32;
 const SCREEN_NAME_BYTES: usize = 16;
 const SCREEN_MAIN: u32 = 1;
 const SCREEN_BUILT_IN: u32 = 2;
-
-/// The most screens [`WindowServer::screen_names`] lists.
-pub const MOST_SCREENS: usize = 8;
-
-/// A screen as the window server names it (`GET_SCREEN_NAMES`, #231): its name (`Built-in`,
-/// `HDMI 1`, ...), its device's size, whether it is the main one and whether it is built in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ScreenName {
-    pub name: crate::text::Text<16>,
-    pub width: u32,
-    pub height: u32,
-    pub main: bool,
-    pub built_in: bool,
-}
 const MENU_POOL: usize = 8;
 const CAPS_LOCK_FLAG: u32 = 1;
 const KEYBOARD_FLAG: u32 = 2;

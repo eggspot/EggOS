@@ -258,3 +258,53 @@ fn doubling_copies_a_rect_as_squares() {
         ]
     );
 }
+
+fn screen(width: u32, height: u32) -> Box<dyn Scanout> {
+    let (display, _) = display(width, height);
+    display.scanout
+}
+
+#[test]
+fn a_screen_added_and_taken_away_leaves_the_first_as_it_was() {
+    let (mut display, _) = display(1280, 800);
+    let added = display
+        .add_screen(
+            "HDMI 1",
+            ScreenKind::External,
+            screen(1920, 1080),
+            &mut deadline(),
+        )
+        .ok()
+        .unwrap();
+    assert!(display.has_screen(0) && display.has_screen(added));
+    assert_eq!(display.screens().len(), 2);
+    let removed = display.remove_screen(added, &mut deadline()).unwrap();
+    assert_eq!(removed.mode(), Mode::new(1920, 1080));
+    assert_eq!(display.mode(), Mode::new(1280, 800));
+    assert!(display.remove_screen(added, &mut deadline()).is_none());
+    assert!(!display.has_screen(added));
+}
+
+#[test]
+fn the_desktop_waits_in_memory_after_its_last_screen_left() {
+    let (mut display, _) = display(1280, 800);
+    let removed = display.remove_screen(0, &mut deadline()).unwrap();
+    assert_eq!(removed.mode(), Mode::new(1280, 800));
+    assert!(display.screens().is_empty() && !display.has_screen(0));
+    assert_eq!(display.mode(), Mode::new(1280, 800));
+    display.draw(|framebuffer| framebuffer.fill(Rect::new(0, 0, 4, 4), 0x00ff_0000));
+    assert!(display.flush(&mut deadline()).is_ok());
+    let back = display
+        .add_screen(
+            "HDMI 1",
+            ScreenKind::External,
+            screen(1920, 1080),
+            &mut deadline(),
+        )
+        .ok()
+        .unwrap();
+    let screens = display.screens();
+    assert_eq!((screens.len(), screens[0].id), (1, back));
+    assert_eq!(display.mode(), Mode::new(1920, 1080));
+    assert!(!display.damage.is_empty());
+}

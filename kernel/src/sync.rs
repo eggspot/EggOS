@@ -241,6 +241,27 @@ fn spin_until(_: &WaitQueue, condition: &mut dyn FnMut() -> bool) {
 
 fn wake_nobody(_: &WaitQueue) {}
 
+static SCHEDULER: LeafSpinLock<Option<Sleeping>> = LeafSpinLock::new_leaf(None);
+
+fn once_scheduled() -> Sleeping {
+    let scheduler = *SCHEDULER.lock();
+    scheduler.unwrap_or(Sleeping::spinning())
+}
+
+fn wait_once_scheduled(queue: &WaitQueue, condition: &mut dyn FnMut() -> bool) {
+    once_scheduled().wait(queue, condition);
+}
+
+fn wake_once_scheduled(queue: &WaitQueue) {
+    once_scheduled().wake(queue);
+}
+
+/// Has the waiters of every lock made with [`Sleeping::once_scheduled`] sleep on platform `P`'s
+/// scheduler from now on.
+pub fn let_waiters_sleep<P: eggos_hal::Platform>() {
+    *SCHEDULER.lock() = Some(Sleeping::on::<P>());
+}
+
 impl Sleeping {
     /// Waiters sleep on platform `P`'s scheduler.
     pub fn on<P: eggos_hal::Platform>() -> Self {
@@ -255,6 +276,15 @@ impl Sleeping {
         Self {
             wait: spin_until,
             wake: wake_nobody,
+        }
+    }
+
+    /// Waiters spin until [`let_waiters_sleep`] was called and sleep from then on: for a lock a
+    /// driver makes in its probe, where the platform's type is not at hand.
+    pub const fn once_scheduled() -> Self {
+        Self {
+            wait: wait_once_scheduled,
+            wake: wake_once_scheduled,
         }
     }
 
@@ -403,6 +433,21 @@ mod tests {
         });
         assert_eq!(*lock.lock(), 20_000);
         assert_eq!(lock.state.load(Ordering::Relaxed), UNLOCKED);
+    }
+
+    #[test]
+    fn a_lock_made_before_there_is_a_scheduler_serialises_its_threads_too() {
+        let lock = SleepLock::new(0u64, Sleeping::once_scheduled());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..1_000 {
+                        *lock.lock() += 1;
+                    }
+                });
+            }
+        });
+        assert_eq!(*lock.lock(), 4_000);
     }
 
     #[test]

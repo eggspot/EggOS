@@ -44,3 +44,8 @@ and protocols, so no licence text is reproduced here. The sources, all in the Li
 - `usb2_phy.rs` (#239): the three high-speed PHYs' registers and start sequences, from `drivers/phy/qualcomm/phy-qcom-snps-eusb2.c`, `phy-qcom-snps-femto-v2.c` and `phy-qcom-qusb2.c`; the repeater's, from `phy-qcom-eusb2-repeater.c`.
 - `usb3_phy.rs` and `usb3_phy_tables.rs` (#239): the SuperSpeed PHYs' blocks, start sequence and settings, from `drivers/phy/qualcomm/phy-qcom-qmp-usb.c`, `phy-qcom-qmp-combo.c` and the register headers beside them.
 - `usb_port.rs` (#239): what the device trees say, from `Documentation/devicetree/bindings/usb/qcom,dwc3.yaml` and `snps,dwc3.yaml`.
+
+How a restart is acknowledged over SMP2P (`smp2p.rs`) was learned from Linux's
+`drivers/soc/qcom/smp2p.c`, and that a crashed processor is shut down without being asked to stop
+from `drivers/remoteproc/qcom_q6v5.c` (GPL-2.0), read as facts about the protocol; nothing from
+them is copied.

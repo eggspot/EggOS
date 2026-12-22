@@ -40,6 +40,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use eggos_drivers::display_port::{LANE_STATUS, link_holds};
 use eggos_drivers::edid::Timing;
 use eggos_drivers::gpu::amd_atom::{DisplayPath, MOST_PATHS};
 use eggos_drivers::gpu::amd_clock::DisplayClock;
@@ -222,9 +223,9 @@ impl AmdDisplay {
             ));
             self.preferred = edid.preferred;
         }
-        let mut status = [0u8; LINK_STATUS_BYTES];
-        let trained =
-            aux.read_dpcd(LANE_STATUS, &mut status).is_ok() && link_holds(&status, output.lanes);
+        let mut status = [0u8; 3];
+        let trained = aux.read_dpcd(LANE_STATUS, &mut status).is_ok()
+            && link_holds(&status, output.lanes, false);
         if trained {
             return;
         }
@@ -259,16 +260,6 @@ impl AmdDisplay {
 }
 
 const RECEIVER_CAPABILITY_BYTES: usize = 16;
-const LANE_STATUS: u32 = 0x202;
-const LINK_STATUS_BYTES: usize = 3;
-const LANE_DONE: u8 = 0x7;
-const INTERLANE_ALIGNED: u8 = 1;
-
-fn link_holds(status: &[u8; LINK_STATUS_BYTES], lanes: usize) -> bool {
-    let lane = |index: usize| status[index / 2] >> (4 * (index % 2)) & 0xf;
-    (0..lanes.clamp(1, 4)).all(|index| lane(index) & LANE_DONE == LANE_DONE)
-        && status[2] & INTERLANE_ALIGNED != 0
-}
 
 impl Scanout for AmdDisplay {
     fn mode(&self) -> Mode {
@@ -631,14 +622,6 @@ pub fn take(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_link_holds_while_every_lane_is_done_and_the_lanes_are_aligned() {
-        assert!(link_holds(&[0x77, 0x77, 0x01], 4));
-        assert!(!link_holds(&[0x77, 0x37, 0x01], 4));
-        assert!(link_holds(&[0x77, 0x00, 0x01], 2));
-        assert!(!link_holds(&[0x77, 0x77, 0x00], 4));
-    }
 
     #[test]
     fn the_second_surface_and_the_cursor_follow_the_firmware_s_aligned() {
