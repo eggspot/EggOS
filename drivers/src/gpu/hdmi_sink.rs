@@ -39,18 +39,26 @@ const FRL_RATE_SHIFT: u8 = 4;
 const DSC_1P2: u8 = 1 << 7;
 const FRL_CODING: (u64, u64) = (18, 16);
 const KILOBITS_PER_GIGABIT: u64 = 1_000_000;
+const FULL_HD_VIC: u8 = 16;
+const HD_VIC: u8 = 4;
 const UHD_WIDTH: u32 = 3840;
 const UHD_HEIGHT: u32 = 2160;
 const UHD_HORIZONTAL_SYNC: u32 = 88;
 const UHD_HORIZONTAL_BACK_PORCH: u32 = 296;
-const UHD_VERTICAL_BLANK: u32 = 90;
 const UHD_VERTICAL_FRONT_PORCH: u32 = 8;
 const UHD_VERTICAL_SYNC: u32 = 10;
-const UHD_VICS: [(u8, u32, u32); 4] = [
-    (96, 594_000, 5280),
-    (97, 594_000, 4400),
-    (117, 1_188_000, 5280),
-    (118, 1_188_000, 4400),
+const UHD_LINES: u32 = 2250;
+const FORMATS: [Format; 10] = [
+    Format::uhd(96, 594_000, 5280),
+    Format::uhd(97, 594_000, 4400),
+    Format::uhd(117, 1_188_000, 5280),
+    Format::uhd(118, 1_188_000, 4400),
+    Format::uhd_2(194, 1_188_000, (11_000, 4500)),
+    Format::uhd_2(195, 1_188_000, (10_800, 4400)),
+    Format::uhd_2(196, 1_188_000, (9000, 4400)),
+    Format::uhd_2(197, 2_376_000, (11_000, 4500)),
+    Format::uhd_2(198, 2_376_000, (10_800, 4400)),
+    Format::uhd_2(199, 2_376_000, (9000, 4400)),
 ];
 const HDMI_OUI: [u8; 3] = [0x03, 0x0c, 0x00];
 const HDMI_FORUM_OUI: [u8; 3] = [0xd8, 0x5d, 0xc4];
@@ -61,6 +69,8 @@ const TMDS_STEP_KHZ: u32 = 5_000;
 const LEGACY_MAX_TMDS_KHZ: u32 = 165_000;
 const AVI_TYPE: u8 = 0x82;
 const AVI_VERSION: u8 = 2;
+const AVI_VERSION_LONG_VIC: u8 = 3;
+const LONG_VIC: u8 = 128;
 const AVI_LENGTH: u8 = 13;
 const AUDIO_TYPE: u8 = 0x84;
 const AUDIO_VERSION: u8 = 1;
@@ -218,24 +228,70 @@ pub fn slowest_frl_link_for(pixel_khz: u32, bits_per_pixel: u32) -> Option<FrlLi
         .find(|link| link.carries(pixel_khz, bits_per_pixel))
 }
 
+struct Format {
+    vic: u8,
+    clock_khz: u32,
+    uhd_multiple: u32,
+    total: (u32, u32),
+}
+
+impl Format {
+    const fn uhd(vic: u8, clock_khz: u32, line: u32) -> Self {
+        Self {
+            vic,
+            clock_khz,
+            uhd_multiple: 1,
+            total: (line, UHD_LINES),
+        }
+    }
+
+    const fn uhd_2(vic: u8, clock_khz: u32, total: (u32, u32)) -> Self {
+        Self {
+            vic,
+            clock_khz,
+            uhd_multiple: 2,
+            total,
+        }
+    }
+
+    fn timing(&self) -> crate::edid::Timing {
+        let of_uhd = |value: u32| value * self.uhd_multiple;
+        let (width, height) = (of_uhd(UHD_WIDTH), of_uhd(UHD_HEIGHT));
+        let horizontal_blank = self.total.0 - width;
+        crate::edid::Timing {
+            clock_khz: self.clock_khz,
+            width,
+            height,
+            horizontal_blank,
+            vertical_blank: self.total.1 - height,
+            horizontal_sync_offset: horizontal_blank
+                - of_uhd(UHD_HORIZONTAL_SYNC + UHD_HORIZONTAL_BACK_PORCH),
+            horizontal_sync_width: of_uhd(UHD_HORIZONTAL_SYNC),
+            vertical_sync_offset: of_uhd(UHD_VERTICAL_FRONT_PORCH),
+            vertical_sync_width: of_uhd(UHD_VERTICAL_SYNC),
+            horizontal_sync_positive: true,
+            vertical_sync_positive: true,
+        }
+    }
+}
+
 /// The CTA-861 timing of video format `vic`, for the 3840 by 2160 formats at 50, 60, 100 and
-/// 120 Hz.
+/// 120 Hz and the 7680 by 4320 ones from 24 to 60 Hz.
 pub fn vic_timing(vic: u8) -> Option<crate::edid::Timing> {
-    let &(_, clock_khz, total) = UHD_VICS.iter().find(|(code, ..)| *code == vic)?;
-    let horizontal_blank = total - UHD_WIDTH;
-    Some(crate::edid::Timing {
-        clock_khz,
-        width: UHD_WIDTH,
-        height: UHD_HEIGHT,
-        horizontal_blank,
-        vertical_blank: UHD_VERTICAL_BLANK,
-        horizontal_sync_offset: horizontal_blank - UHD_HORIZONTAL_SYNC - UHD_HORIZONTAL_BACK_PORCH,
-        horizontal_sync_width: UHD_HORIZONTAL_SYNC,
-        vertical_sync_offset: UHD_VERTICAL_FRONT_PORCH,
-        vertical_sync_width: UHD_VERTICAL_SYNC,
-        horizontal_sync_positive: true,
-        vertical_sync_positive: true,
-    })
+    let format = FORMATS.iter().find(|format| format.vic == vic)?;
+    Some(format.timing())
+}
+
+/// The CTA-861 video format `timing` is, 0 when it is none this driver knows.
+pub fn vic_of(timing: &crate::edid::Timing) -> u8 {
+    match *timing {
+        FULL_HD_60 => FULL_HD_VIC,
+        HD_60 => HD_VIC,
+        _ => FORMATS
+            .iter()
+            .find(|format| format.timing() == *timing)
+            .map_or(0, |format| format.vic),
+    }
 }
 
 /// What an HDMI sink's CEA extension says it takes (D787).
@@ -375,7 +431,11 @@ fn checksummed<const N: usize>(mut frame: [u8; N]) -> [u8; N] {
 /// underscanned, as the source sends it: header, checksum, payload (D787).
 pub fn avi_infoframe(vic: u8) -> [u8; 4 + AVI_LENGTH as usize] {
     let mut frame = [0u8; 4 + AVI_LENGTH as usize];
-    frame[..3].copy_from_slice(&[AVI_TYPE, AVI_VERSION, AVI_LENGTH]);
+    let version = match vic < LONG_VIC {
+        true => AVI_VERSION,
+        false => AVI_VERSION_LONG_VIC,
+    };
+    frame[..3].copy_from_slice(&[AVI_TYPE, version, AVI_LENGTH]);
     frame[4] = AVI_ACTIVE_FORMAT_PRESENT | AVI_UNDERSCAN;
     frame[5] = AVI_SAME_AS_PICTURE;
     frame[6] = AVI_FULL_RANGE;
@@ -433,6 +493,28 @@ mod tests {
             mode_for([uhd_60], |timing| timing.clock_khz <= 80_000),
             Some(HD_60)
         );
+    }
+
+    #[test]
+    fn an_8k_format_is_twice_a_uhd_one_and_is_named_in_a_version_3_infoframe() {
+        let timing = vic_timing(199).unwrap();
+        assert_eq!((timing.width, timing.height), (7680, 4320));
+        assert_eq!(timing.refresh_mhz(), 60_000);
+        assert_eq!(timing.horizontal_sync_offset, 552);
+        assert_eq!(vic_timing(196).unwrap().refresh_mhz(), 30_000);
+        assert_eq!(vic_timing(194).unwrap().refresh_mhz(), 24_000);
+        for vic in [4, 16, 96, 97, 117, 118, 194, 197, 199] {
+            let known = [(4, HD_60), (16, FULL_HD_60)];
+            let known = known.into_iter().find(|(code, _)| *code == vic);
+            let timing = known.map_or_else(|| vic_timing(vic).unwrap(), |(_, timing)| timing);
+            assert_eq!(vic_of(&timing), vic);
+        }
+        assert_eq!(avi_infoframe(199)[1], 3);
+        assert_eq!(avi_infoframe(97)[1], 2);
+        let sum = avi_infoframe(199)
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        assert_eq!(sum, 0);
     }
 
     #[test]

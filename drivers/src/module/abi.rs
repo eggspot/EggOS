@@ -8,7 +8,7 @@
 //! [`NetworkPort`].
 
 /// The interface's version; a module of another is refused.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The symbol of a module's entry, an [`Entry`].
 pub const ENTRY: &[u8] = b"eggos_module_entry";
 /// The bytes of a name: a module's or a driver's, UTF-8, zero-padded.
@@ -221,6 +221,8 @@ pub struct ProbeCalls {
     /// Names the screen the module just installed, zero-padded, and says whether it is the
     /// built-in panel.
     pub name_screen: extern "C" fn(context: usize, name: *const [u8; NAME_BYTES], built_in: bool),
+    /// Has `port`'s link looked after from now on (#237); false once the machine has booted.
+    pub register_link: extern "C" fn(context: usize, port: *const LinkPort) -> bool,
 }
 
 /// The kernel allocates an output's frames.
@@ -270,6 +272,21 @@ pub struct ConnectorPort {
     pub release: extern "C" fn(pipe: usize),
     /// Turns the output off, its pipe given back.
     pub dark: extern "C" fn(context: usize),
+    /// Looks after the lit output's link to its screen: whether it must be looked at again
+    /// within a quarter of a second.
+    pub keep_link: extern "C" fn(context: usize) -> bool,
+    /// Told that there was no memory for the preferred size's frames: whether the next
+    /// [`Self::preferred_size`] may be smaller.
+    pub prefer_smaller: extern "C" fn(context: usize) -> bool,
+}
+
+/// The link of the screen a module lights itself, which wants looking after while it is shown.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LinkPort {
+    pub context: usize,
+    /// Looks after the link: whether it must be looked at again within a quarter of a second.
+    pub keep: extern "C" fn(context: usize) -> bool,
 }
 
 /// A USB-C plug as a port manager reports it: turned over or not, and the DisplayPort lanes.

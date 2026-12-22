@@ -27,14 +27,15 @@ use super::dma::DmaRegion;
 use super::{DeviceId, DriverDescriptor, Identity, Match, Probe, ProbeError, ProbePass};
 use crate::display::ScreenKind;
 use crate::display::flipping::{
-    Buffer, FlipEngine, install_beside, install_flipping, own_buffer, take_over_beside,
+    Buffer, FlipEngine, install_beside, install_flipping, own_buffer, own_buffers, take_over_beside,
 };
-use crate::display::late::LateConnector;
+use crate::display::late::{BootLink, LateConnector};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use eggos_drivers::desktop::CURSOR_SIDE;
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::dma::DmaMemory;
+use eggos_drivers::edid::Timing;
 use eggos_drivers::gpio::qualcomm as tlmm;
 use eggos_drivers::gpu::adv7533;
 use eggos_drivers::gpu::allwinner_ccu::{self, Ccu, DisplayEngineClocks};
@@ -72,7 +73,8 @@ use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::qualcomm_qmp_dp::{self, QmpDpPhy};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
 use eggos_drivers::gpu::rockchip_display::{
-    self, LateVop2Hdmi, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi, RockchipPanel, Vop2Hdmi,
+    self, LateVop2Hdmi, LinkWatch, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi,
+    RockchipPanel, Vop2Hdmi,
 };
 use eggos_drivers::gpu::rockchip_hdptx::HdptxPhy;
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
@@ -802,7 +804,7 @@ fn light_mdp5_dsi(
                 .ok_or(ProbeError::Refused(
                     "no memory below 4 GiB for DSI commands",
                 ))?;
-            // SAFETY: the region is this function's own, `DSI_COMMAND_BYTES` long and direct-mapped.
+            // SAFETY: the region is this function's own, `DSI_COMMAND_BYTES` long, direct-mapped.
             let memory = unsafe {
                 core::slice::from_raw_parts_mut(commands.as_mut_ptr(), DSI_COMMAND_BYTES)
             };
@@ -1299,10 +1301,7 @@ impl DpConnector {
         {
             return Some(buffers);
         }
-        let buffers = [
-            crate::display::flipping::late_buffer(bytes, true)?,
-            crate::display::flipping::late_buffer(bytes, true)?,
-        ];
+        let buffers = crate::display::flipping::late_buffers(bytes, true)?;
         self.buffers = Some((bytes, buffers));
         Some(buffers)
     }
@@ -1890,6 +1889,7 @@ fn rk3588_hdmi(probe: &mut dyn Probe, (output, port): (usize, usize)) -> Option<
         vop_grf: mapped_node(probe, blob, rockchip_display::RK3588_VOP_GRF_COMPATIBLE)?,
         output,
         port,
+        watch: LinkWatch::default(),
     })
 }
 
@@ -1901,19 +1901,23 @@ fn light_rk3588_hdmi(
     if firmware_lit && !vop.hdmi_enabled() {
         return None;
     }
-    let (hdmi, timing) = (0..2).find_map(|output| {
+    let widest = vop.widest_line();
+    let (hdmi, mut timing) = (0..2).find_map(|output| {
         let hdmi = rk3588_hdmi(probe, (output, vop.home_port()))?;
         let mut deadline = probe.deadline(SINK_ANSWER_MS);
-        let timing = hdmi.preferred_timing(&mut || deadline.keep_waiting())?;
+        let timing = hdmi.preferred_timing(widest, &mut || deadline.keep_waiting())?;
         Some((hdmi, timing))
     })?;
+    let mut buffers = own_buffers(probe, frame_bytes(&timing), true);
+    if buffers.is_err() && timing.width > rockchip_vop2::WIDEST_PORT {
+        let mut deadline = probe.deadline(SINK_ANSWER_MS);
+        timing =
+            hdmi.preferred_timing(rockchip_vop2::WIDEST_PORT, &mut || deadline.keep_waiting())?;
+        buffers = own_buffers(probe, frame_bytes(&timing), true);
+    }
     let stride = timing.width * 4;
-    let bytes = u64::from(stride) * u64::from(timing.height);
     Some((|| -> Result<(u32, u32, u32, [Buffer; 2]), ProbeError> {
-        let buffers = [
-            own_buffer(probe, bytes, true)?,
-            own_buffer(probe, bytes, true)?,
-        ];
+        let buffers = buffers?;
         let mut deadline = probe.deadline(rockchip_display::RK3588_HDMI_LIGHT_MS);
         hdmi.light(
             vop,
@@ -1923,8 +1927,14 @@ fn light_rk3588_hdmi(
             &mut |microseconds| pause_on(&*probe, microseconds),
         )
         .map_err(ProbeError::Refused)?;
+        let link = BootLink::new(Box::new(Arc::new(hdmi)), probe.deadline(0));
+        crate::display::hot_plug::look_after(Box::new(link));
         Ok((timing.width, timing.height, stride, buffers))
     })())
+}
+
+fn frame_bytes(timing: &Timing) -> u64 {
+    u64::from(timing.width) * 4 * u64::from(timing.height)
 }
 
 fn register_vop2_outputs(
@@ -1943,12 +1953,7 @@ fn register_vop2_outputs(
         let (Some(hdmi), Ok(regs)) = (hdmi, registers(probe, id)) else {
             continue;
         };
-        let late = LateVop2Hdmi {
-            hdmi,
-            vop: Arc::new(regs),
-            chip,
-            windows: vop.port_windows(),
-        };
+        let late = LateVop2Hdmi::new(hdmi, Arc::new(regs), chip, vop.port_windows());
         late.prepare();
         register_late(&*probe, HDMI_SCREENS[output], Box::new(late));
         registered = true;

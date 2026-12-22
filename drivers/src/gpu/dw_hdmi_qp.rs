@@ -10,8 +10,12 @@
 //! is switched to FRL on three or four lanes, then trains the link with the sink over SCDC. The
 //! sink asks, lane by lane, for a training pattern, a stronger feed-forward equalisation or a
 //! slower link; the transmitter sends the patterns, the PHY changes its equalisation or rate,
-//! until every lane reports done and the sink says to start sending video.
+//! until every lane reports done and the sink says to start sending video. The sink may ask for
+//! training again at any time, its picture muted meanwhile. A compressed picture (#237) is
+//! announced in an extended metadata packet of six parts: the DSC picture parameter set, the
+//! blanking of the uncompressed format, and the compressed bytes in a line.
 
+use super::hdmi_dsc::CompressedPicture;
 pub use super::hdmi_sink::FrlLink;
 use crate::io::RegisterIo;
 
@@ -41,8 +45,23 @@ const TRAINING_PATTERNS: usize = 0x164;
 const PATTERNS_IN_LANE_ORDER: u32 = 0xf;
 const PACKETS_ENABLED: usize = 0xaa8;
 const GENERAL_CONTROL_PACKETS: u32 = 1 << 3;
+const COMPRESSION_PACKETS: u32 = 1 << 10;
+const AVI_PACKETS: u32 = 1 << 13;
 const PACKET_CONTROL: usize = 0xaac;
+const PICTURE_MUTED: u32 = 1;
 const PACKETS_AFTER_TRAINING: u32 = 2;
+const PACKET_RATE: usize = 0xa9c;
+const AVI_EVERY_SECOND_FIELD: u32 = 1 << 12;
+const AVI_PACKET: usize = 0xbe0;
+const COMPRESSION_PACKET: usize = 0xd20;
+const COMPRESSION_PARTS: usize = 6;
+const PART_STRIDE: usize = 0x20;
+const PART_WORDS: usize = 7;
+const PART_FIRST: u32 = 0x80;
+const PART_LAST: u32 = 0x40;
+const NEW_SYNCHRONOUS_VIDEO_DATA: u8 = 1 << 7 | 1 << 2 | 1 << 1;
+const COMPRESSION_DATA_BYTES: u8 = 136;
+const COMPRESSION_HEADER_BYTES: usize = 7;
 const FRL: u32 = 1 << 0;
 const FRL_FOUR_LANES: u32 = 1 << 8;
 const SCDC_SINK_VERSION: u8 = 0x01;
@@ -131,6 +150,13 @@ impl From<DdcError> for FrlError {
 /// `pause`: whether the PHY took it.
 pub type PhyRequests<'a> =
     dyn FnMut(FrlRequest, &mut dyn FnMut() -> bool, &mut dyn FnMut(u32)) -> bool + 'a;
+
+fn little_endian_word(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .rev()
+        .fold(0, |word, &byte| word << 8 | u32::from(byte))
+}
 
 enum TrainingStep {
     OutOfEqualisation,
@@ -275,6 +301,77 @@ impl<R: RegisterIo> DwHdmiQp<R> {
     pub fn enable_dvi(&self) {
         self.modify(HDCP2_LOGIC, HDCP2_BYPASS, HDCP2_BYPASS);
         self.modify(LINK, DVI, DVI);
+    }
+
+    /// Sends the AVI InfoFrame `frame` (header, checksum, payload) with every picture.
+    pub fn send_avi(&self, frame: &[u8]) {
+        let Some((&[_, version, length], body)) = frame.split_first_chunk::<3>() else {
+            return;
+        };
+        self.regs.write32(
+            AVI_PACKET,
+            u32::from(version) << 8 | u32::from(length) << 16,
+        );
+        for (index, word) in body.chunks(4).enumerate() {
+            self.regs
+                .write32(AVI_PACKET + 4 + index * 4, little_endian_word(word));
+        }
+        self.modify(PACKET_RATE, AVI_EVERY_SECOND_FIELD, 0);
+        self.modify(PACKETS_ENABLED, AVI_PACKETS, AVI_PACKETS);
+    }
+
+    /// Announces the picture `timing` compressed as `picture`, before the link starts.
+    pub fn announce_compression(&self, picture: &CompressedPicture, timing: &crate::edid::Timing) {
+        self.stop_announcing_compression();
+        let back_porch =
+            timing.horizontal_blank - timing.horizontal_sync_offset - timing.horizontal_sync_width;
+        let parameters = picture.dsc.pps();
+        let blanking = [
+            timing.horizontal_sync_offset,
+            timing.horizontal_sync_width,
+            back_porch,
+            picture.line_bytes(),
+        ];
+        let mut data = [0u8; COMPRESSION_PARTS * PART_WORDS * 4];
+        data[0] = NEW_SYNCHRONOUS_VIDEO_DATA;
+        data[COMPRESSION_HEADER_BYTES - 1] = COMPRESSION_DATA_BYTES;
+        let after_parameters = COMPRESSION_HEADER_BYTES + parameters.len();
+        data[COMPRESSION_HEADER_BYTES..after_parameters].copy_from_slice(&parameters);
+        for (value, bytes) in blanking
+            .iter()
+            .zip(data[after_parameters..].chunks_exact_mut(2))
+        {
+            bytes.copy_from_slice(&(*value as u16).to_le_bytes());
+        }
+        for (part, words) in data.chunks_exact(PART_WORDS * 4).enumerate() {
+            let place = match part {
+                0 => PART_FIRST,
+                part if part == COMPRESSION_PARTS - 1 => PART_LAST,
+                _ => 0,
+            };
+            let packet = COMPRESSION_PACKET + part * PART_STRIDE;
+            self.regs.write32(packet, (part as u32) << 16 | place << 8);
+            for (index, word) in words.chunks_exact(4).enumerate() {
+                self.regs
+                    .write32(packet + 4 + index * 4, little_endian_word(word));
+            }
+        }
+        self.modify(PACKETS_ENABLED, COMPRESSION_PACKETS, COMPRESSION_PACKETS);
+    }
+
+    /// Stops announcing a compressed picture.
+    pub fn stop_announcing_compression(&self) {
+        self.modify(PACKETS_ENABLED, COMPRESSION_PACKETS, 0);
+    }
+
+    /// Tells the sink to blank its picture until the link is trained again.
+    pub fn mute_picture(&self) {
+        self.regs.write32(PACKET_CONTROL, PICTURE_MUTED);
+        self.modify(
+            PACKETS_ENABLED,
+            GENERAL_CONTROL_PACKETS,
+            GENERAL_CONTROL_PACKETS,
+        );
     }
 
     /// Switches the link to FRL on `link`'s three or four lanes, video held back until training
@@ -576,6 +673,39 @@ mod tests {
         assert!(writes.contains(&(DDC_WRITE_DATA, 0x35)));
         assert!(writes.contains(&(PACKET_CONTROL, PACKETS_AFTER_TRAINING)));
         assert!(writes.contains(&(LINK, FRL | FRL_FOUR_LANES)));
+    }
+
+    #[test]
+    fn a_compressed_picture_is_announced_in_six_parts() {
+        use super::super::hdmi_dsc::compressed_picture;
+        use super::super::hdmi_sink::{HdmiSink, avi_infoframe, vic_timing};
+        let timing = vic_timing(199).unwrap();
+        let sink = HdmiSink {
+            dsc_1p2: true,
+            dsc_max_frl: 5,
+            dsc_max_slices: 7,
+            dsc_chunk_kilobytes: 11,
+            ..HdmiSink::default()
+        };
+        let picture = compressed_picture(&sink, &timing, &[4, 8]).unwrap();
+        let hdmi = DwHdmiQp::new(FakeRegs::default());
+        hdmi.announce_compression(&picture, &timing);
+        let pps = picture.dsc.pps();
+        let writes = hdmi.regs.writes();
+        assert!(writes.contains(&(0xd20, 0x8000)));
+        assert!(writes.contains(&(0xd24, 0x86)));
+        assert!(writes.contains(&(0xd28, 136 << 16 | u32::from(pps[0]) << 24)));
+        assert!(writes.contains(&(0xd40, 1 << 16)));
+        let tail = u32::from_le_bytes([pps[125], pps[126], pps[127], 0x28]);
+        assert!(writes.contains(&(0xdb8, tail)));
+        assert!(writes.contains(&(0xdbc, 0x5000_b002)));
+        assert!(writes.contains(&(0xdc0, 5 << 16 | 0x4000)));
+        assert!(writes.contains(&(0xdc4, 11_520 << 8 | 0x02)));
+        assert!(writes.contains(&(PACKETS_ENABLED, COMPRESSION_PACKETS)));
+        hdmi.send_avi(&avi_infoframe(199));
+        let writes = hdmi.regs.writes();
+        assert!(writes.contains(&(AVI_PACKET, 3 << 8 | 13 << 16)));
+        assert_eq!(writes.iter().filter(|(at, _)| *at == 0xbe8).count(), 1);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! A module's side of [`ConnectorPort`]: any [`LateOutput`] registered with the kernel as an
 //! output it lights when a screen is plugged in (#236).
 
-use super::abi::{self, ConnectorPort, FramePlace, Host, ProbeCalls};
+use super::abi::{self, ConnectorPort, FramePlace, Host, LinkPort, ProbeCalls};
 use crate::edid::Timing;
-use crate::gpu::late_output::{FrameMemory, LateEngine, LateOutput};
+use crate::gpu::late_output::{FrameMemory, LateEngine, LateOutput, LitLink};
 use alloc::boxed::Box;
 
 const SINK_ANSWER_MS: u64 = 100;
@@ -114,6 +114,40 @@ extern "C" fn dark(context: usize) {
     output(context).output.darken();
 }
 
+extern "C" fn keep_link(context: usize) -> bool {
+    let Output { host, output, .. } = output(context);
+    let limit = output.light_ms();
+    output.keep_link(&mut waiting(host, limit), &mut pausing(host))
+}
+
+extern "C" fn prefer_smaller(context: usize) -> bool {
+    output(context).output.prefer_smaller()
+}
+
+struct Link {
+    host: &'static Host,
+    link: Box<dyn LitLink>,
+}
+
+extern "C" fn keep(context: usize) -> bool {
+    // SAFETY: `context` is what `look_after` leaked; the hot-plug thread alone calls with it.
+    let Link { host, link } = unsafe { &mut *(context as *mut Link) };
+    let limit = link.keep_ms();
+    link.keep(&mut waiting(host, limit), &mut pausing(host))
+}
+
+/// Has the kernel look after `link`, of a screen the module lights itself; false once the
+/// machine has booted.
+pub fn look_after(host: &'static Host, calls: &ProbeCalls, link: Box<dyn LitLink>) -> bool {
+    let context = Box::into_raw(Box::new(Link { host, link })) as usize;
+    let registered = (calls.register_link)(calls.context, &LinkPort { context, keep });
+    if !registered {
+        // SAFETY: the kernel refused the port, so the link leaked above has no other user.
+        drop(unsafe { Box::from_raw(context as *mut Link) });
+    }
+    registered
+}
+
 /// Registers `output` with the kernel, its screen called `name`; false once the machine has
 /// booted.
 pub fn register(
@@ -143,6 +177,8 @@ pub fn register(
         flipped,
         release,
         dark,
+        keep_link,
+        prefer_smaller,
     };
     let registered = (calls.register_connector)(calls.context, &port);
     if !registered {

@@ -50,6 +50,18 @@ pub trait LateEngine: Send {
     fn flipped(&mut self) -> bool;
 }
 
+/// The link of a lit output to its screen, for one that asks to be looked after: an HDMI 2.1
+/// screen may want its link trained again at any time, and a screen that was unplugged forgets
+/// how it was driven (#237).
+pub trait LitLink: Send {
+    /// Looks after the link: whether it must be looked at again within a quarter of a second.
+    fn keep(&mut self, keep_waiting: &mut dyn FnMut() -> bool, pause: &mut dyn FnMut(u32)) -> bool;
+    /// How long [`Self::keep`] may take, in milliseconds.
+    fn keep_ms(&self) -> u64 {
+        LIGHT_MS
+    }
+}
+
 /// An output with a pipe of its own that can be lit and turned off while the machine runs.
 /// `keep_waiting` says whether to go on polling, `pause` waits the microseconds it is given.
 pub trait LateOutput: Send {
@@ -71,7 +83,20 @@ pub trait LateOutput: Send {
     ) -> Result<Box<dyn LateEngine>, &'static str>;
     /// Turns the pipe off, its engine gone.
     fn darken(&mut self);
-    /// How long [`Self::light`] may take, in milliseconds.
+    /// Looks after the lit output's link as [`LitLink::keep`] does.
+    fn keep_link(
+        &mut self,
+        _keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        false
+    }
+    /// Asks for a smaller mode, there being no memory for the preferred one's frames: whether
+    /// the next [`Self::preferred_timing`] may be smaller.
+    fn prefer_smaller(&mut self) -> bool {
+        false
+    }
+    /// How long [`Self::light`] and [`Self::keep_link`] may take, in milliseconds.
     fn light_ms(&self) -> u64 {
         LIGHT_MS
     }

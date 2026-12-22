@@ -12,6 +12,7 @@ use eggos_hal::PhysicalRange;
 
 const MAX_PENDING: usize = 16;
 const FOUR_GIGABYTES: u64 = 1 << 32;
+const FRAME_ALIGNMENT: u64 = 64 << 10;
 
 /// A display engine that shows a frame at a device address and says when it does.
 pub trait FlipEngine: Send {
@@ -214,6 +215,35 @@ pub fn own_buffer(
         window,
         cached: false,
     })
+}
+
+/// Two framebuffers of `bytes` each as [`own_buffer`] gives one, together in one piece of
+/// memory, so that a machine without room for both loses none of it.
+///
+/// # Errors
+/// Without the memory, or past 4 GiB for `below_4_gib` engines.
+pub fn own_buffers(
+    probe: &mut dyn Probe,
+    bytes: u64,
+    below_4_gib: bool,
+) -> Result<[Buffer; 2], ProbeError> {
+    let bytes = bytes.next_multiple_of(FRAME_ALIGNMENT);
+    own_buffer(probe, 2 * bytes, below_4_gib).map(|both| in_halves(both, bytes))
+}
+
+fn in_halves(both: Buffer, bytes: u64) -> [Buffer; 2] {
+    let second = Buffer {
+        address: both.address + bytes,
+        window: both.window + bytes as usize,
+        cached: both.cached,
+    };
+    [both, second]
+}
+
+/// Two framebuffers of `bytes` each as [`late_buffer`] gives one, in one piece of memory.
+pub fn late_buffers(bytes: u64, below_4_gib: bool) -> Option<[Buffer; 2]> {
+    let bytes = bytes.next_multiple_of(FRAME_ALIGNMENT);
+    late_buffer(2 * bytes, below_4_gib).map(|both| in_halves(both, bytes))
 }
 
 /// A framebuffer of `bytes` for a screen lit after boot (#231), when no write-combining window

@@ -26,7 +26,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use eggos_drivers::device_tree::{self, Tree};
 use eggos_drivers::edid::Timing;
 use eggos_drivers::gpio::qualcomm as tlmm;
@@ -66,13 +66,13 @@ use eggos_drivers::gpu::qualcomm_mmcc::{self, Mmcc};
 use eggos_drivers::gpu::qualcomm_qmp_dp::{self, QmpDpPhy};
 use eggos_drivers::gpu::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks};
 use eggos_drivers::gpu::rockchip_display::{
-    self, LateVop2Hdmi, PanelLink, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi,
+    self, LateVop2Hdmi, LinkWatch, PanelLink, Rk3568Hdmi, Rk3568Panel, Rk3588Hdmi, RockchipHdmi,
     RockchipPanel, Vop2Hdmi,
 };
 use eggos_drivers::gpu::rockchip_hdptx::HdptxPhy;
 use eggos_drivers::gpu::rockchip_panel::{self, PanelHardware};
 use eggos_drivers::gpu::rockchip_vop::{self, Output, Vop};
-use eggos_drivers::gpu::rockchip_vop2::{Chip, PortWindows, Vop2};
+use eggos_drivers::gpu::rockchip_vop2::{self, Chip, PortWindows, Vop2};
 use eggos_drivers::i2c::qup::QupI2c;
 use eggos_drivers::io::Mmio;
 use eggos_drivers::module::abi::{
@@ -146,7 +146,7 @@ struct Rk3568PanelScreen {
 
 enum Vop2Screen {
     Rk3568(Rk3568Hdmi<Mmio>, Timing),
-    Rk3588(Rk3588Hdmi<Mmio>, Timing),
+    Rk3588(Arc<Rk3588Hdmi<Mmio>>, Timing),
     Rk3568Panel(Rk3568PanelScreen),
 }
 
@@ -238,6 +238,7 @@ enum VopScreen {
 const PANEL_MS: u64 = 2000;
 
 static PANEL_TAKEN: AtomicBool = AtomicBool::new(false);
+static WIDEST_LINE: AtomicU32 = AtomicU32::new(rockchip_vop2::WIDEST_SPLIT);
 
 fn panel_hardware_light(screen: &PanelScreen, vop: &Vop<Mmio>, address: u64) -> bool {
     let Ok(tree) = fdt::Fdt::new(screen.tree) else {
@@ -773,6 +774,7 @@ fn rk3588_hdmi(
         vop_grf: mapped_node(calls, blob, rockchip_display::RK3588_VOP_GRF_COMPATIBLE)?,
         output,
         port,
+        watch: LinkWatch::default(),
     })
 }
 
@@ -804,8 +806,9 @@ fn vop2_screen(
     if chip == Chip::Rk3588 {
         return (0..2).find_map(|output| {
             let hdmi = rk3588_hdmi(calls, tree, (output, vop.home_port()))?;
-            let timing = hdmi.preferred_timing(&mut waiting(SINK_ANSWER_MS))?;
-            Some(Vop2Screen::Rk3588(hdmi, timing))
+            let widest = vop.widest_line().min(WIDEST_LINE.load(Ordering::Acquire));
+            let timing = hdmi.preferred_timing(widest, &mut waiting(SINK_ANSWER_MS))?;
+            Some(Vop2Screen::Rk3588(Arc::new(hdmi), timing))
         });
     }
     let hdmi = rk3568_hdmi(calls, tree, vop.home_port())?;
@@ -1651,12 +1654,7 @@ fn late_vop2_outputs(
         let Some(hdmi) = hdmi else {
             continue;
         };
-        let late = LateVop2Hdmi {
-            hdmi,
-            vop: regs.clone(),
-            chip,
-            windows,
-        };
+        let late = LateVop2Hdmi::new(hdmi, regs.clone(), chip, windows);
         late.prepare();
         registered |= register_late(calls, HDMI_SCREENS[output], Box::new(late));
     }
@@ -1737,6 +1735,13 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
         Engine::Vop2 { vop, .. } => Some((vop.output_port(), vop.port_windows())),
         _ => None,
     };
+    let link = match &engine {
+        Engine::Vop2 {
+            screen: Some(Vop2Screen::Rk3588(hdmi, _)),
+            ..
+        } => Some(hdmi.clone()),
+        _ => None,
+    };
     let (screen_name, built_in) = screen_label(&engine, device.identifier());
     let leaked: &'static mut Engine = Box::leak(Box::new(engine));
     let port = FlipPort {
@@ -1759,8 +1764,15 @@ extern "C" fn probe(host: &'static Host, calls: &ProbeCalls, device: &Device) ->
     if own_buffers && outcome.status != Outcome::BOUND {
         HDMI_TAKEN.store(false, Ordering::Release);
         PANEL_TAKEN.store(false, Ordering::Release);
+        if link.is_some() && width > rockchip_vop2::WIDEST_PORT {
+            WIDEST_LINE.store(rockchip_vop2::WIDEST_PORT, Ordering::Release);
+            return probe(host, calls, device);
+        }
     }
     if outcome.status == Outcome::BOUND {
+        if let Some(link) = link {
+            connector::look_after(host, calls, Box::new(link));
+        }
         register_late_outputs(calls, device, shown, true);
     }
     outcome

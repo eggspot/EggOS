@@ -78,6 +78,15 @@ each port and HDMI PHY takes, and how the A64 clocks HDMI from its second video 
 from Linux's `rockchip_drm_vop2.c`, `rockchip_vop2_reg.c`, `clk-rk3568.c`, `clk-rk3588.c`,
 `sun8i_hdmi_phy.c`, `sun8i_hdmi_phy_clk.c` and `ccu-sun50i-a64.c`; no code was copied.
 
+8K, compression and HDMI 2.1 link upkeep on the RK3588 (#237; `rockchip_vop2_dsc.rs`, `hdmi_dsc.rs`,
+the split lines of `rockchip_vop2.rs`, the compression packet of `dw_hdmi_qp.rs`, the link watch of
+`rockchip_display.rs`): how two video ports are joined for one wide line, the registers of the
+display stream compressor, the pre-scan and delay values and the packet registers were learned from
+Rockchip's kernel, branch `develop-6.1` (`rockchip_drm_vop2.c`, `rockchip_vop2_reg.c`,
+`rockchip_vop_reg.h`, `dw_hdmi-rockchip.c`, `dw-hdmi-qp.c`, `dw-hdmi-qp.h`; GPL-2.0). The rate
+control values follow VESA DSC 1.2, the formats CTA-861 and the link training HDMI 2.1. No code was
+copied.
+
 ## Rockchip VOP
 
 Copyright (c) 2020-2021 Ruslan Bukin <br@bsdpad.com>

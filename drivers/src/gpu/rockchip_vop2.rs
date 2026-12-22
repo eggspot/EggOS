@@ -8,10 +8,14 @@
 //! pixel clock (#223); above 600 MHz the port's clock is itself a quarter of the pixel clock
 //! and nothing further divides it (#233). Every port has windows and overlay layers of its own,
 //! so a second instance on another port shows a second screen without touching the first's
-//! (#236): ports 0 and 1 a window and a cursor window each, port 2 a cluster window. Places and fields are from the RK3568 and RK3588 TRMs' VOP2 chapters,
-//! read alongside Linux's `drivers/gpu/drm/rockchip/rockchip_drm_vop2.c`, `rockchip_drm_vop2.h` and
+//! (#236): ports 0 and 1 a window and a cursor window each, port 2 a cluster window. A line wider
+//! than one window reads takes ports 0 and 1 of the RK3588 together (#237): port 0 scans it out
+//! at its full width, a window on each port reading half of it. Places and fields are from the
+//! RK3568 and RK3588 TRMs' VOP2 chapters, read alongside Linux's `drivers/gpu/drm/rockchip/rockchip_drm_vop2.c`, `rockchip_drm_vop2.h` and
 //! `rockchip_vop2_reg.c`.
 
+use super::dsc::Dsc;
+use super::rockchip_vop2_dsc as compressor;
 use crate::io::RegisterIo;
 
 /// The device tree `compatible` strings of the VOP2s this driver knows.
@@ -45,6 +49,21 @@ const RK3588_IMMEDIATE_POLARITY: u32 = 1 << 28;
 const RK3588_PORT_CLOCK_CONTROL: usize = 0x0c;
 const RK3588_CORE_CLOCK_QUARTER: u32 = 2;
 const RK3588_CLOCKS_UNDIVIDED: u32 = 0;
+const RK3588_HDMI_CLOCK_HALVED: u32 = 1;
+const POWERED_DOWN: usize = 0x0034;
+const POWER_STATUS: usize = 0x0060;
+const POWER_STATUS_SHIFT: u32 = 8;
+const POWER_COMPRESSOR: u32 = 5;
+const POWER_ESMART: u32 = 7;
+const POWER_POLLS: u32 = 10_000;
+const SPLIT_LINE: usize = 0x0058;
+const SPLIT_LINE_ON: u32 = 1 << 16;
+const RIGHT_HALF_PORT: usize = 1;
+
+/// The widest line one window and one video port read, in pixels.
+pub const WIDEST_PORT: u32 = 4096;
+/// The widest line two of the RK3588's video ports scan out together, in pixels.
+pub const WIDEST_SPLIT: u32 = 7680;
 
 /// The fastest display clock an RK3588 video port takes, in kHz: a faster picture runs it at a
 /// quarter of its pixel clock, four pixels a clock.
@@ -66,8 +85,15 @@ const PORT_STRIDE: usize = 0x0100;
 const PORT_DISPLAY_CONTROL: usize = 0x00;
 const PORT_STANDBY: u32 = 1 << 31;
 const PORT_OUT_MODE_MASK: u32 = 0xf;
+const PORT_BACKGROUND: usize = 0x2c;
+const PORT_BACKGROUND_BLACK: u32 = 1 << 31;
+const PORT_PRE_SCAN: usize = 0x30;
+const PRE_SCAN_LEAST_SYNC: u32 = 8;
 const PORT_POST_HACTIVE: usize = 0x34;
 const PORT_POST_VACTIVE: usize = 0x38;
+const PORT_POST_SCALE: usize = 0x3c;
+const POST_SCALE_ONE: u32 = 0x1000 << 16 | 0x1000;
+const PORT_POST_SCALE_CONTROL: usize = 0x40;
 const PORT_HTOTAL_HSYNC_END: usize = 0x48;
 const PORT_HACTIVE_START_END: usize = 0x4c;
 const PORT_VTOTAL_VSYNC_END: usize = 0x50;
@@ -82,6 +108,11 @@ const PORT_FIELDS: u32 = 0xffff_0000;
 const MOST_WINDOWS: usize = 8;
 const PORTS_WITH_WINDOWS: usize = 3;
 const MIXER_STRIDE: usize = 0x10;
+const BACKGROUND_MIX: usize = 0x06e0;
+const BACKGROUND_DELAY_SHIFT: u32 = 24;
+const CLUSTER_DELAYS: usize = 0x06f0;
+const ESMART_DELAYS: usize = 0x06f8;
+const FIRST_CLUSTER: usize = 4;
 const MIX0_SOURCE_COLOR: usize = 0x0650;
 const MIX0_DESTINATION_COLOR: usize = 0x0654;
 const MIX0_SOURCE_ALPHA: usize = 0x0658;
@@ -118,6 +149,31 @@ impl Chip {
         match self {
             Self::Rk3566 | Self::Rk3568 => &RK3568_WINDOWS,
             Self::Rk3588 => &RK3588_WINDOWS,
+        }
+    }
+
+    fn mixers(self) -> u32 {
+        match self {
+            Self::Rk3566 | Self::Rk3568 => 5,
+            Self::Rk3588 => 7,
+        }
+    }
+
+    fn background_delay(self, port: usize) -> u32 {
+        match (self, port) {
+            (Self::Rk3566 | Self::Rk3568, 0) => 42,
+            (Self::Rk3566 | Self::Rk3568, _) => 40,
+            (Self::Rk3588, 0 | 1) => 54,
+            (Self::Rk3588, _) => 52,
+        }
+    }
+
+    fn window_delay(self, cluster: bool) -> u32 {
+        match (self, cluster) {
+            (Self::Rk3566 | Self::Rk3568, true) => 0,
+            (Self::Rk3566 | Self::Rk3568, false) => 20,
+            (Self::Rk3588, true) => 4 << 8 | 4,
+            (Self::Rk3588, false) => 23,
         }
     }
 }
@@ -220,6 +276,15 @@ impl PortWindows {
         self.0[port].0 = window;
     }
 
+    fn with_split_line(&self) -> Self {
+        let (third, _) = self.0[2];
+        let left = [0, 2, 4]
+            .into_iter()
+            .find(|&left| third != left && third != left + 1)
+            .unwrap_or(0);
+        Self([(left, None), (left + 1, None), (third, None)])
+    }
+
     fn first_layer(&self, port: usize) -> usize {
         self.0
             .iter()
@@ -245,6 +310,7 @@ pub struct Vop2<R: RegisterIo> {
     home_port: usize,
     windows: PortWindows,
     cursor: bool,
+    right_half: Option<(usize, u32)>,
 }
 
 impl<R: RegisterIo> Vop2<R> {
@@ -265,6 +331,7 @@ impl<R: RegisterIo> Vop2<R> {
             home_port: port,
             windows,
             cursor: false,
+            right_half: None,
         }
     }
 
@@ -283,16 +350,101 @@ impl<R: RegisterIo> Vop2<R> {
         self.port
     }
 
+    /// The widest line this instance lights: two ports' together when it has the RK3588's first
+    /// and nothing shows on the second.
+    pub fn widest_line(&self) -> u32 {
+        let free = self.line_split() || !self.shows_window(RIGHT_HALF_PORT);
+        match self.chip == Chip::Rk3588 && self.home_port == 0 && free {
+            true => WIDEST_SPLIT,
+            false => WIDEST_PORT,
+        }
+    }
+
+    fn shows_window(&self, port: usize) -> bool {
+        let ports = self.regs.read32(OVERLAY_PORT_SELECT);
+        self.chip.windows().iter().any(|window| {
+            (ports >> window.port_shift & 0x3) as usize == port
+                && self.regs.read32(window.control()) & WINDOW_ENABLED != 0
+        })
+    }
+
+    fn line_split(&self) -> bool {
+        self.chip == Chip::Rk3588 && self.regs.read32(SPLIT_LINE) & SPLIT_LINE_ON != 0
+    }
+
+    fn split_line(&self, on: bool) {
+        let others = self.regs.read32(SPLIT_LINE) & !SPLIT_LINE_ON;
+        let split = if on { SPLIT_LINE_ON } else { 0 };
+        self.regs.write32(SPLIT_LINE, others | split);
+    }
+
+    fn arrangement(&self) -> PortWindows {
+        match self.line_split() {
+            true => self.windows.with_split_line(),
+            false => self.windows,
+        }
+    }
+
+    fn powered(&self, part: u32) -> bool {
+        self.regs.read32(POWER_STATUS) >> (POWER_STATUS_SHIFT + part) & 1 != 0
+    }
+
+    fn power_up(&self, part: u32) {
+        if self.powered(part) {
+            return;
+        }
+        let down = self.regs.read32(POWERED_DOWN);
+        self.regs.write32(POWERED_DOWN, down & !(1 << part));
+        let _ = (0..POWER_POLLS).any(|_| self.powered(part));
+    }
+
+    fn power_window(&self, window: usize) {
+        if self.chip != Chip::Rk3588 {
+            return;
+        }
+        match window.checked_sub(FIRST_CLUSTER) {
+            Some(cluster) => {
+                self.power_up(0);
+                self.power_up(cluster as u32);
+            }
+            None if window > 0 => self.power_up(POWER_ESMART),
+            None => {}
+        }
+    }
+
+    fn stop_compressor(&self) {
+        if self.powered(POWER_COMPRESSOR) {
+            compressor::stop(&self.regs);
+            let down = self.regs.read32(POWERED_DOWN);
+            self.regs
+                .write32(POWERED_DOWN, down | 1 << POWER_COMPRESSOR);
+        }
+    }
+
     /// Stops the port: its window off and the port in standby from the next frame.
     pub fn stop(&self) {
-        let window = self.chip.windows()[self.window];
-        self.regs.write32(window.control(), 0);
+        let split = self.home_port == 0 && self.line_split();
+        let window = match split {
+            true => self.windows.with_split_line().0[0].0,
+            false => self.window,
+        };
+        self.regs.write32(self.chip.windows()[window].control(), 0);
+        if split {
+            self.regs
+                .write32(self.chip.windows()[window + 1].control(), 0);
+        }
+        if self.chip == Chip::Rk3588 && self.home_port == 0 {
+            self.stop_compressor();
+        }
         let control = self.regs.read32(self.port_register(PORT_DISPLAY_CONTROL));
         self.regs.write32(
             self.port_register(PORT_DISPLAY_CONTROL),
             control | PORT_STANDBY,
         );
-        self.config_done();
+        self.config_done_with(split);
+        if split {
+            self.split_line(false);
+        }
     }
 
     fn port_register(&self, register: usize) -> usize {
@@ -326,9 +478,13 @@ impl<R: RegisterIo> Vop2<R> {
     }
 
     fn config_done(&self) {
-        let port = 1 << self.port;
+        self.config_done_with(self.right_half.is_some());
+    }
+
+    fn config_done_with(&self, split: bool) {
+        let ports = 1 << self.port | u32::from(split) << RIGHT_HALF_PORT;
         self.regs
-            .write32(CONFIG_DONE, port << 16 | port | CONFIG_DONE_GLOBAL);
+            .write32(CONFIG_DONE, ports << 16 | ports | CONFIG_DONE_GLOBAL);
     }
 
     /// Shows the frame at `address` (below 4 GiB) from the port's next frame start.
@@ -337,6 +493,10 @@ impl<R: RegisterIo> Vop2<R> {
         self.regs.write32(clear, FRAME_START << 16 | FRAME_START);
         let window = self.chip.windows()[self.window];
         self.regs.write32(window.address(), address as u32);
+        if let Some((right, offset)) = self.right_half {
+            let window = self.chip.windows()[right];
+            self.regs.write32(window.address(), address as u32 + offset);
+        }
         self.config_done();
     }
 
@@ -350,23 +510,27 @@ impl<R: RegisterIo> Vop2<R> {
     /// the frame at `address` (below 4 GiB), rows `stride` bytes apart; the display clock is
     /// the caller's to set.
     pub fn set_mode(&mut self, timing: &crate::edid::Timing, address: u64, stride: u32) {
-        self.set_mode_on(timing, (address, stride), Vop2Output::Hdmi(0));
+        self.set_mode_on(timing, (address, stride), Vop2Output::Hdmi(0), None);
     }
 
     /// Lights port 0 like [`Self::set_mode`] on the RK3568's first MIPI DSI output instead of
     /// HDMI.
     pub fn set_dsi_mode(&mut self, timing: &crate::edid::Timing, address: u64, stride: u32) {
-        self.set_mode_on(timing, (address, stride), Vop2Output::Mipi0);
+        self.set_mode_on(timing, (address, stride), Vop2Output::Mipi0, None);
     }
 
-    /// Lights port 0 like [`Self::set_mode`] on the RK3588's HDMI output `hdmi` (0 or 1).
+    /// Lights the port like [`Self::set_mode`] on the RK3588's HDMI output `hdmi` (0 or 1), a
+    /// line wider than [`WIDEST_PORT`] over ports 0 and 1 together ([`Self::widest_line`]), and
+    /// compressed as `dsc` says, which only output 0 is above 600 MHz.
     pub fn set_hdmi_mode(
         &mut self,
         timing: &crate::edid::Timing,
         (address, stride): (u64, u32),
         hdmi: usize,
+        dsc: Option<&Dsc>,
     ) {
-        self.set_mode_on(timing, (address, stride), Vop2Output::Hdmi(hdmi.min(1)));
+        let output = Vop2Output::Hdmi(hdmi.min(1));
+        self.set_mode_on(timing, (address, stride), output, dsc);
     }
 
     fn set_mode_on(
@@ -374,47 +538,66 @@ impl<R: RegisterIo> Vop2<R> {
         timing: &crate::edid::Timing,
         (address, stride): (u64, u32),
         output: Vop2Output,
+        dsc: Option<&Dsc>,
     ) {
         let mipi = output == Vop2Output::Mipi0;
         self.port = self.home_port;
-        self.window = self.windows.0[self.port].0;
+        let split = timing.width > WIDEST_PORT && self.widest_line() > WIDEST_PORT;
+        if self.chip == Chip::Rk3588 && self.port == 0 {
+            self.split_line(split);
+            if dsc.is_none() {
+                self.stop_compressor();
+            }
+        }
+        let windows = match split {
+            true => self.windows.with_split_line(),
+            false => self.arrangement(),
+        };
+        self.window = windows.0[self.port].0;
+        let shown_width = timing.width >> u32::from(split);
+        self.right_half = split.then_some((self.window + 1, shown_width * BYTES_PER_PIXEL));
         let pair = |high: u32, low: u32| (high & HALF_MASK) << 16 | low & HALF_MASK;
+        let along_line = |high: u32, low: u32| high << 16 | low;
         let h_start = timing.horizontal_blank - timing.horizontal_sync_offset;
         let v_start = timing.vertical_blank - timing.vertical_sync_offset;
         let h_total = timing.width + timing.horizontal_blank;
         let v_total = timing.height + timing.vertical_blank;
-        let horizontal = pair(h_start, h_start + timing.width);
+        let horizontal = along_line(h_start, h_start + timing.width);
         let vertical = pair(v_start, v_start + timing.height);
         self.regs.write32(
             self.port_register(PORT_HTOTAL_HSYNC_END),
-            pair(h_total, timing.horizontal_sync_width),
+            along_line(h_total, timing.horizontal_sync_width),
         );
         self.regs
             .write32(self.port_register(PORT_HACTIVE_START_END), horizontal);
-        self.regs
-            .write32(self.port_register(PORT_POST_HACTIVE), horizontal);
         self.regs.write32(
             self.port_register(PORT_VTOTAL_VSYNC_END),
             pair(v_total, timing.vertical_sync_width),
         );
         self.regs
             .write32(self.port_register(PORT_VACTIVE_START_END), vertical);
-        self.regs
-            .write32(self.port_register(PORT_POST_VACTIVE), vertical);
-        let window = self.chip.windows()[self.window];
-        let size = pair(timing.height - 1, timing.width - 1);
-        self.regs.write32(window.address(), address as u32);
-        self.regs
-            .write32(window.virtual_width(), stride / BYTES_PER_PIXEL);
-        self.regs.write32(window.active_size(), size);
-        self.regs.write32(window.display_size(), size);
-        self.regs.write32(window.display_start(), 0);
-        self.regs.write32(window.control(), WINDOW_ENABLED);
-        if window.cluster {
-            self.regs
-                .write32(window.base + CLUSTER_CONTROL, CLUSTER_ENABLED);
+        match self.chip {
+            Chip::Rk3588 => self
+                .regs
+                .write32(self.port_register(PORT_BACKGROUND), PORT_BACKGROUND_BLACK),
+            Chip::Rk3566 | Chip::Rk3568 => {
+                for (register, value) in [
+                    (PORT_POST_HACTIVE, horizontal),
+                    (PORT_POST_VACTIVE, vertical),
+                    (PORT_POST_SCALE, POST_SCALE_ONE),
+                    (PORT_POST_SCALE_CONTROL, 0),
+                ] {
+                    self.regs.write32(self.port_register(register), value);
+                }
+            }
         }
-        self.route_layers();
+        let size = pair(timing.height - 1, shown_width - 1);
+        self.show_frame(self.window, (address as u32, stride), size);
+        if let Some((right, offset)) = self.right_half {
+            self.show_frame(right, (address as u32 + offset, stride), size);
+        }
+        self.route_layers(&windows);
+        self.set_delays(&windows, timing);
         if self.chip != Chip::Rk3588 {
             let (enable, mux_shift, polarity_shift) = match mipi {
                 true => (
@@ -442,17 +625,94 @@ impl<R: RegisterIo> Vop2<R> {
             );
         }
         if let (Chip::Rk3588, Vop2Output::Hdmi(hdmi)) = (self.chip, output) {
-            self.route_rk3588_hdmi(hdmi, timing.clock_khz > RK3588_FASTEST_DCLK_KHZ);
+            self.route_rk3588_hdmi(
+                hdmi,
+                timing.clock_khz > RK3588_FASTEST_DCLK_KHZ,
+                dsc.is_some(),
+            );
+        }
+        if let Some(dsc) = dsc {
+            self.power_up(POWER_COMPRESSOR);
+            compressor::configure(&self.regs, self.port, timing, dsc);
         }
         let control = self.regs.read32(self.port_register(PORT_DISPLAY_CONTROL))
             & !(PORT_STANDBY | PORT_OUT_MODE_MASK);
         self.regs
             .write32(self.port_register(PORT_DISPLAY_CONTROL), control);
-        self.cursor = self.chip != Chip::Rk3566 && self.cursor_window().is_some();
+        self.cursor = !split && self.chip != Chip::Rk3566 && self.cursor_window().is_some();
         self.config_done();
+        if dsc.is_some() {
+            compressor::start(&self.regs);
+        }
     }
 
-    fn route_layers(&self) {
+    fn show_frame(&self, index: usize, (address, stride): (u32, u32), size: u32) {
+        self.power_window(index);
+        let window = self.chip.windows()[index];
+        self.regs.write32(window.address(), address);
+        self.regs
+            .write32(window.virtual_width(), stride / BYTES_PER_PIXEL);
+        self.regs.write32(window.active_size(), size);
+        self.regs.write32(window.display_size(), size);
+        self.regs.write32(window.display_start(), 0);
+        self.regs.write32(window.control(), WINDOW_ENABLED);
+        if window.cluster {
+            self.regs
+                .write32(window.base + CLUSTER_CONTROL, CLUSTER_ENABLED);
+        }
+    }
+
+    fn set_delays(&self, arrangement: &PortWindows, timing: &crate::edid::Timing) {
+        let split = self.right_half.is_some();
+        let clocks = match split {
+            true => timing.width.div_ceil(4),
+            false => timing.width.div_ceil(2),
+        };
+        let sync = timing.horizontal_sync_width.max(PRE_SCAN_LEAST_SYNC);
+        let mut layers = 0;
+        for (port, &(frame, cursor)) in arrangement.0.iter().enumerate() {
+            for index in [Some(frame), cursor].into_iter().flatten() {
+                self.set_window_delay(index);
+                layers += 1;
+            }
+            let bypassed = 2 * self.chip.mixers().saturating_sub(layers - 1);
+            let delay = self.chip.background_delay(port) - bypassed;
+            let mix = BACKGROUND_MIX + 4 * port;
+            let mixed = self.regs.read32(mix);
+            let before = mixed >> BACKGROUND_DELAY_SHIFT;
+            let pre_scan = PORTS + port * PORT_STRIDE + PORT_PRE_SCAN;
+            if port == self.port || split && port == RIGHT_HALF_PORT {
+                self.regs
+                    .write32(pre_scan, (delay + clocks - 1) << 16 | sync);
+            } else if before != 0 && before != delay {
+                let moved = delay.wrapping_sub(before) << 16;
+                let current = self.regs.read32(pre_scan);
+                self.regs.write32(pre_scan, current.wrapping_add(moved));
+            } else {
+                continue;
+            }
+            let kept = mixed & ((1 << BACKGROUND_DELAY_SHIFT) - 1);
+            self.regs
+                .write32(mix, kept | delay << BACKGROUND_DELAY_SHIFT);
+        }
+    }
+
+    fn set_window_delay(&self, index: usize) {
+        let cluster = index.checked_sub(FIRST_CLUSTER);
+        let (register, shift, mask) = match cluster {
+            Some(cluster) => (
+                CLUSTER_DELAYS + 4 * (cluster / 2),
+                16 * (cluster % 2) as u32,
+                0xffff,
+            ),
+            None => (ESMART_DELAYS, 8 * index as u32, 0xff),
+        };
+        let others = self.regs.read32(register) & !(mask << shift);
+        let delay = self.chip.window_delay(cluster.is_some());
+        self.regs.write32(register, others | delay << shift);
+    }
+
+    fn route_layers(&self, arrangement: &PortWindows) {
         let windows = self.chip.windows();
         let control = self.regs.read32(OVERLAY_CONTROL);
         self.regs
@@ -460,7 +720,7 @@ impl<R: RegisterIo> Vop2<R> {
         let mut ports = self.regs.read32(OVERLAY_PORT_SELECT) & PORT_FIELDS;
         let mut order = [0usize; MOST_WINDOWS];
         let mut placed = 0;
-        for (port, &(frame, cursor)) in self.windows.0.iter().enumerate() {
+        for (port, &(frame, cursor)) in arrangement.0.iter().enumerate() {
             for index in [Some(frame), cursor].into_iter().flatten() {
                 let shift = windows[index].port_shift;
                 ports = ports & !(0x3 << shift) | (port as u32) << shift;
@@ -501,6 +761,7 @@ impl<R: RegisterIo> Vop2<R> {
             return false;
         };
         let extent = (size - 1) << 16 | (size - 1);
+        self.power_window(self.windows.0[self.port].1.unwrap_or(0));
         self.regs.write32(window.address(), address as u32);
         self.regs.write32(window.virtual_width(), size);
         self.regs.write32(window.active_size(), extent);
@@ -569,10 +830,11 @@ impl<R: RegisterIo> Vop2<R> {
         }
     }
 
-    fn route_rk3588_hdmi(&self, hdmi: usize, quartered: bool) {
-        let (core, interface) = match quartered {
-            true => (RK3588_CLOCKS_UNDIVIDED, RK3588_CLOCKS_UNDIVIDED),
-            false => (RK3588_CORE_CLOCK_QUARTER, RK3588_HDMI_DIVIDERS),
+    fn route_rk3588_hdmi(&self, hdmi: usize, quartered: bool, compressed: bool) {
+        let (core, interface) = match (quartered, compressed) {
+            (true, true) => (RK3588_CLOCKS_UNDIVIDED, RK3588_HDMI_CLOCK_HALVED),
+            (true, false) => (RK3588_CLOCKS_UNDIVIDED, RK3588_CLOCKS_UNDIVIDED),
+            (false, _) => (RK3588_CORE_CLOCK_QUARTER, RK3588_HDMI_DIVIDERS),
         };
         self.regs
             .write32(self.port_register(RK3588_PORT_CLOCK_CONTROL), core);
@@ -681,10 +943,12 @@ mod tests {
             vertical_sync_positive: true,
         };
         let mut second = Vop2::on_port(FakeRegs::default(), Chip::Rk3588, 1, PortWindows::HOME);
-        second.set_hdmi_mode(&timing, (0x3e00_0000, 5120), 1);
+        second.set_hdmi_mode(&timing, (0x3e00_0000, 5120), 1, None);
         let writes = second.regs.writes();
         assert!(writes.contains(&(0x1c14, 0x3e00_0000)));
         assert!(writes.contains(&(DISPLAY_INTERFACES, RK3588_HDMI1 | 1 << 18)));
+        assert!(writes.contains(&(PORTS + PORT_STRIDE + PORT_PRE_SCAN, (46 + 639) << 16 | 40)));
+        assert!(writes.contains(&(BACKGROUND_MIX + 4, 46 << 24)));
         assert!(!writes.iter().any(|&(at, _)| (0x1800..0x1c00).contains(&at)));
         assert!(
             !writes
@@ -698,6 +962,46 @@ mod tests {
         second.stop();
         let writes = second.regs.writes();
         assert!(writes.contains(&(PORTS + PORT_STRIDE, PORT_STANDBY)));
+    }
+
+    #[test]
+    fn an_8k_line_is_read_in_halves_by_the_first_two_ports_together() {
+        let timing = super::super::hdmi_sink::vic_timing(196).unwrap();
+        let mut vop = Vop2::new(FakeRegs::default(), Chip::Rk3588);
+        assert_eq!(vop.widest_line(), WIDEST_SPLIT);
+        vop.set_hdmi_mode(&timing, (0x4000_0000, 30_720), 0, None);
+        assert!(!vop.has_cursor());
+        let writes = vop.regs.writes();
+        assert!(writes.contains(&(SPLIT_LINE, SPLIT_LINE_ON)));
+        assert!(writes.contains(&(PORTS + PORT_HTOTAL_HSYNC_END, 9000 << 16 | 176)));
+        assert!(writes.contains(&(PORTS + PORT_HACTIVE_START_END, 768 << 16 | 8448)));
+        assert!(writes.contains(&(0x1814, 0x4000_0000)));
+        assert!(writes.contains(&(0x1a14, 0x4000_3c00)));
+        assert!(writes.contains(&(0x1a20, 4319 << 16 | 3839)));
+        let ports = 1 << 4 | 2 << 8 | 8 << 12 | 2 << 16 | 1 << 26;
+        assert!(writes.contains(&(OVERLAY_PORT_SELECT, ports)));
+        assert!(writes.contains(&(PORTS + PORT_PRE_SCAN, (40 + 1919) << 16 | 176)));
+        assert!(writes.contains(&(PORTS + 0x130, (42 + 1919) << 16 | 176)));
+        assert!(writes.contains(&(CONFIG_DONE, 3 << 16 | 3 | CONFIG_DONE_GLOBAL)));
+        vop.flip(0x5000_0000);
+        let writes = vop.regs.writes();
+        assert!(writes.contains(&(0x1a14, 0x5000_3c00)));
+        let second = Vop2::on_port(FakeRegs::default(), Chip::Rk3588, 2, PortWindows::HOME);
+        assert_eq!(second.widest_line(), WIDEST_PORT);
+    }
+
+    #[test]
+    fn a_split_line_never_takes_the_window_of_the_third_port() {
+        let mut windows = PortWindows::HOME;
+        assert_eq!(
+            windows.with_split_line().0,
+            [(0, None), (1, None), (4, None)]
+        );
+        windows.give(1, 2);
+        assert_eq!(
+            windows.with_split_line().0,
+            [(2, None), (3, None), (1, None)]
+        );
     }
 
     #[test]

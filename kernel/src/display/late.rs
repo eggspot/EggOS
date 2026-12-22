@@ -3,13 +3,14 @@
 //! two framebuffers of the kernel's own, and a scanout a second driver lit at boot, added to the
 //! desktop with the first poll.
 
-use super::flipping::{Buffer, FlipEngine, flipping_scanout, late_buffer};
-use super::hot_plug::Connector;
+use super::flipping::{Buffer, FlipEngine, flipping_scanout, late_buffers};
+use super::hot_plug::{Connector, LinkKeeper};
 use super::{Scanout, ScreenKind};
 use crate::devices::Deadline;
 use alloc::boxed::Box;
 use alloc::string::String;
-use eggos_drivers::gpu::late_output::{FrameMemory, LateEngine, LateOutput};
+use eggos_drivers::edid::Timing;
+use eggos_drivers::gpu::late_output::{FrameMemory, LateEngine, LateOutput, LitLink};
 
 const SINK_ANSWER_MS: u64 = 100;
 const BYTES_PER_PIXEL: u32 = 4;
@@ -69,13 +70,53 @@ impl LateConnector {
         {
             return Some(buffers);
         }
-        let below_4_gib = self.output.below_4_gib();
-        let buffers = [
-            late_buffer(bytes, below_4_gib)?,
-            late_buffer(bytes, below_4_gib)?,
-        ];
+        let buffers = late_buffers(bytes, self.output.below_4_gib())?;
         self.buffers = Some((bytes, buffers));
         Some(buffers)
+    }
+
+    fn mode_with_room(&mut self) -> Option<(Timing, u32, [Buffer; 2])> {
+        let template = self.template;
+        let mut pause = |microseconds| pause_on(&template, microseconds);
+        loop {
+            let mut deadline = template.again_after(SINK_ANSWER_MS);
+            let timing = self
+                .output
+                .preferred_timing(&mut || deadline.keep_waiting(), &mut pause)?;
+            let stride = (timing.width * BYTES_PER_PIXEL)
+                .next_multiple_of(self.output.stride_alignment().max(BYTES_PER_PIXEL));
+            let bytes = u64::from(stride) * u64::from(timing.height);
+            if let Some(buffers) = self.frame_buffers(bytes) {
+                return Some((timing, stride, buffers));
+            }
+            if !self.output.prefer_smaller() {
+                return None;
+            }
+        }
+    }
+}
+
+/// The link of a screen lit at boot, its waits on the clock of the driver's probe.
+pub struct BootLink {
+    link: Box<dyn LitLink>,
+    template: Deadline,
+}
+
+impl BootLink {
+    /// Looks after `link`, its waits running on `template`'s clock.
+    pub fn new(link: Box<dyn LitLink>, template: Deadline) -> Self {
+        Self { link, template }
+    }
+}
+
+impl LinkKeeper for BootLink {
+    fn keep(&mut self) -> bool {
+        let template = self.template;
+        let mut deadline = template.again_after(self.link.keep_ms());
+        self.link
+            .keep(&mut || deadline.keep_waiting(), &mut |microseconds| {
+                pause_on(&template, microseconds)
+            })
     }
 }
 
@@ -102,13 +143,7 @@ impl Connector for LateConnector {
     fn light(&mut self) -> Option<Box<dyn Scanout>> {
         let template = self.template;
         let mut pause = |microseconds| pause_on(&template, microseconds);
-        let mut deadline = template.again_after(SINK_ANSWER_MS);
-        let timing = self
-            .output
-            .preferred_timing(&mut || deadline.keep_waiting(), &mut pause)?;
-        let stride = (timing.width * BYTES_PER_PIXEL)
-            .next_multiple_of(self.output.stride_alignment().max(BYTES_PER_PIXEL));
-        let buffers = self.frame_buffers(u64::from(stride) * u64::from(timing.height))?;
+        let (timing, stride, buffers) = self.mode_with_room()?;
         let mut deadline = template.again_after(self.output.light_ms());
         let engine = self
             .output
@@ -130,6 +165,15 @@ impl Connector for LateConnector {
     fn dark(&mut self, scanout: Box<dyn Scanout>) {
         drop(scanout);
         self.output.darken();
+    }
+
+    fn keep_link(&mut self) -> bool {
+        let template = self.template;
+        let mut deadline = template.again_after(self.output.light_ms());
+        self.output
+            .keep_link(&mut || deadline.keep_waiting(), &mut |microseconds| {
+                pause_on(&template, microseconds)
+            })
     }
 }
 

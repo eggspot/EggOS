@@ -1,7 +1,9 @@
 //! VESA Display Stream Compression (#232) as a panel takes it: from the panel's slices, bits
 //! per component and compressed bits per pixel, the rate control's parameters (DSC 1.1's
 //! pre-SCR values, the ones Qualcomm's encoders run), the derived offsets and delays, and the
-//! 128-byte picture parameter set the panel is sent before compressed frames.
+//! 128-byte picture parameter set the panel is sent before compressed frames. An HDMI 2.1 sink
+//! takes DSC 1.2 instead (#237), whose delays and offsets follow from the bits per pixel and
+//! whose quantiser bounds are tabled for each.
 
 /// What a panel's DSC decoder takes: its slices, the bits per component of the picture and the
 /// whole bits per pixel it is sent at, its DSC minor version and whether block prediction is on.
@@ -81,6 +83,74 @@ struct RateControl {
     flatness: (u32, u32),
     limits: (u32, u32),
     ranges: [(u8, u8, i8); RANGES],
+}
+
+const HDMI_LINE_BUFFER_DEPTH: u32 = 11;
+const HDMI_FIRST_LINE_OFFSET: u32 = 15;
+const RATE_BUFFER_HALF: u32 = 4096;
+const HDMI_FLATNESS: (u32, u32) = (3, 12);
+const HDMI_LIMITS: (u32, u32) = (11, 11);
+const HDMI_BPG_OFFSETS: [i8; RANGES] = [
+    2, 0, 0, -2, -4, -6, -8, -8, -8, -10, -10, -10, -12, -12, -12,
+];
+const HDMI_LEAST_QP: [u8; RANGES] = [0, 0, 1, 1, 3, 3, 3, 3, 3, 3, 5, 5, 5, 7, 10];
+
+struct HdmiQuantisers {
+    bits_per_pixel: u32,
+    initial_offset: u32,
+    last_least: u8,
+    most: [u8; RANGES],
+}
+
+const HDMI_QUANTISERS: [HdmiQuantisers; 4] = [
+    HdmiQuantisers {
+        bits_per_pixel: 9,
+        initial_offset: 5888,
+        last_least: 12,
+        most: [3, 4, 5, 6, 7, 7, 7, 8, 9, 9, 10, 10, 11, 11, 13],
+    },
+    HdmiQuantisers {
+        bits_per_pixel: 10,
+        initial_offset: 5632,
+        last_least: 11,
+        most: [3, 4, 5, 6, 7, 7, 7, 8, 9, 9, 10, 10, 11, 11, 12],
+    },
+    HdmiQuantisers {
+        bits_per_pixel: 11,
+        initial_offset: 3840,
+        last_least: 10,
+        most: [2, 4, 5, 6, 7, 7, 7, 8, 8, 9, 9, 9, 10, 10, 11],
+    },
+    HdmiQuantisers {
+        bits_per_pixel: 12,
+        initial_offset: 2048,
+        last_least: 10,
+        most: [2, 3, 4, 5, 6, 6, 7, 8, 8, 9, 9, 9, 9, 10, 11],
+    },
+];
+
+impl HdmiQuantisers {
+    fn rate_control(&self, bits_per_component: u32) -> RateControl {
+        let mut ranges = [(0, 0, 0); RANGES];
+        for (index, range) in ranges.iter_mut().enumerate() {
+            let least = match index == RANGES - 1 {
+                true => self.last_least,
+                false => HDMI_LEAST_QP[index],
+            };
+            *range = (least, self.most[index], HDMI_BPG_OFFSETS[index]);
+        }
+        let half = self.bits_per_pixel / 2;
+        RateControl {
+            bits_per_pixel: self.bits_per_pixel,
+            bits_per_component,
+            transmit_delay: (RATE_BUFFER_HALF + half) / self.bits_per_pixel,
+            first_line_offset: HDMI_FIRST_LINE_OFFSET,
+            initial_offset: self.initial_offset,
+            flatness: HDMI_FLATNESS,
+            limits: HDMI_LIMITS,
+            ranges,
+        }
+    }
 }
 
 const PRE_SCR: [RateControl; 11] = [
@@ -376,13 +446,35 @@ const PRE_SCR: [RateControl; 11] = [
 /// derived from DSC 1.1's pre-SCR parameters; `None` for bits per pixel and component the
 /// parameters do not cover, or slices that do not fit.
 pub fn configure(panel: &DscPanel, width: u32, height: u32) -> Option<Dsc> {
-    if panel.slice_width == 0 || panel.slice_height == 0 || panel.slice_count == 0 {
-        return None;
-    }
     let control = PRE_SCR.iter().find(|control| {
         control.bits_per_pixel == panel.bits_per_pixel
             && control.bits_per_component == panel.bits_per_component
     })?;
+    derive(panel, control, (width, height))
+}
+
+/// The picture `width` by `height` compressed as an HDMI 2.1 sink takes it, `panel` holding the
+/// slices chosen for it, with DSC 1.2's rate control for 8 bits a component and 9 to 12 bits a
+/// pixel; `None` for others, or slices that do not fit.
+pub fn configure_for_hdmi(panel: &DscPanel, width: u32, height: u32) -> Option<Dsc> {
+    if panel.bits_per_component != 8 {
+        return None;
+    }
+    let quantisers = HDMI_QUANTISERS
+        .iter()
+        .find(|row| row.bits_per_pixel == panel.bits_per_pixel)?;
+    let control = quantisers.rate_control(panel.bits_per_component);
+    let dsc = derive(panel, &control, (width, height))?;
+    Some(Dsc {
+        line_buffer_depth: HDMI_LINE_BUFFER_DEPTH,
+        ..dsc
+    })
+}
+
+fn derive(panel: &DscPanel, control: &RateControl, (width, height): (u32, u32)) -> Option<Dsc> {
+    if panel.slice_width == 0 || panel.slice_height == 0 || panel.slice_count == 0 {
+        return None;
+    }
     let bits_per_pixel = panel.bits_per_pixel << 4;
     let bits_per_component = panel.bits_per_component;
     let mux_word_size = if bits_per_component <= 10 { 48 } else { 64 };
@@ -542,6 +634,39 @@ mod tests {
         block_prediction: true,
         compression_mode_command: false,
     };
+
+    #[test]
+    fn an_hdmi_picture_gets_dsc_1_2_s_rate_control_at_each_bit_rate() {
+        let expected = [
+            (9, 455, 790, 28, 2247, 16, 170, 4337),
+            (10, 410, 736, 25, 2480, 18, 187, 4332),
+            (11, 372, 832, 15, 1760, 45, 307, 4340),
+            (12, 341, 912, 10, 1481, 160, 426, 4340),
+        ];
+        for (bits_per_pixel, transmit, decode, scale, increment, decrement, slice, last) in expected
+        {
+            let panel = DscPanel {
+                slice_width: 960,
+                slice_height: 96,
+                slice_count: 8,
+                bits_per_pixel,
+                version_minor: 2,
+                ..PANEL
+            };
+            let dsc = configure_for_hdmi(&panel, 7680, 4320).unwrap();
+            assert_eq!(dsc.chunk_bytes, 120 * bits_per_pixel);
+            assert_eq!(dsc.initial_transmit_delay, transmit);
+            assert_eq!(dsc.initial_decode_delay, decode);
+            assert_eq!(dsc.initial_scale, scale);
+            assert_eq!(dsc.scale_increment_interval, increment);
+            assert_eq!(dsc.scale_decrement_interval, decrement);
+            assert_eq!(dsc.next_line_bpg_offset, 324);
+            assert_eq!(dsc.slice_bpg_offset, slice);
+            assert_eq!(dsc.final_offset, last);
+            assert_eq!(dsc.pps()[..4], [0x12, 0, 0, 0x8b]);
+        }
+        assert_eq!(configure_for_hdmi(&PANEL, 1080, 2400), None);
+    }
 
     #[test]
     fn an_8_bit_8_bpp_picture_gets_the_spec_s_rate_control() {

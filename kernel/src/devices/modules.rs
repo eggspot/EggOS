@@ -1019,7 +1019,7 @@ fn light_own_buffers(
     probe: &mut dyn super::Probe,
     engine: ModuleFlipEngine,
 ) -> Result<(), super::ProbeError> {
-    use crate::display::flipping::{install_beside, install_flipping, own_buffer};
+    use crate::display::flipping::{install_beside, install_flipping, own_buffers};
     let port = engine.port;
     let bytes = u64::from(port.stride) * u64::from(port.height);
     if port.stride < port.width * 4 || bytes == 0 {
@@ -1027,10 +1027,7 @@ fn light_own_buffers(
             "the frame's rows are shorter than its width",
         ));
     }
-    let buffers = [
-        own_buffer(probe, bytes, port.below_4_gib)?,
-        own_buffer(probe, bytes, port.below_4_gib)?,
-    ];
+    let buffers = own_buffers(probe, bytes, port.below_4_gib)?;
     if !(port.light)(port.context, buffers[0].address) {
         return Err(super::ProbeError::Refused(
             "the module could not light its display",
@@ -1124,6 +1121,18 @@ impl eggos_drivers::gpu::late_output::LateOutput for ModuleOutput {
         (self.port.dark)(self.port.context);
     }
 
+    fn keep_link(
+        &mut self,
+        _keep_waiting: &mut dyn FnMut() -> bool,
+        _pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        (self.port.keep_link)(self.port.context)
+    }
+
+    fn prefer_smaller(&mut self) -> bool {
+        (self.port.prefer_smaller)(self.port.context)
+    }
+
     fn below_4_gib(&self) -> bool {
         self.port.below_4_gib
     }
@@ -1174,6 +1183,24 @@ extern "C" fn probe_register_connector(context: usize, port: *const abi::Connect
     let output = Box::new(ModuleOutput { port });
     let connector = crate::display::late::LateConnector::new(name, kind, output, probe.deadline(0));
     crate::display::hot_plug::register(Box::new(connector), None);
+    true
+}
+
+struct ModuleLink(abi::LinkPort);
+
+impl crate::display::hot_plug::LinkKeeper for ModuleLink {
+    fn keep(&mut self) -> bool {
+        (self.0.keep)(self.0.context)
+    }
+}
+
+extern "C" fn probe_register_link(context: usize, port: *const abi::LinkPort) -> bool {
+    if context_of(context).probe.is_none() || port.is_null() {
+        return false;
+    }
+    // SAFETY: the module passes a port valid for the call; it is copied.
+    let port = unsafe { *port };
+    crate::display::hot_plug::look_after(Box::new(ModuleLink(port)));
     true
 }
 
@@ -1932,6 +1959,7 @@ fn offer_with(
         type_c_plug: probe_type_c_plug,
         register_connector: probe_register_connector,
         name_screen: probe_name_screen,
+        register_link: probe_register_link,
     };
     let mut binding = Binding::Unbound;
     *PROBING.lock() = address;

@@ -11,7 +11,10 @@
 //! the VOP2's port 0 (#223). An HDMI 2.1 screen beyond the PHY's TMDS rates, or whose preferred
 //! CTA format is one (3840 by 2160 at 100 or 120 Hz), gets an FRL link (#233): the transmitter's
 //! HDMI 2.1 mode on in the video output GRF, the VOP2's port clocked from V0PLL, the PHY at the
-//! link rate, then link training with the screen. An HDMI output the first screen does not use
+//! link rate, then link training with the screen. A 7680 by 4320 format takes two video ports of
+//! the VOP2, and a format the screen's link is too slow for goes compressed over the first HDMI
+//! output (#237). While such a screen is lit its link is trained again whenever it asks, and
+//! when it was unplugged and is back. An HDMI output the first screen does not use
 //! lights later on a video port of its own ([`LateVop2Hdmi`], #236).
 
 use super::analogix_dp::{self, AnalogixDp};
@@ -19,19 +22,22 @@ use super::dsi_panels::KnownPanel;
 use super::dw_hdmi::{self, DwHdmi};
 use super::dw_hdmi_qp::{DwHdmiQp, FrlRequest};
 use super::dw_mipi_dsi::{DwMipiDsi, LaneClock, lane_clock};
-use super::hdmi_sink;
+use super::hdmi_dsc::{self, CompressedPicture};
+use super::hdmi_sink::{self, FrlLink};
 use super::inno_dsi_dphy::{self, InnoDsiDphy};
-use super::late_output::{LIGHT_MS, LateEngine, LateOutput};
+use super::late_output::{LIGHT_MS, LateEngine, LateOutput, LitLink};
 use super::mipi_dsi::Step;
 use super::rockchip_cru::{self, Cru, Rk3568Clocks, Rk3588Clocks, Rk3588PhyReset};
 use super::rockchip_hdptx::{self, HdptxPhy, HdptxReset};
 use super::rockchip_panel::{PanelHardware, PanelPower};
 use super::rockchip_vop::{Output, Vop};
 use super::rockchip_vop2::{self, Chip, PortWindows, Vop2};
+use super::rockchip_vop2_dsc;
 use crate::io::RegisterIo;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// The device tree `compatible` string of the RK3399's general register files.
 pub const GRF_COMPATIBLE: &[u8] = b"rockchip,rk3399-grf";
@@ -489,6 +495,14 @@ const RK3588_HDMI_PORTS: [Rk3588HdmiPort; 2] = [
     },
 ];
 const RK3588_LARGEST_HEIGHT: u32 = 2304;
+const RK3588_LARGEST_SPLIT_HEIGHT: u32 = 4320;
+const RK3588_COMPRESSED_FROM_VOP: (usize, u32) = (0x0008, 1 << 2);
+const RK3588_LINK_FORMAT_MASK: u32 = 0xf | 1 << 12;
+const RK3588_LINK_FORMAT_COMPRESSED: u32 = 0xb | 1 << 12;
+const RK3588_COMPRESSED_OUTPUT: usize = 0;
+const RK3588_MUTE_MICROSECONDS: u32 = 50_000;
+const RK3588_TRAININGS: u32 = 3;
+const RK3588_FFE_BOTH: u8 = 3;
 /// How long lighting one of the RK3588's HDMI outputs may take, in milliseconds: link training
 /// with an HDMI 2.1 screen included.
 pub const RK3588_HDMI_LIGHT_MS: u64 = 5_000;
@@ -503,9 +517,64 @@ fn set_bits_of(regs: &impl RegisterIo, (register, bits): (usize, u32)) {
     regs.write32(register, bits << 16 | bits);
 }
 
+const WATCHED_FASTEST_MASK: u32 = 0xf;
+const WATCHED_SLOWEST_SHIFT: u32 = 4;
+const WATCHED_SCRAMBLED: u32 = 1 << 8;
+const WATCHED_UNPLUGGED: u32 = 1 << 9;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptLink {
+    Scrambled,
+    Frl { link: FrlLink, slowest: FrlLink },
+}
+
+/// Which link of an HDMI output is looked after while it is lit, and whether its screen has
+/// been away since.
+#[derive(Debug, Default)]
+pub struct LinkWatch(AtomicU32);
+
+impl LinkWatch {
+    fn keep(&self, kept: Option<KeptLink>) {
+        let state = match kept {
+            None => 0,
+            Some(KeptLink::Scrambled) => WATCHED_SCRAMBLED,
+            Some(KeptLink::Frl { link, slowest }) => {
+                u32::from(link.code()) | u32::from(slowest.code()) << WATCHED_SLOWEST_SHIFT
+            }
+        };
+        self.0.store(state, Ordering::Release);
+    }
+
+    fn kept(&self) -> Option<KeptLink> {
+        let state = self.0.load(Ordering::Acquire);
+        if state & WATCHED_SCRAMBLED != 0 {
+            return Some(KeptLink::Scrambled);
+        }
+        let of_code = |code: u32| FrlLink::of_code((code & WATCHED_FASTEST_MASK) as u8);
+        Some(KeptLink::Frl {
+            link: of_code(state)?,
+            slowest: of_code(state >> WATCHED_SLOWEST_SHIFT)?,
+        })
+    }
+
+    fn mark_unplugged(&self) {
+        self.0.fetch_or(WATCHED_UNPLUGGED, Ordering::AcqRel);
+    }
+
+    fn take_unplugged(&self) -> bool {
+        self.0.fetch_and(!WATCHED_UNPLUGGED, Ordering::AcqRel) & WATCHED_UNPLUGGED != 0
+    }
+}
+
+struct FrlPicture {
+    link: FrlLink,
+    slowest: FrlLink,
+    compressed: Option<CompressedPicture>,
+}
+
 /// The pieces one of the RK3588's HDMI outputs (`output` 0 or 1) needs: its QP transmitter, its
 /// HDPTX PHY, the CRU, the system, video output and VOP GRFs, and the VOP2's video port that
-/// shows it.
+/// shows it; `watch` starts at its default.
 #[derive(Debug)]
 pub struct Rk3588Hdmi<R: RegisterIo> {
     pub hdmi: DwHdmiQp<R>,
@@ -516,6 +585,7 @@ pub struct Rk3588Hdmi<R: RegisterIo> {
     pub vop_grf: R,
     pub output: usize,
     pub port: usize,
+    pub watch: LinkWatch,
 }
 
 impl<R: RegisterIo> Rk3588Hdmi<R> {
@@ -541,9 +611,12 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
     /// CTA format its preference block names, else its first detailed timing; over TMDS up to
     /// the PHY's 594 MHz (above 340 MHz only for a sink that offers SCDC), or on video port 0,
     /// the one V0PLL clocks, over an FRL link the screen trains to; Full HD when none of them
-    /// is reached. The output is prepared first.
+    /// is reached. A format the link is too slow for is taken compressed where the screen and
+    /// the output can (#237), and none is wider than `widest` pixels
+    /// ([`Vop2::widest_line`]). The output is prepared first.
     pub fn preferred_timing(
         &self,
+        widest: u32,
         keep_waiting: &mut dyn FnMut() -> bool,
     ) -> Option<crate::edid::Timing> {
         self.prepare();
@@ -553,7 +626,7 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         let sink = self.sink(&block, keep_waiting);
         let preferred = hdmi_sink::vic_timing(sink.preferred_vic);
         hdmi_sink::mode_for([preferred, detailed].into_iter().flatten(), |timing| {
-            self.reaches(&sink, timing)
+            timing.width <= widest && self.reaches(&sink, timing)
         })
     }
 
@@ -569,24 +642,50 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
             && rockchip_hdptx::ropll_for(timing.clock_khz).is_some()
     }
 
-    fn frl_link(
+    fn frl_picture(
+        &self,
         sink: &hdmi_sink::HdmiSink,
         timing: &crate::edid::Timing,
-    ) -> Option<(rockchip_hdptx::FrlLink, rockchip_hdptx::FrlLink)> {
-        let fastest = hdmi_sink::frl_link_for(sink, timing.clock_khz, RK3588_PICTURE_BITS)?;
-        let slowest = hdmi_sink::slowest_frl_link_for(timing.clock_khz, RK3588_PICTURE_BITS)?;
+    ) -> Option<FrlPicture> {
         let display_hz =
             u64::from(rockchip_vop2::rk3588_display_clock_khz(timing.clock_khz)) * 1000;
-        let clocked = rockchip_cru::rk3588_pll_setting(display_hz).is_some();
-        (clocked && HdptxPhy::<R>::carries(fastest) && HdptxPhy::<R>::carries(slowest))
-            .then_some((fastest, slowest))
+        rockchip_cru::rk3588_pll_setting(display_hz)?;
+        let on_phy = |picture: &FrlPicture| {
+            HdptxPhy::<R>::carries(picture.link) && HdptxPhy::<R>::carries(picture.slowest)
+        };
+        let plain = || {
+            Some(FrlPicture {
+                link: hdmi_sink::frl_link_for(sink, timing.clock_khz, RK3588_PICTURE_BITS)?,
+                slowest: hdmi_sink::slowest_frl_link_for(timing.clock_khz, RK3588_PICTURE_BITS)?,
+                compressed: None,
+            })
+        };
+        let compressed = || {
+            let four_pixels_a_clock = timing.clock_khz > rockchip_vop2::RK3588_FASTEST_DCLK_KHZ;
+            if self.output != RK3588_COMPRESSED_OUTPUT || !four_pixels_a_clock {
+                return None;
+            }
+            let picture = hdmi_dsc::compressed_picture(sink, timing, &rockchip_vop2_dsc::SLICES)?;
+            let bits = picture.dsc.panel.bits_per_pixel;
+            Some(FrlPicture {
+                link: picture.link,
+                slowest: hdmi_sink::slowest_frl_link_for(timing.clock_khz, bits)?,
+                compressed: Some(picture),
+            })
+        };
+        plain()
+            .filter(on_phy)
+            .or_else(|| compressed().filter(on_phy))
     }
 
     fn reaches(&self, sink: &hdmi_sink::HdmiSink, timing: &crate::edid::Timing) -> bool {
-        timing.width <= LARGEST_WIDTH
-            && timing.height <= RK3588_LARGEST_HEIGHT
+        let tallest = match timing.width > LARGEST_WIDTH {
+            true => RK3588_LARGEST_SPLIT_HEIGHT,
+            false => RK3588_LARGEST_HEIGHT,
+        };
+        timing.height <= tallest
             && (Self::over_tmds(sink, timing)
-                || self.port == 0 && Self::frl_link(sink, timing).is_some())
+                || self.port == 0 && self.frl_picture(sink, timing).is_some())
     }
 
     /// Shows the frame at `address` (rows `stride` bytes apart) on HDMI at `timing` through
@@ -599,6 +698,10 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> Result<(), &'static str> {
+        self.watch.keep(None);
+        if timing.width > vop.widest_line() {
+            return Err("a second screen has the video port a wide line needs");
+        }
         let mut block = [0u8; crate::edid::BLOCK_BYTES];
         let sink = match self.hdmi.read_edid(0, &mut block, keep_waiting) {
             Ok(()) => self.sink(&block, keep_waiting),
@@ -612,6 +715,7 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         }
         let (mode_register, mode_bit) = RK3588_HDMI_2_1_MODE[self.output.min(1)];
         self.vo1_grf.write32(mode_register, mode_bit << 16);
+        self.route_compressed(false);
         self.hdmi.stop_frl();
         let mut reset = |line: HdptxReset, held: bool| self.reset_phy_line(line, held);
         if !self
@@ -625,20 +729,113 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
             .take_display_clock_from_hdmi_phy(self.port, self.output);
         set_bits_of(&self.vop_grf, port.from_vop);
         self.set_polarity(timing);
-        vop.set_hdmi_mode(timing, (address, stride), self.output);
+        vop.set_hdmi_mode(timing, (address, stride), self.output, None);
         if !hdmi_sink::needs_scrambling(timing.clock_khz) {
             self.hdmi.enable_dvi();
             return Ok(());
         }
-        let hdmi = &self.hdmi;
-        let mut write =
-            |register: u8, value: u8| hdmi.write_scdc(register, value, &mut *keep_waiting).is_ok();
-        if !hdmi_sink::start_sink_scrambling(&mut write) {
+        if !self.scramble_sink(keep_waiting) {
             return Err("the HDMI screen did not take scrambling over SCDC");
         }
         self.hdmi.set_scrambling(true);
+        self.send_avi(timing);
         self.hdmi.enable_hdmi();
+        self.watch.keep(Some(KeptLink::Scrambled));
         Ok(())
+    }
+
+    fn scramble_sink(&self, keep_waiting: &mut dyn FnMut() -> bool) -> bool {
+        let mut write = |register: u8, value: u8| {
+            self.hdmi
+                .write_scdc(register, value, &mut *keep_waiting)
+                .is_ok()
+        };
+        hdmi_sink::start_sink_scrambling(&mut write)
+    }
+
+    fn send_avi(&self, timing: &crate::edid::Timing) {
+        let vic = hdmi_sink::vic_of(timing);
+        self.hdmi.send_avi(&hdmi_sink::avi_infoframe(vic));
+    }
+
+    /// Stops looking after the link, the output dark.
+    pub fn stop_watching(&self) {
+        self.watch.keep(None);
+    }
+
+    fn route_compressed(&self, compressed: bool) {
+        let (register, _) = RK3588_HDMI_PORTS[self.output.min(1)].inputs;
+        let format = match compressed {
+            true => RK3588_LINK_FORMAT_COMPRESSED,
+            false => 0,
+        };
+        self.vo1_grf
+            .write32(register, RK3588_LINK_FORMAT_MASK << 16 | format);
+        if self.output == RK3588_COMPRESSED_OUTPUT {
+            let (register, bit) = RK3588_COMPRESSED_FROM_VOP;
+            let on = if compressed { bit } else { 0 };
+            self.vop_grf.write32(register, bit << 16 | on);
+        }
+        if !compressed {
+            self.hdmi.stop_announcing_compression();
+        }
+    }
+
+    /// Looks after the lit output's link: trains it again when the screen asks, or drives a
+    /// screen that was unplugged as before. Whether it must be looked at again within a quarter
+    /// of a second, as HDMI 2.1 asks of a trained link.
+    pub fn keep_link(
+        &self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        let Some(kept) = self.watch.kept() else {
+            return false;
+        };
+        if !self.hot_plugged() {
+            self.watch.mark_unplugged();
+            return false;
+        }
+        let back = self.watch.take_unplugged();
+        let KeptLink::Frl { link, slowest } = kept else {
+            if back && !self.scramble_sink(keep_waiting) {
+                self.watch.mark_unplugged();
+            }
+            return false;
+        };
+        let asked = back
+            || self
+                .hdmi
+                .frl_update_requested(&mut *keep_waiting)
+                .unwrap_or(false);
+        if asked {
+            self.hdmi.mute_picture();
+            pause(RK3588_MUTE_MICROSECONDS);
+            self.phy.set_ffe(0, RK3588_FFE_BOTH);
+            if !self.train_again(link, slowest, keep_waiting, pause) {
+                self.watch.mark_unplugged();
+            }
+        }
+        true
+    }
+
+    fn train_again(
+        &self,
+        link: FrlLink,
+        slowest: FrlLink,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        (0..RK3588_TRAININGS).any(|earlier| {
+            if earlier > 0 && !self.start_link(link, keep_waiting, pause) {
+                return false;
+            }
+            let trained = self.train(link, slowest, keep_waiting, pause);
+            if let Some(link) = trained {
+                self.watch.keep(Some(KeptLink::Frl { link, slowest }));
+            }
+            trained.is_some()
+        })
     }
 
     fn reset_phy_line(&self, line: HdptxReset, held: bool) {
@@ -670,8 +867,13 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         keep_waiting: &mut dyn FnMut() -> bool,
         pause: &mut dyn FnMut(u32),
     ) -> Result<(), &'static str> {
-        let (link, slowest) =
-            Self::frl_link(sink, timing).ok_or("the HDMI screen takes no FRL link for the mode")?;
+        let FrlPicture {
+            link,
+            slowest,
+            compressed,
+        } = self
+            .frl_picture(sink, timing)
+            .ok_or("the HDMI screen takes no FRL link for the mode")?;
         let display_hz =
             u64::from(rockchip_vop2::rk3588_display_clock_khz(timing.clock_khz)) * 1000;
         let setting =
@@ -684,19 +886,51 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
         set_bits_of(&self.vop_grf, port.from_vop);
         self.set_polarity(timing);
         set_bits_of(&self.vo1_grf, RK3588_HDMI_2_1_MODE[self.output.min(1)]);
-        vop.set_hdmi_mode(timing, (address, stride), self.output);
+        self.route_compressed(compressed.is_some());
+        let dsc = compressed.as_ref().map(|picture| &picture.dsc);
+        vop.set_hdmi_mode(timing, (address, stride), self.output, dsc);
         self.hdmi.set_scrambling(false);
+        self.send_avi(timing);
+        if let Some(picture) = &compressed {
+            self.hdmi.announce_compression(picture, timing);
+        }
         self.hdmi.enable_hdmi();
+        if !self.start_link(link, keep_waiting, pause) {
+            return Err("the HDMI PHY did not lock on the FRL link");
+        }
+        let link = self
+            .train(link, slowest, keep_waiting, pause)
+            .ok_or("the HDMI screen did not train the FRL link")?;
+        self.watch.keep(Some(KeptLink::Frl { link, slowest }));
+        Ok(())
+    }
+
+    fn start_link(
+        &self,
+        link: FrlLink,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
         self.hdmi.start_frl(link);
         let bits = RK3588_PICTURE_BITS_PER_COMPONENT;
         let mut reset = |line: HdptxReset, held: bool| self.reset_phy_line(line, held);
-        if !self
+        let locked = self
             .phy
-            .power_up_frl(link, bits, &mut reset, keep_waiting, pause)
-        {
-            return Err("the HDMI PHY did not lock on the FRL link");
+            .power_up_frl(link, bits, &mut reset, keep_waiting, pause);
+        if locked {
+            pause(RK3588_FRL_SETTLE_MICROSECONDS);
         }
-        pause(RK3588_FRL_SETTLE_MICROSECONDS);
+        locked
+    }
+
+    fn train(
+        &self,
+        link: FrlLink,
+        slowest: FrlLink,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> Option<FrlLink> {
+        let bits = RK3588_PICTURE_BITS_PER_COMPONENT;
         let phy = &self.phy;
         let mut requests = |request: FrlRequest,
                             keep_waiting: &mut dyn FnMut() -> bool,
@@ -719,8 +953,17 @@ impl<R: RegisterIo> Rk3588Hdmi<R> {
                 keep_waiting,
                 pause,
             )
-            .map(|_| ())
-            .map_err(|_| "the HDMI screen did not train the FRL link")
+            .ok()
+    }
+}
+
+impl<R: RegisterIo + Send + Sync> LitLink for Arc<Rk3588Hdmi<R>> {
+    fn keep(&mut self, keep_waiting: &mut dyn FnMut() -> bool, pause: &mut dyn FnMut(u32)) -> bool {
+        self.keep_link(keep_waiting, pause)
+    }
+
+    fn keep_ms(&self) -> u64 {
+        RK3588_HDMI_LIGHT_MS
     }
 }
 
@@ -732,7 +975,8 @@ pub enum Vop2Hdmi<R: RegisterIo> {
 }
 
 /// The HDMI outputs of `vop`'s chip no video port feeds yet, each with a free video port to
-/// light it on: `lit` when `vop` shows the first screen, whose port is taken.
+/// light it on: `lit` when `vop` shows the first screen, whose port is taken. The RK3588's
+/// second port comes last, so the first can take it for a line wider than its own.
 pub fn free_hdmi_outputs<V: RegisterIo>(
     vop: &Vop2<V>,
     chip: Chip,
@@ -742,7 +986,13 @@ pub fn free_hdmi_outputs<V: RegisterIo>(
         Chip::Rk3588 => 2,
         Chip::Rk3566 | Chip::Rk3568 => 1,
     };
-    let ports = (0..3).filter(|&port| !lit || port != vop.output_port());
+    let ports = match chip {
+        Chip::Rk3588 => [0, 2, 1],
+        Chip::Rk3566 | Chip::Rk3568 => [0, 1, 2],
+    };
+    let ports = ports
+        .into_iter()
+        .filter(|&port| !lit || port != vop.output_port());
     (0..outputs)
         .filter(|&output| !vop.feeds_hdmi(output))
         .zip(ports)
@@ -753,13 +1003,25 @@ pub fn free_hdmi_outputs<V: RegisterIo>(
 /// behind `vop`, through that port's window of `windows`.
 #[derive(Debug)]
 pub struct LateVop2Hdmi<R: RegisterIo> {
-    pub hdmi: Vop2Hdmi<R>,
-    pub vop: Arc<R>,
-    pub chip: Chip,
-    pub windows: PortWindows,
+    hdmi: Vop2Hdmi<R>,
+    vop: Arc<R>,
+    chip: Chip,
+    windows: PortWindows,
+    widest: u32,
 }
 
 impl<R: RegisterIo> LateVop2Hdmi<R> {
+    /// The output `hdmi` of the `chip` whose VOP2 is behind `vop`.
+    pub fn new(hdmi: Vop2Hdmi<R>, vop: Arc<R>, chip: Chip, windows: PortWindows) -> Self {
+        Self {
+            hdmi,
+            vop,
+            chip,
+            windows,
+            widest: rockchip_vop2::WIDEST_SPLIT,
+        }
+    }
+
     /// Sets the output up to look for a screen.
     pub fn prepare(&self) {
         match &self.hdmi {
@@ -792,7 +1054,10 @@ impl<R: RegisterIo + Send + Sync + 'static> LateOutput for LateVop2Hdmi<R> {
     ) -> Option<crate::edid::Timing> {
         match &self.hdmi {
             Vop2Hdmi::Rk3568(hdmi) => hdmi.preferred_timing(keep_waiting),
-            Vop2Hdmi::Rk3588(hdmi) => hdmi.preferred_timing(keep_waiting),
+            Vop2Hdmi::Rk3588(hdmi) => {
+                let widest = self.widest.min(self.port_of_vop().widest_line());
+                hdmi.preferred_timing(widest, keep_waiting)
+            }
         }
     }
 
@@ -816,6 +1081,26 @@ impl<R: RegisterIo + Send + Sync + 'static> LateOutput for LateVop2Hdmi<R> {
 
     fn darken(&mut self) {
         self.port_of_vop().stop();
+        self.widest = rockchip_vop2::WIDEST_SPLIT;
+        if let Vop2Hdmi::Rk3588(hdmi) = &self.hdmi {
+            hdmi.stop_watching();
+        }
+    }
+
+    fn keep_link(
+        &mut self,
+        keep_waiting: &mut dyn FnMut() -> bool,
+        pause: &mut dyn FnMut(u32),
+    ) -> bool {
+        match &self.hdmi {
+            Vop2Hdmi::Rk3568(_) => false,
+            Vop2Hdmi::Rk3588(hdmi) => hdmi.keep_link(keep_waiting, pause),
+        }
+    }
+
+    fn prefer_smaller(&mut self) -> bool {
+        core::mem::replace(&mut self.widest, rockchip_vop2::WIDEST_PORT)
+            > rockchip_vop2::WIDEST_PORT
     }
 
     fn light_ms(&self) -> u64 {
@@ -836,12 +1121,72 @@ mod late_tests {
         let vop = Vop2::new(FakeRegs::default(), Chip::Rk3588);
         assert_eq!(
             free_hdmi_outputs(&vop, Chip::Rk3588, true),
-            [(0, 1), (1, 2)]
+            [(0, 2), (1, 1)]
         );
         assert_eq!(
             free_hdmi_outputs(&vop, Chip::Rk3588, false),
-            [(0, 0), (1, 1)]
+            [(0, 0), (1, 2)]
         );
         assert_eq!(free_hdmi_outputs(&vop, Chip::Rk3568, true), [(0, 1)]);
+    }
+
+    fn output(output: usize) -> Rk3588Hdmi<FakeRegs> {
+        Rk3588Hdmi {
+            hdmi: DwHdmiQp::new(FakeRegs::default()),
+            phy: HdptxPhy {
+                regs: FakeRegs::default(),
+                grf: FakeRegs::default(),
+            },
+            clocks: Rk3588Clocks {
+                regs: FakeRegs::default(),
+            },
+            sys_grf: FakeRegs::default(),
+            vo1_grf: FakeRegs::default(),
+            vop_grf: FakeRegs::default(),
+            output,
+            port: 0,
+            watch: LinkWatch::default(),
+        }
+    }
+
+    #[test]
+    fn an_8k60_screen_is_reached_compressed_and_only_on_the_first_output() {
+        let eight_k_60 = hdmi_sink::vic_timing(199).unwrap();
+        let eight_k_30 = hdmi_sink::vic_timing(196).unwrap();
+        let sink = hdmi_sink::HdmiSink {
+            max_frl: 5,
+            dsc_1p2: true,
+            dsc_max_frl: 5,
+            dsc_max_slices: 7,
+            dsc_chunk_kilobytes: 11,
+            ..hdmi_sink::HdmiSink::default()
+        };
+        let first = output(0);
+        let picture = first.frl_picture(&sink, &eight_k_60).unwrap();
+        assert_eq!((picture.link.rate(), picture.slowest.rate()), (40, 40));
+        assert!(picture.compressed.is_some());
+        assert!(first.reaches(&sink, &eight_k_60));
+        let plain = first.frl_picture(&sink, &eight_k_30).unwrap();
+        assert!(plain.compressed.is_none());
+        assert!(output(1).reaches(&sink, &eight_k_30));
+        assert!(!output(1).reaches(&sink, &eight_k_60));
+    }
+
+    #[test]
+    fn a_link_is_looked_after_only_while_lit_and_remembers_an_absent_screen() {
+        let hdmi = output(0);
+        assert!(!hdmi.keep_link(&mut || false, &mut |_| {}));
+        let link = FrlLink::of_code(5).unwrap();
+        let slowest = FrlLink::of_code(4).unwrap();
+        let kept = KeptLink::Frl { link, slowest };
+        hdmi.watch.keep(Some(kept));
+        assert!(!hdmi.keep_link(&mut || false, &mut |_| {}));
+        assert_eq!(hdmi.watch.kept(), Some(kept));
+        assert!(hdmi.watch.take_unplugged());
+        assert!(!hdmi.watch.take_unplugged());
+        hdmi.stop_watching();
+        assert_eq!(hdmi.watch.kept(), None);
+        hdmi.watch.keep(Some(KeptLink::Scrambled));
+        assert_eq!(hdmi.watch.kept(), Some(KeptLink::Scrambled));
     }
 }
