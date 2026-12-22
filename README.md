@@ -5,7 +5,7 @@ AI-native operating system written from scratch in Rust, with its own kernel (no
 - **AI-native:** a built-in MCP server lets AI agents use the whole OS, and every app you install, with your permission.
 - **CLI, GUI and AI at 100% parity:** anything you can do in one, you can do in the others.
 - **Runs Windows, macOS, Android and iOS apps natively,** without emulation.
-- **Console games (planned):** games you own for Xbox, PlayStation, Nintendo and older consoles, run
+- **Console games (in development):** games you own for Xbox, PlayStation, Nintendo and older consoles, run
   directly where the CPU matches and translated ahead of time where it doesn't.
 - **One OS for every device:** desktop, laptop, phone, tablet, TV, wearable, car, server, embedded.
 - **Modular:** beyond a small base, every feature is optional, so you install only what you choose.
