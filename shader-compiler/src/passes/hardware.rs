@@ -6,9 +6,9 @@
 use super::rewrite::{Rewriter, rewrite};
 use crate::builder::Builder;
 use crate::ir::{
-    Alu, Derivative, Dimension, Few, ImageAccess, InputPlace, Interpolation, Kind, Level, Number,
-    Own, Region, Resource, Sample, SampleKind, Sampling, Shader, Slot, Space, Stage, SystemValue,
-    Value, Varying, Width, slot,
+    Alu, Derivative, Dimension, Few, ImageAccess, ImageQuery, InputPlace, Interpolation, Kind,
+    Level, Number, Own, Region, Resource, Sample, SampleKind, Sampling, Shader, Slot, Space, Stage,
+    SystemValue, Value, Varying, Width, slot,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -52,8 +52,28 @@ pub(crate) trait Hardware {
     ) -> Value;
 
     /// The weights of the second and third vertex at the pixel's centre, straight across the
-    /// screen; or both divided by w, and 1/w.
-    fn even_weights(&mut self, builder: &mut Builder, is_linear: bool) -> Vec<Value>;
+    /// screen; or both divided by w, and 1/w. Asked for only when the hardware doesn't
+    /// interpolate at an offset itself.
+    fn even_weights(&mut self, _: &mut Builder, _is_linear: bool) -> Vec<Value> {
+        Vec::new()
+    }
+
+    /// Whether [`Hardware::interpolate_at`] can be asked.
+    fn interpolates_at_offsets(&self) -> bool {
+        false
+    }
+
+    /// A component interpolated this far from the pixel's centre, across and down.
+    fn interpolate_at(
+        &mut self,
+        builder: &mut Builder,
+        _slot: Slot,
+        _component: u8,
+        _offset: [Value; 2],
+        _is_linear: bool,
+    ) -> Value {
+        builder.integer(0)
+    }
 
     /// The first `count` components of a vertex attribute, or none when the driver has none.
     fn fetch(&mut self, builder: &mut Builder, slot: Slot, count: u8) -> Option<Vec<Value>>;
@@ -369,6 +389,81 @@ fn widened(builder: &mut Builder, kind: Kind, widths: &[Width], number: Number) 
         .collect()
 }
 
+/// The level the sampler would choose, moved by `bias`.
+pub(crate) fn biased_level(builder: &mut Builder, sample: &Sample, bias: Value) -> Value {
+    let axes = match sample.shape.dimension {
+        Dimension::One => 1,
+        Dimension::Two | Dimension::Buffer => 2,
+        Dimension::Three | Dimension::Cube => 3,
+    };
+    let ask = Sample {
+        kind: SampleKind::QueryLevel,
+        coordinates: Few::new(&sample.coordinates.as_slice()[..axes]),
+        level: Level::Implicit,
+        compare: None,
+        offset: Few::EMPTY,
+        least_level: None,
+        residency: false,
+        ..sample.clone()
+    };
+    let levels = builder.several(Kind::Sample(Box::new(ask)), Width::W32, 2);
+    builder.fadd(levels[1], bias)
+}
+
+/// Has the shader keep to the least level itself where a level is given.
+pub(crate) fn keep_least_level(builder: &mut Builder, sample: &mut Sample) {
+    let level = match sample.level {
+        Level::Explicit(level) => level,
+        Level::Base => builder.float(0.0, Width::W32),
+        _ => return,
+    };
+    if let Some(least) = sample.least_level.take() {
+        sample.level = Level::Explicit(builder.alu(Alu::FMax, &[level, least]));
+    }
+}
+
+/// The level that changes of this much across and down the screen ask for.
+pub(crate) fn level_of(builder: &mut Builder, sample: &Sample, across: Few, down: Few) -> Value {
+    let shape = sample.shape;
+    let zero = builder.integer(0);
+    let count = match shape.dimension {
+        Dimension::Three => 3,
+        _ => 2,
+    };
+    let sizes = builder.several(
+        Kind::QueryImage {
+            image: sample.image,
+            shape,
+            query: ImageQuery::Size,
+            level: Some(zero),
+        },
+        Width::W32,
+        count + usize::from(shape.arrayed),
+    );
+    let mut longest: Option<Value> = None;
+    for change in [across, down] {
+        let mut parts = Vec::new();
+        for (axis, &change) in change.as_slice().iter().enumerate() {
+            let size = sizes[axis.min(count - 1)];
+            let mut size = builder.alu_to(Alu::UToF, &[size], Width::W32);
+            if shape.dimension == Dimension::Cube {
+                let half = builder.float(0.5, Width::W32);
+                size = builder.fmul(size, half);
+            }
+            parts.push(builder.fmul(change, size));
+        }
+        let length = builder.dot(&parts, &parts);
+        longest = Some(match longest {
+            Some(longest) => builder.alu(Alu::FMax, &[longest, length]),
+            None => length,
+        });
+    }
+    let longest = longest.unwrap_or(zero);
+    let level = builder.alu(Alu::FLog2, &[longest]);
+    let half = builder.float(0.5, Width::W32);
+    builder.fmul(level, half)
+}
+
 /// How a read of a fragment's input takes it; none when it is worked out from the vertices.
 fn way_of(varying: &Varying, vertex: Option<u64>, place: InputPlace) -> Option<Taken> {
     let sampling = match place {
@@ -440,6 +535,7 @@ impl<H: Hardware> Preparer<'_, H> {
                         Some(way) => {
                             needs.insert((slot, component, way));
                         }
+                        None if self.hardware.interpolates_at_offsets() => {}
                         None => {
                             for vertex in 0..3 {
                                 needs.insert((slot, component, Taken::AtVertex(vertex)));
@@ -528,7 +624,16 @@ impl<H: Hardware> Preparer<'_, H> {
                     (Some(way), _) => self.input(slot, component, way, builder),
                     (None, InputPlace::Offset(x, y)) => {
                         let is_linear = varying.interpolation == Interpolation::Linear;
-                        self.at_offset(builder, slot, component, [x, y], is_linear)
+                        match self.hardware.interpolates_at_offsets() {
+                            true => self.hardware.interpolate_at(
+                                builder,
+                                slot,
+                                component,
+                                [x, y],
+                                is_linear,
+                            ),
+                            false => self.at_offset(builder, slot, component, [x, y], is_linear),
+                        }
                     }
                     (None, _) => builder.integer(0),
                 }

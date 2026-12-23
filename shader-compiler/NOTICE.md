@@ -38,3 +38,8 @@ All code here is EggOS's own. These sources were read for how things work:
   from generation 12 on, and brings lanes together again: `src/intel/`. The bytes its assembler
   tests expect for generation 9 are checked against in `src/intel/tests.rs`. No code or table was
   copied.
+- NVIDIA's open class and shader header documentation (`cl*97sph.h`, `cl*c0.h`) and the lists of
+  instructions and the disassembly it publishes for Turing and later: attribute addresses, the
+  header and the words checked against in `src/nvidia/tests.rs`: `src/nvidia/`.
+- The way Mesa's NAK encodes NVIDIA's instructions, brings lanes together again, and says how long
+  a result takes and what waits for a counter: `src/nvidia/`. No code or table was copied.

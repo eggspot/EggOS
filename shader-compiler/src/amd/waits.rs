@@ -9,7 +9,7 @@ use super::instruction::{
 };
 use super::opcodes::{Format, Opcode};
 use crate::machine::follow::{Follower, follow};
-use crate::machine::{Program, Register, Role, Step};
+use crate::machine::{Instruction, Program, Register, Role, Step};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 

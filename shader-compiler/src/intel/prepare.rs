@@ -5,12 +5,13 @@ use super::arguments::Argument;
 use super::{CompileError, Generation, IntelOptions, UserData};
 use crate::builder::Builder;
 use crate::ir::{
-    Alu, Dimension, Few, ImageQuery, Kind, Level, Resource, Sample, SampleKind, Shader, Slot,
-    Space, Stage, SystemValue, Value, Width,
+    Alu, Dimension, Few, Kind, Level, Resource, Sample, SampleKind, Shader, Slot, Space, Stage,
+    SystemValue, Value, Width,
 };
 use crate::passes::SAMPLE_PLACES;
-use crate::passes::hardware::{self, Hardware, Way, ask, is_of_other_stages};
-use alloc::boxed::Box;
+use crate::passes::hardware::{
+    self, Hardware, Way, ask, biased_level, is_of_other_stages, keep_least_level, level_of,
+};
 use alloc::vec::Vec;
 
 /// What an operation of this back end's own does, by its number.
@@ -268,81 +269,6 @@ impl IntelHardware<'_> {
             && matches!(sample.level, Level::Bias(_))
             && (sample.least_level.is_some() || is_open)
     }
-
-    /// The level the sampler would choose, moved by `bias`.
-    fn biased_level(builder: &mut Builder, sample: &Sample, bias: Value) -> Value {
-        let axes = match sample.shape.dimension {
-            Dimension::One => 1,
-            Dimension::Two | Dimension::Buffer => 2,
-            Dimension::Three | Dimension::Cube => 3,
-        };
-        let ask = Sample {
-            kind: SampleKind::QueryLevel,
-            coordinates: Few::new(&sample.coordinates.as_slice()[..axes]),
-            level: Level::Implicit,
-            compare: None,
-            offset: Few::EMPTY,
-            least_level: None,
-            residency: false,
-            ..sample.clone()
-        };
-        let levels = builder.several(Kind::Sample(Box::new(ask)), Width::W32, 2);
-        builder.fadd(levels[1], bias)
-    }
-
-    /// Has the shader keep to the least level where the message for a level has no room.
-    fn keep_least_level(builder: &mut Builder, sample: &mut Sample) {
-        let level = match sample.level {
-            Level::Explicit(level) => level,
-            Level::Base => builder.float(0.0, Width::W32),
-            _ => return,
-        };
-        if let Some(least) = sample.least_level.take() {
-            sample.level = Level::Explicit(builder.alu(Alu::FMax, &[level, least]));
-        }
-    }
-
-    /// The level that changes of this much across and down the screen ask for.
-    fn level_of(&self, builder: &mut Builder, sample: &Sample, across: Few, down: Few) -> Value {
-        let shape = sample.shape;
-        let zero = builder.integer(0);
-        let count = match shape.dimension {
-            Dimension::Three => 3,
-            _ => 2,
-        };
-        let sizes = builder.several(
-            Kind::QueryImage {
-                image: sample.image,
-                shape,
-                query: ImageQuery::Size,
-                level: Some(zero),
-            },
-            Width::W32,
-            count + usize::from(shape.arrayed),
-        );
-        let mut longest: Option<Value> = None;
-        for change in [across, down] {
-            let mut parts = Vec::new();
-            for (axis, &change) in change.as_slice().iter().enumerate() {
-                let size = sizes[axis.min(count - 1)];
-                let mut size = builder.alu_to(Alu::UToF, &[size], Width::W32);
-                if shape.dimension == Dimension::Cube {
-                    let half = builder.float(0.5, Width::W32);
-                    size = builder.fmul(size, half);
-                }
-                parts.push(builder.fmul(change, size));
-            }
-            let length = builder.dot(&parts, &parts);
-            longest = Some(match longest {
-                Some(longest) => builder.alu(Alu::FMax, &[longest, length]),
-                None => length,
-            });
-        }
-        let longest = longest.unwrap_or(zero);
-        let level = builder.alu(Alu::FLog2, &[longest]);
-        let half = builder.float(0.5, Width::W32);
-        builder.fmul(level, half)
-    }
 }
 
 impl Hardware for IntelHardware<'_> {
@@ -549,14 +475,14 @@ impl Hardware for IntelHardware<'_> {
         if self.needs_level(&sample)
             && let Level::Gradient(across, down) = sample.level
         {
-            sample.level = Level::Explicit(self.level_of(builder, &sample, across, down));
+            sample.level = Level::Explicit(level_of(builder, &sample, across, down));
         }
         if self.needs_level_for_bias(builder, &sample)
             && let Level::Bias(bias) = sample.level
         {
-            sample.level = Level::Explicit(Self::biased_level(builder, &sample, bias));
+            sample.level = Level::Explicit(biased_level(builder, &sample, bias));
         }
-        Self::keep_least_level(builder, &mut sample);
+        keep_least_level(builder, &mut sample);
         let is_direction =
             sample.shape.dimension == Dimension::Cube && sample.kind != SampleKind::Fetch;
         if !is_direction {
