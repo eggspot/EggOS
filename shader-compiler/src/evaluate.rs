@@ -714,7 +714,7 @@ impl<H: Host> Run<'_, H> {
             Space::TaskPayload => Memory::TaskPayload,
             Space::RayPayload => Memory::RayPayload,
             Space::HitAttribute => Memory::HitAttribute,
-            Space::Global | Space::Shared | Space::Scratch => Memory::Global,
+            Space::Global | Space::Constants | Space::Shared | Space::Scratch => Memory::Global,
         }
     }
 
@@ -729,6 +729,13 @@ impl<H: Host> Run<'_, H> {
                 };
                 if let Some(place) = self.own_place(space, address, bytes.len(), lane) {
                     bytes.copy_from_slice(&own[place..place + bytes.len()]);
+                }
+            }
+            Space::Constants => {
+                let data = &self.shader.constant_data;
+                let first = usize::try_from(address).unwrap_or(usize::MAX);
+                for (place, byte) in (first..).zip(&mut *bytes) {
+                    *byte = data.get(place).copied().unwrap_or(0);
                 }
             }
             _ => {
@@ -755,6 +762,7 @@ impl<H: Host> Run<'_, H> {
                     own[place..place + bytes.len()].copy_from_slice(bytes);
                 }
             }
+            Space::Constants => {}
             _ => {
                 let memory = self.memory(space, lane);
                 self.host.write(memory, address, bytes);

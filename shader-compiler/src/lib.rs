@@ -3,20 +3,29 @@
 //! SPIR-V for a virtual GPU. [`evaluate`] runs the form on the CPU: the software device's base,
 //! and the proof in tests that a front end and a pass kept a shader's meaning.
 //!
-//! A front end writes what it reads through a [`builder::Builder`], registers and variables as
-//! local arrays, and control flow with [`structure`] when its language has jumps; then
-//! [`passes::optimise`] makes values of them.
+//! A front end of compiled shaders ([`spirv`], [`dxbc`], [`dxso`], [`dxil`]) writes what it reads
+//! through a [`builder::Builder`], registers and variables as local arrays, and control flow with
+//! [`structure`] when its language has jumps; then [`passes::optimise`] makes values of them.
+//! Those of source code ([`glsl`], [`hlsl`]) share [`source`] and write SPIR-V instructions for
+//! the [`spirv`] front end.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+pub mod bitcode;
 pub mod builder;
 pub mod check;
+pub mod dxbc;
+pub mod dxil;
+pub mod dxso;
 pub mod evaluate;
 pub mod fold;
 pub mod formulas;
+pub mod glsl;
+pub mod hlsl;
 pub mod ir;
 pub mod passes;
+pub mod source;
 pub mod spirv;
 pub mod structure;

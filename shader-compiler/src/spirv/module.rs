@@ -48,7 +48,7 @@ impl<'a> Instruction<'a> {
 }
 
 /// The numbers of the instructions the reader itself looks at.
-pub(super) mod op {
+pub(crate) mod op {
     pub const EXTENDED_IMPORT: u16 = 11;
     pub const ENTRY_POINT: u16 = 15;
     pub const EXECUTION_MODE: u16 = 16;
@@ -70,7 +70,7 @@ pub(super) mod op {
 }
 
 /// The decorations the front end reads.
-pub(super) mod decoration {
+pub(crate) mod decoration {
     pub const SPEC_ID: u32 = 1;
     pub const BLOCK: u32 = 2;
     pub const BUFFER_BLOCK: u32 = 3;
@@ -194,6 +194,26 @@ fn stage_of(model: u32) -> Option<Stage> {
         5365 => Stage::Mesh,
         _ => return None,
     })
+}
+
+/// The execution model of a stage.
+pub(crate) fn model_of(stage: Stage) -> u32 {
+    match stage {
+        Stage::Vertex => 0,
+        Stage::TessellationControl => 1,
+        Stage::TessellationEvaluation => 2,
+        Stage::Geometry => 3,
+        Stage::Fragment => 4,
+        Stage::Compute => 5,
+        Stage::RayGeneration => 5313,
+        Stage::Intersection => 5314,
+        Stage::AnyHit => 5315,
+        Stage::ClosestHit => 5316,
+        Stage::Miss => 5317,
+        Stage::Callable => 5318,
+        Stage::Task => 5364,
+        Stage::Mesh => 5365,
+    }
 }
 
 impl<'a> Module<'a> {

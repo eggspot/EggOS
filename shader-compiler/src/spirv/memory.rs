@@ -5,6 +5,7 @@ use super::module::{Id, Instruction, decoration};
 use super::types::{MatrixLayout, Type, class};
 use super::{Error, Meaning, Translator, image::Image, stage};
 use crate::builder::Builder;
+pub(super) use crate::formulas::{as_index, choose};
 use crate::ir::{
     Access, Alu, AtomicOperation, BindingClass, Few, InputPlace, Kind, Local, Ordered, Resource,
     Scope, Slot, Space, Stage, SystemValue, Value, Width,
@@ -117,30 +118,6 @@ fn lowest_bit(number: u32) -> u32 {
         0 => 1 << 31,
         _ => 1 << number.trailing_zeros(),
     }
-}
-
-/// `index`, a signed integer of any width, as `width` bits.
-fn as_index(builder: &mut Builder, index: Value, width: Width) -> Value {
-    match builder.width(index) == width {
-        true => index,
-        false => builder.alu_to(Alu::SToS, &[index], width),
-    }
-}
-
-/// The one of `values` at `index`; the last when it is past them.
-pub(super) fn choose(builder: &mut Builder, values: &[Value], index: Value) -> Value {
-    if let Some(known) = builder.known(index) {
-        let last = values.len() as u64 - 1;
-        return values[known.min(last) as usize];
-    }
-    let index = as_index(builder, index, Width::W32);
-    let mut chosen = values[values.len() - 1];
-    for (place, &value) in (0..).zip(&values[..values.len() - 1]).rev() {
-        let place = builder.integer(place);
-        let is_this = builder.alu(Alu::IEqual, &[index, place]);
-        chosen = builder.select(is_this, value, chosen);
-    }
-    chosen
 }
 
 pub(super) fn scope_of(number: u32) -> Scope {
@@ -781,7 +758,10 @@ impl Translator<'_> {
             |space: Space, access: Access| Place::Memory(Memory::new(space, start, access));
         let place = match class {
             class::UNIFORM_CONSTANT | class::UNIFORM | class::STORAGE_BUFFER => Place::Resource {
-                class: self.binding_class(class, to)?,
+                class: match self.classes.get(&id) {
+                    Some(&given) => given,
+                    None => self.binding_class(class, to)?,
+                },
                 set: module
                     .number(id, None, decoration::DESCRIPTOR_SET)
                     .unwrap_or(0),

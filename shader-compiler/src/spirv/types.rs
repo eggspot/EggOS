@@ -6,7 +6,7 @@ use crate::ir::{Dimension, ImageShape, TexelFormat, TexelKind, Width};
 use alloc::vec::Vec;
 
 /// The kinds of memory a pointer points to, by SPIR-V's numbers.
-pub(super) mod class {
+pub(crate) mod class {
     pub const UNIFORM_CONSTANT: u32 = 0;
     pub const INPUT: u32 = 1;
     pub const UNIFORM: u32 = 2;

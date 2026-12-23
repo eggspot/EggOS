@@ -2,7 +2,7 @@
 //! hand over: one entry point of a module becomes a [`Shader`] of its own, with the functions
 //! it calls written where they are called.
 
-mod arithmetic;
+pub(crate) mod arithmetic;
 mod groups;
 mod image;
 mod memory;
@@ -15,7 +15,8 @@ mod tests;
 
 use crate::builder::Builder;
 use crate::ir::{
-    DepthPromise, Few, Kind, Label, Local, Shader, Spacing, Stage, Topology, Value, Width,
+    BindingClass, DepthPromise, Few, Kind, Label, Local, Shader, Spacing, Stage, Topology, Value,
+    Width,
 };
 use crate::passes::{optimise, repair_scopes};
 use crate::structure::{Blocks, Exit, structure};
@@ -26,6 +27,14 @@ use image::Image;
 use memory::{Memory, Place, Pointer};
 use module::{Function, Id, Instruction, Module, decoration, op};
 use types::{Type, Types, class};
+
+/// The numbers our own front ends write modules with.
+pub(crate) mod numbers {
+    pub(crate) use super::module::{decoration, op};
+    pub(crate) use super::types::class;
+}
+
+pub(crate) use module::model_of;
 
 /// Why a module can't be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +71,31 @@ pub fn compile(
     name: &str,
     specialisations: &[Specialisation],
 ) -> Result<Shader, Error> {
+    translate(words, stage, name, specialisations, &BTreeMap::new(), None)
+}
+
+/// Writes what comes after an entry point's own code.
+pub(crate) type Epilogue<'a> = dyn FnMut(&mut Builder) + 'a;
+
+/// The shader of a module one of our own front ends wrote. `classes` says what the binding of a
+/// variable is where its type alone doesn't, and `epilogue` runs when the program is done.
+pub(crate) fn compile_own(
+    words: &[u32],
+    stage: Stage,
+    classes: &BTreeMap<Id, BindingClass>,
+    epilogue: Option<&mut Epilogue<'_>>,
+) -> Result<Shader, Error> {
+    translate(words, stage, "main", &[], classes, epilogue)
+}
+
+fn translate(
+    words: &[u32],
+    stage: Stage,
+    name: &str,
+    specialisations: &[Specialisation],
+    classes: &BTreeMap<Id, BindingClass>,
+    epilogue: Option<&mut Epilogue<'_>>,
+) -> Result<Shader, Error> {
     let module = Module::read(words, stage, name)?;
     let mut builder = Builder::new(Shader::new(stage));
     let mut translator = Translator {
@@ -69,6 +103,8 @@ pub fn compile(
         meanings: alloc::vec![None; module.bound as usize],
         module: &module,
         specialisations,
+        classes,
+        has_epilogue: epilogue.is_some(),
         stage,
         variables: Vec::new(),
         workgroup_size: None,
@@ -81,6 +117,9 @@ pub fn compile(
     translator.globals(&mut builder)?;
     translator.modes(&mut builder)?;
     translator.call(&mut builder, module.entry, Vec::new())?;
+    if let Some(epilogue) = epilogue {
+        epilogue(&mut builder);
+    }
     let mut shader = builder.finish();
     repair_scopes(&mut shader);
     optimise(&mut shader);
@@ -111,7 +150,7 @@ enum Meaning {
 #[derive(Debug, Default)]
 struct Frame<'a> {
     function: Option<&'a Function<'a>>,
-    /// The block around it; `None` for the entry point.
+    /// The block around it; `None` for an entry point nothing comes after.
     around: Option<Label>,
     returned: Vec<Local>,
     phis: BTreeMap<Id, Vec<Local>>,
@@ -120,6 +159,9 @@ struct Frame<'a> {
 struct Translator<'a> {
     module: &'a Module<'a>,
     specialisations: &'a [Specialisation],
+    classes: &'a BTreeMap<Id, BindingClass>,
+    /// Something still runs after the entry point's own code.
+    has_epilogue: bool,
     stage: Stage,
     types: Types,
     meanings: Vec<Option<Meaning>>,
@@ -495,7 +537,7 @@ impl<'a> Translator<'a> {
             self.mean(parameter, argument)?;
         }
         let successors = function.successors(|value| self.case_words(function, value))?;
-        let around = match self.calls.is_empty() {
+        let around = match self.calls.is_empty() && !self.has_epilogue {
             true => None,
             false => Some(builder.begin_block()),
         };

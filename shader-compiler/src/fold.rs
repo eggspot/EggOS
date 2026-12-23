@@ -192,6 +192,10 @@ pub fn fold(alu: Alu, arguments: &[(u64, Width)], result: Width) -> u64 {
         _ if is_unary_float(alu) => float_bits(unary_float(alu, float(a)), result),
         Alu::FAdd => float_bits(float(a) + float(b), result),
         Alu::FMul => float_bits(float(a) * float(b), result),
+        Alu::FMulZero => match float(a) == 0.0 || float(b) == 0.0 {
+            true => 0,
+            false => float_bits(float(a) * float(b), result),
+        },
         Alu::FDiv => float_bits(float(a) / float(b), result),
         Alu::Fma => fused(a, b, c, width),
         Alu::FMin => float_bits(math::fmin(float(a), float(b)), result),
@@ -349,6 +353,15 @@ mod tests {
         assert_eq!(fold32(Alu::ExtractSigned, &[0xf0, 4, 4]), u32::MAX);
         assert_eq!(fold32(Alu::ExtractUnsigned, &[0xf0, 4, 0]), 0);
         assert_eq!(fold32(Alu::ExtractUnsigned, &[0x8000_0000, 31, 32]), 1);
+    }
+
+    #[test]
+    fn zero_times_anything_can_be_zero() {
+        let infinity = f32::INFINITY.to_bits();
+        assert_eq!(fold32(Alu::FMulZero, &[infinity, 0]), 0);
+        assert_eq!(fold32(Alu::FMulZero, &[1 << 31, f32::NAN.to_bits()]), 0);
+        let [two, three, six] = [2f32, 3.0, 6.0].map(f32::to_bits);
+        assert_eq!(fold32(Alu::FMulZero, &[two, three]), six);
     }
 
     #[test]

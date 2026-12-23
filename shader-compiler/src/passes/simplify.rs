@@ -392,7 +392,9 @@ impl Simplifier<'_> {
             (Alu::Xor, known) if known == all_ones => {
                 return Outcome::Instead(Alu::Not, Few::new(&[a]));
             }
-            (Alu::FMul | Alu::FDiv, known) if known == one => return Outcome::Same(a),
+            (Alu::FMul | Alu::FMulZero | Alu::FDiv, known) if known == one => {
+                return Outcome::Same(a);
+            }
             (Alu::FAdd, known) if known == 1 << (operand.bits() - 1) => {
                 return Outcome::Same(a);
             }

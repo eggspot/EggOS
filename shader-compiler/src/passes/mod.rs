@@ -11,6 +11,7 @@ mod rewrite;
 mod scopes;
 mod simplify;
 mod tails;
+mod varyings;
 
 pub use buffers::{BUFFER_DESCRIPTOR_BYTES, Bounds, lower_buffers};
 pub use clean::remove_dead;
@@ -20,6 +21,7 @@ pub use promote::promote_locals;
 pub use scopes::repair_scopes;
 pub use simplify::simplify;
 pub use tails::nest_exits;
+pub use varyings::drop_unused_varyings;
 
 use crate::ir::Shader;
 

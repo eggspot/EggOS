@@ -555,6 +555,30 @@ pub fn is_infinite(builder: &mut Builder, value: Value) -> Value {
     builder.alu(Alu::FEqual, &[size, infinity])
 }
 
+/// `index`, a signed integer of any width, as `width` bits.
+pub fn as_index(builder: &mut Builder, index: Value, width: Width) -> Value {
+    match builder.width(index) == width {
+        true => index,
+        false => builder.alu_to(Alu::SToS, &[index], width),
+    }
+}
+
+/// The one of `values` at `index`; the last when it is past them.
+pub fn choose(builder: &mut Builder, values: &[Value], index: Value) -> Value {
+    if let Some(known) = builder.known(index) {
+        let last = values.len() as u64 - 1;
+        return values[known.min(last) as usize];
+    }
+    let index = as_index(builder, index, Width::W32);
+    let mut chosen = values[values.len() - 1];
+    for (place, &value) in (0..).zip(&values[..values.len() - 1]).rev() {
+        let place = builder.integer(place);
+        let is_this = builder.alu(Alu::IEqual, &[index, place]);
+        chosen = builder.select(is_this, value, chosen);
+    }
+    chosen
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

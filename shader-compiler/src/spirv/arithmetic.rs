@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 /// An operation computed component by component: what computes it, whether its two arguments
 /// change places, and whether the opposite of the answer is meant.
-fn simple(opcode: u16) -> Option<(Alu, bool, bool)> {
+pub(crate) fn simple(opcode: u16) -> Option<(Alu, bool, bool)> {
     let plain = |alu| Some((alu, false, false));
     let swapped = |alu| Some((alu, true, false));
     match opcode {
@@ -59,7 +59,7 @@ fn simple(opcode: u16) -> Option<(Alu, bool, bool)> {
     }
 }
 
-fn conversion(opcode: u16) -> Option<Alu> {
+pub(crate) fn conversion(opcode: u16) -> Option<Alu> {
     Some(match opcode {
         109 => Alu::FToU,
         110 => Alu::FToS,
@@ -914,11 +914,9 @@ impl Translator<'_> {
     }
 }
 
-/// The functions of GLSL's set that work on each component alone.
-fn on_scalars(builder: &mut Builder, number: u32, values: &[Value]) -> Option<Value> {
-    let x = values[0];
-    let width = builder.width(x);
-    let alu = match number {
+/// The function of GLSL's set that is one operation of ours.
+pub(crate) fn plain_function(number: u32) -> Option<Alu> {
+    Some(match number {
         1 | 2 => Alu::FRoundEven,
         3 => Alu::FTruncate,
         4 => Alu::FAbs,
@@ -941,7 +939,16 @@ fn on_scalars(builder: &mut Builder, number: u32, values: &[Value]) -> Option<Va
         73 => Alu::FindLowest,
         74 => Alu::FindHighestSigned,
         75 => Alu::FindHighest,
-        _ => return on_scalars_by_formula(builder, number, values, width),
+        _ => return None,
+    })
+}
+
+/// The functions of GLSL's set that work on each component alone.
+fn on_scalars(builder: &mut Builder, number: u32, values: &[Value]) -> Option<Value> {
+    let x = values[0];
+    let width = builder.width(x);
+    let Some(alu) = plain_function(number) else {
+        return on_scalars_by_formula(builder, number, values, width);
     };
     let has_one_width = values.iter().all(|&value| builder.width(value) == width);
     (has_one_width && values.len() == alu.arity()).then(|| builder.alu(alu, values))

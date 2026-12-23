@@ -8,3 +8,16 @@ All code here is EggOS's own. These sources were read for how things work:
   instructions, decorations and built-ins in the published SPIR-V grammar files: `src/spirv/`.
 - The Vulkan specification: what a shader's built-in values, texture coordinates and memory
   accesses mean.
+- Microsoft's published `d3d12TokenizedProgramFormat.hpp`, the Direct3D 11.3 functional
+  specification and the Windows driver documentation of Direct3D 9 shader tokens: `src/dxbc/` and
+  `src/dxso/`.
+- The DXIL specification and the numbers of operations, metadata tags and resource kinds in the
+  DirectX Shader Compiler's `DxilConstants.h`, `DxilMetadataHelper.h`, `DxilContainer.h`,
+  `DxilResourceProperties.h` and `hctdb.py`: `src/dxil/`. Its rules for packing signatures:
+  `src/hlsl/signature.rs`.
+- LLVM's bitcode format documentation and the numbers of its records in `LLVMBitCodes.h` and
+  `BitcodeWriter.cpp`: `src/bitcode/`.
+- The OpenGL Shading Language and OpenGL ES Shading Language specifications, the OpenGL
+  specification's rules for linking, and the extension texts in the Khronos registry: `src/glsl/`.
+- Microsoft's HLSL language reference, its rules for packing constant buffers among them:
+  `src/hlsl/`.

@@ -369,6 +369,8 @@ pub enum BindingClass {
     Sampled,
     /// What the shader reads and writes: a storage image or buffer.
     Storage,
+    /// The hidden counter of the storage buffer with the same number: four bytes.
+    Counter,
     Sampler,
     AccelerationStructure,
 }
@@ -388,6 +390,8 @@ pub enum Space {
     Scratch,
     /// The constants set with a command, by byte offset.
     PushConstant,
+    /// The bytes the shader brings itself, by offset; reads past their end give zero.
+    Constants,
     /// What a task shader hands to its mesh shaders.
     TaskPayload,
     /// What the shader that sent a ray, or called this one, handed on.
@@ -415,6 +419,8 @@ pub enum Alu {
 
     FAdd,
     FMul,
+    /// `a * b`, but zero when either is zero, whatever the other is.
+    FMulZero,
     /// `a / b`; a backend may be off in the last places.
     FDiv,
     /// `a * b + c`, rounded once.
@@ -563,6 +569,7 @@ impl Alu {
             self,
             Alu::FAdd
                 | Alu::FMul
+                | Alu::FMulZero
                 | Alu::FMin
                 | Alu::FMax
                 | Alu::FEqual
@@ -889,8 +896,6 @@ pub struct TraceRay {
     /// Where in [`Space::Scratch`] the payload is, and its size.
     pub payload: Value,
     pub payload_bytes: u32,
-    /// How many ray queries an invocation has.
-    pub ray_queries: u32,
 }
 
 /// What is known about a ray's hit. In a ray query [`HitProperty::Kind`] is 0 for a triangle
@@ -1426,8 +1431,10 @@ impl Kind {
             | Kind::Sample(_) => true,
             Kind::System(value) => !matches!(value, SystemValue::HelperInvocation),
             Kind::Read { space, access, .. } => {
-                matches!(space, Space::PushConstant | Space::Table(_))
-                    || access.constant && !access.volatile
+                matches!(
+                    space,
+                    Space::PushConstant | Space::Constants | Space::Table(_)
+                ) || access.constant && !access.volatile
             }
             _ => false,
         }
@@ -1678,6 +1685,10 @@ pub struct Shader {
     pub scratch_bytes: u32,
     /// Bytes a task shader hands on, or a ray's payload.
     pub payload_bytes: u32,
+    /// How many ray queries an invocation has.
+    pub ray_queries: u32,
+    /// The bytes of [`Space::Constants`].
+    pub constant_data: Vec<u8>,
     /// The next [`Label`] not used yet.
     pub next_label: u32,
     pub body: Region,
@@ -1700,6 +1711,7 @@ impl Shader {
             scratch_bytes: 0,
             payload_bytes: 0,
             ray_queries: 0,
+            constant_data: Vec::new(),
             next_label: 0,
             body: Region::default(),
         }
