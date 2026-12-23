@@ -211,6 +211,7 @@ impl Translator<'_> {
             image: image.resource,
             sampler: sampler.filter(|_| !is_fetch),
             shape,
+            number: image.of.number,
             coordinates,
             level,
             compare,
@@ -268,14 +269,16 @@ impl Translator<'_> {
         extra: Access,
     ) -> Result<ImageAccess, Error> {
         let shape = image.of.shape;
-        if place.len() < shape.coordinates() {
+        let count = shape.texel_coordinates();
+        if place.len() < count {
             return Err(Error::Malformed);
         }
         Ok(ImageAccess {
             image: image.resource,
             shape,
+            number: image.of.number,
             format: image.of.format,
-            coordinates: few(builder, place, shape.coordinates(), false),
+            coordinates: few(builder, place, count, false),
             sample: sample.filter(|_| shape.multisampled),
             access: Access {
                 coherent: image.access.coherent || extra.coherent,
@@ -310,6 +313,7 @@ impl Translator<'_> {
             image: image.resource,
             sampler: None,
             shape: image.of.shape,
+            number: image.of.number,
             coordinates,
             level: Level::Base,
             compare: None,
@@ -461,10 +465,8 @@ impl Translator<'_> {
                     kind: SampleKind::QueryLevel,
                     image: image.resource,
                     sampler,
-                    shape: ImageShape {
-                        arrayed: false,
-                        ..image.of.shape
-                    },
+                    shape: image.of.shape,
+                    number: image.of.number,
                     coordinates: few(builder, &place, count, true),
                     level: Level::Implicit,
                     compare: None,

@@ -91,7 +91,10 @@ impl Placer<'_> {
 
     fn in_table(&mut self, builder: &mut Builder, resource: &mut Resource) {
         let Resource::Binding {
-            index, divergent, ..
+            class,
+            index,
+            divergent,
+            ..
         } = *resource
         else {
             return;
@@ -115,6 +118,7 @@ impl Placer<'_> {
                     place = builder.iadd(place, base);
                 }
                 *resource = Resource::Table {
+                    class,
                     table,
                     offset: place,
                     divergent,

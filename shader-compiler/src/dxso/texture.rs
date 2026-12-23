@@ -6,8 +6,8 @@ use super::tokens::{Source, Step, Target, file};
 use super::{Error, FIRST_COORDINATE, Translator, places_of};
 use crate::builder::Builder;
 use crate::ir::{
-    Alu, BindingClass, Dimension, Few, ImageShape, Kind, Level, Resource, Sample, SampleKind,
-    Stage, Value, Width,
+    Alu, BindingClass, Dimension, Few, ImageShape, Kind, Level, Number, Resource, Sample,
+    SampleKind, Stage, Value, Width,
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -65,6 +65,7 @@ impl Translator<'_> {
             image: binding(BindingClass::Sampled, number),
             sampler: Some(binding(BindingClass::Sampler, number)),
             shape,
+            number: Number::Float,
             coordinates,
             level,
             compare,

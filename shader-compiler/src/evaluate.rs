@@ -304,28 +304,14 @@ pub fn atomic_result(
     compare: Option<u64>,
     width: Width,
 ) -> u64 {
-    let alu = match operation {
-        AtomicOperation::Load => return old,
-        AtomicOperation::Store | AtomicOperation::Exchange => return value,
-        AtomicOperation::CompareExchange => {
-            return match compare == Some(old) {
-                true => value,
-                false => old,
-            };
-        }
-        AtomicOperation::IAdd => Alu::IAdd,
-        AtomicOperation::UMin => Alu::UMin,
-        AtomicOperation::UMax => Alu::UMax,
-        AtomicOperation::SMin => Alu::SMin,
-        AtomicOperation::SMax => Alu::SMax,
-        AtomicOperation::And => Alu::And,
-        AtomicOperation::Or => Alu::Or,
-        AtomicOperation::Xor => Alu::Xor,
-        AtomicOperation::FAdd => Alu::FAdd,
-        AtomicOperation::FMin => Alu::FMin,
-        AtomicOperation::FMax => Alu::FMax,
-    };
-    fold(alu, &[(old, width), (value, width)], width)
+    if let Some(alu) = operation.alu() {
+        return fold(alu, &[(old, width), (value, width)], width);
+    }
+    match operation {
+        AtomicOperation::Load => old,
+        AtomicOperation::CompareExchange if compare != Some(old) => old,
+        _ => value,
+    }
 }
 
 impl<H: Host> Run<'_, H> {

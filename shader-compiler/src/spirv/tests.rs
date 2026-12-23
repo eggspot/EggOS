@@ -1,3 +1,4 @@
+use super::numbers::put;
 use super::{Error, Specialisation, compile};
 use crate::check::check;
 use crate::evaluate::compute_words;
@@ -24,11 +25,6 @@ struct Assembly {
     functions: Vec<u32>,
     main: Vec<u32>,
     next: u32,
-}
-
-fn put(list: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
-    list.push((operands.len() as u32 + 1) << 16 | u32::from(opcode));
-    list.extend_from_slice(operands);
 }
 
 impl Assembly {

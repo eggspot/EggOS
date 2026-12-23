@@ -83,6 +83,8 @@ pub(crate) mod decoration {
     pub const PATCH: u32 = 15;
     pub const CENTROID: u32 = 16;
     pub const SAMPLE: u32 = 17;
+    pub const INVARIANT: u32 = 18;
+    pub const ALIASED: u32 = 20;
     pub const VOLATILE: u32 = 21;
     pub const COHERENT: u32 = 23;
     pub const STREAM: u32 = 29;

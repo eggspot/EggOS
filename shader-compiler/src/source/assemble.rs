@@ -5,7 +5,8 @@ use super::types::{
     BufferKind, BufferType, ImageDimension, ImageType, Layout, Numeric, Rule, Scalar, Shape, Type,
 };
 use crate::ir::{Stage, Width};
-use crate::spirv::numbers::{class, decoration, op};
+pub(crate) use crate::spirv::numbers::put;
+use crate::spirv::numbers::{class, decoration, op, text_words};
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -14,23 +15,6 @@ pub(crate) type Id = u32;
 
 const MAGIC: u32 = 0x0723_0203;
 const VERSION: u32 = 0x0001_0600;
-
-/// Appends an instruction to `list`.
-pub(crate) fn put(list: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
-    let words = crate::ir::number(operands.len() + 1);
-    list.push(words << 16 | u32::from(opcode));
-    list.extend_from_slice(operands);
-}
-
-/// `text` as an instruction's words, a zero after it.
-fn text_words(text: &str) -> Vec<u32> {
-    let mut bytes = text.as_bytes().to_vec();
-    bytes.resize((bytes.len() / 4 + 1) * 4, 0);
-    bytes
-        .chunks_exact(4)
-        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-        .collect()
-}
 
 /// A variable whose type may still change until the module is whole.
 #[derive(Debug, Clone)]

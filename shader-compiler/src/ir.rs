@@ -352,6 +352,7 @@ pub enum Resource {
     },
     /// After [`crate::passes::layout`]: a byte offset into a bound descriptor table.
     Table {
+        class: BindingClass,
         table: u8,
         offset: Value,
         divergent: bool,
@@ -590,6 +591,42 @@ impl Alu {
         )
     }
 
+    /// Whether it works on floats, conversions aside.
+    pub const fn is_float(self) -> bool {
+        matches!(
+            self,
+            Alu::FAdd
+                | Alu::FMul
+                | Alu::FMulZero
+                | Alu::FDiv
+                | Alu::Fma
+                | Alu::FNeg
+                | Alu::FAbs
+                | Alu::FSaturate
+                | Alu::FMin
+                | Alu::FMax
+                | Alu::FFloor
+                | Alu::FCeil
+                | Alu::FTruncate
+                | Alu::FRoundEven
+                | Alu::FFraction
+                | Alu::FSqrt
+                | Alu::FInverseSqrt
+                | Alu::FReciprocal
+                | Alu::FExp2
+                | Alu::FLog2
+                | Alu::FSin
+                | Alu::FCos
+                | Alu::FLoadExponent
+                | Alu::FSignificand
+                | Alu::FExponent
+                | Alu::FLess
+                | Alu::FLessEqual
+                | Alu::FEqual
+                | Alu::FNotEqual
+        )
+    }
+
     /// Whether its result is a truth value whatever it compares.
     pub const fn is_comparison(self) -> bool {
         matches!(
@@ -607,7 +644,7 @@ impl Alu {
 }
 
 /// The shape of an image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Dimension {
     One,
     Two,
@@ -615,6 +652,26 @@ pub enum Dimension {
     Cube,
     /// Texels in a buffer, read by number.
     Buffer,
+}
+
+/// What an image's texels are in a shader, whatever their format is in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Number {
+    #[default]
+    Float,
+    Signed,
+    Unsigned,
+}
+
+impl Number {
+    /// The number a type with these properties holds.
+    pub const fn new(is_float: bool, is_signed: bool) -> Self {
+        match (is_float, is_signed) {
+            (true, _) => Number::Float,
+            (false, true) => Number::Signed,
+            (false, false) => Number::Unsigned,
+        }
+    }
 }
 
 /// An image as an operation sees it.
@@ -634,6 +691,15 @@ impl ImageShape {
             Dimension::Three | Dimension::Cube => 3,
         };
         place + self.arrayed as usize
+    }
+
+    /// How many coordinates name a texel of a storage image, where a cube's faces and layers are
+    /// counted together.
+    pub const fn texel_coordinates(self) -> usize {
+        match self.dimension {
+            Dimension::Cube => 3,
+            _ => self.coordinates(),
+        }
     }
 
     /// How many coordinates an offset or a derivative has.
@@ -670,7 +736,7 @@ pub enum SampleKind {
     Gather(u8),
     /// One texel by its place, unfiltered; [`Level::Explicit`] is an integer then.
     Fetch,
-    /// The level a filter would use: as chosen, then before clamping.
+    /// The level a filter would use: as chosen, then before clamping. The place has no layer.
     QueryLevel,
 }
 
@@ -681,6 +747,7 @@ pub struct Sample {
     pub image: Resource,
     pub sampler: Option<Resource>,
     pub shape: ImageShape,
+    pub number: Number,
     /// The place, then the layer; floats, but integers for [`SampleKind::Fetch`].
     pub coordinates: Few,
     pub level: Level,
@@ -719,6 +786,29 @@ pub enum AtomicOperation {
     Store,
 }
 
+impl AtomicOperation {
+    /// The arithmetic on the old value and the given one that makes the new value.
+    pub const fn alu(self) -> Option<Alu> {
+        Some(match self {
+            AtomicOperation::IAdd => Alu::IAdd,
+            AtomicOperation::UMin => Alu::UMin,
+            AtomicOperation::UMax => Alu::UMax,
+            AtomicOperation::SMin => Alu::SMin,
+            AtomicOperation::SMax => Alu::SMax,
+            AtomicOperation::And => Alu::And,
+            AtomicOperation::Or => Alu::Or,
+            AtomicOperation::Xor => Alu::Xor,
+            AtomicOperation::FAdd => Alu::FAdd,
+            AtomicOperation::FMin => Alu::FMin,
+            AtomicOperation::FMax => Alu::FMax,
+            AtomicOperation::Exchange
+            | AtomicOperation::CompareExchange
+            | AtomicOperation::Load
+            | AtomicOperation::Store => return None,
+        })
+    }
+}
+
 /// The format a storage image is read and written in, when the shader says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TexelFormat {
@@ -743,6 +833,7 @@ pub enum TexelKind {
 pub struct ImageAccess {
     pub image: Resource,
     pub shape: ImageShape,
+    pub number: Number,
     pub format: Option<TexelFormat>,
     pub coordinates: Few,
     pub sample: Option<Value>,
@@ -1604,6 +1695,18 @@ pub struct Capture {
     pub stream: u8,
 }
 
+/// Which invocations of a workgroup are a quad, for derivatives in a compute shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Quads {
+    /// The language doesn't say, so [`Execution::quads`] goes by the workgroup's size.
+    #[default]
+    Unsaid,
+    /// Two by two in the first two axes.
+    Square,
+    /// Four in a row of the invocations' numbers.
+    Row,
+}
+
 /// How a shader is run, as far as its own code says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Execution {
@@ -1629,6 +1732,18 @@ pub struct Execution {
     pub subgroup_size: u32,
     /// Fragments of overlapping primitives run their ordered part in order.
     pub ordered_fragments: bool,
+    pub quads: Quads,
+}
+
+impl Execution {
+    /// Which invocations of a workgroup are a quad: by Direct3D's rule when nothing said it.
+    pub const fn quads(&self) -> Quads {
+        match (self.quads, self.workgroup) {
+            (Quads::Unsaid, [across, down, _]) if across % 2 == 0 && down % 2 == 0 => Quads::Square,
+            (Quads::Unsaid, _) => Quads::Row,
+            (said, _) => said,
+        }
+    }
 }
 
 impl Default for Execution {
@@ -1648,6 +1763,7 @@ impl Default for Execution {
             per_sample: false,
             subgroup_size: 0,
             ordered_fragments: false,
+            quads: Quads::Unsaid,
         }
     }
 }

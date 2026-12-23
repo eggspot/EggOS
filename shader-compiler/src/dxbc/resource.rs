@@ -7,7 +7,8 @@ use super::{Error, Translator, few};
 use crate::builder::Builder;
 use crate::ir::{
     Access, Alu, AtomicOperation, BindingClass, Dimension, Few, ImageAccess, ImageQuery,
-    ImageShape, Kind, Level, Ordered, Resource, Sample, SampleKind, Scope, Space, Value, Width,
+    ImageShape, Kind, Level, Number, Ordered, Resource, Sample, SampleKind, Scope, Space, Value,
+    Width,
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -277,7 +278,7 @@ impl Translator<'_> {
         if from.file == file::RASTERISER {
             return Ok(builder.integer(self.options.target_samples));
         }
-        let (image, shape) = self.image(builder, from)?;
+        let (image, shape, _) = self.image(builder, from)?;
         if !shape.multisampled {
             return Ok(builder.integer(1));
         }
@@ -295,14 +296,14 @@ impl Translator<'_> {
         &mut self,
         builder: &mut Builder,
         operand: &Operand,
-    ) -> Result<(Resource, ImageShape), Error> {
+    ) -> Result<(Resource, ImageShape, Number), Error> {
         let class = match operand.file {
             file::UNORDERED_VIEW => BindingClass::Storage,
             _ => BindingClass::Sampled,
         };
         let (image, declared) = self.resource(builder, operand, class)?;
         match declared.kind {
-            ResourceKind::Image(shape) => Ok((image, shape)),
+            ResourceKind::Image(shape, number) => Ok((image, shape, number)),
             _ => Err(Error::Malformed),
         }
     }
@@ -316,7 +317,7 @@ impl Translator<'_> {
         let zero = builder.integer(0);
         match (instruction.opcode, operands) {
             (61, [to, level, from]) => {
-                let (image, shape) = self.image(builder, from)?;
+                let (image, shape, _) = self.image(builder, from)?;
                 let level = match from.file {
                     file::UNORDERED_VIEW => None,
                     _ => Some(self.integers(builder, level, &[0])?[0]),
@@ -348,7 +349,7 @@ impl Translator<'_> {
                 };
                 let (buffer, declared) = self.resource(builder, from, class)?;
                 let size = match declared.kind {
-                    ResourceKind::Image(shape) => {
+                    ResourceKind::Image(shape, _) => {
                         let query = Kind::QueryImage {
                             image: buffer,
                             shape,
@@ -414,7 +415,7 @@ impl Translator<'_> {
             true => None,
             false => Some(next()?),
         };
-        let (image, shape) = self.image(builder, from)?;
+        let (image, shape, number) = self.image(builder, from)?;
         let axes: Vec<u8> = (0..shape.offsets() as u8).collect();
         let kind = match opcode {
             45 | 46 => SampleKind::Fetch,
@@ -424,11 +425,10 @@ impl Translator<'_> {
             }
             _ => SampleKind::Filter,
         };
-        let shape = ImageShape {
-            arrayed: shape.arrayed && opcode != 108,
-            ..shape
-        };
-        let count = shape.coordinates() as u8;
+        let count = match kind {
+            SampleKind::QueryLevel => shape.offsets(),
+            _ => shape.coordinates(),
+        } as u8;
         let along: Vec<u8> = (0..count).collect();
         let coordinates = match is_fetch {
             true => self.integers(builder, place, &along)?,
@@ -442,6 +442,7 @@ impl Translator<'_> {
                 None => None,
             },
             shape,
+            number,
             coordinates: few(&coordinates),
             level: Level::Base,
             compare: None,
@@ -514,15 +515,16 @@ impl Translator<'_> {
         view: &Operand,
         place: &Operand,
     ) -> Result<ImageAccess, Error> {
-        let (image, shape) = self.image(builder, view)?;
+        let (image, shape, number) = self.image(builder, view)?;
         let access = self
             .views
             .get(&view.number()?)
             .map_or(Access::default(), |declared| declared.access);
-        let along: Vec<u8> = (0..shape.coordinates() as u8).collect();
+        let along: Vec<u8> = (0..shape.texel_coordinates() as u8).collect();
         Ok(ImageAccess {
             image,
             shape,
+            number,
             format: None,
             coordinates: few(&self.integers(builder, place, &along)?),
             sample: None,
@@ -622,7 +624,7 @@ impl Translator<'_> {
             && self
                 .views
                 .get(&memory.number()?)
-                .is_some_and(|view| matches!(view.kind, ResourceKind::Image(_)));
+                .is_some_and(|view| matches!(view.kind, ResourceKind::Image(..)));
         let kind = if is_image {
             Kind::AtomicImage {
                 image: Box::new(self.texel(builder, memory, place)?),

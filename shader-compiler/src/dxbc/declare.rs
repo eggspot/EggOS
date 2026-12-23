@@ -5,8 +5,8 @@ use super::tokens::{Instruction, Operand, file, op};
 use super::{Error, Phase, PhaseKind, Translator, sixteenths};
 use crate::builder::Builder;
 use crate::ir::{
-    Access, Capture, DepthPromise, Dimension, ImageShape, Interpolation, Local, Sampling, Slot,
-    Spacing, Stage, Topology, Varying, Width, slot,
+    Access, Capture, DepthPromise, Dimension, ImageShape, Interpolation, Local, Number, Sampling,
+    Slot, Spacing, Stage, Topology, Varying, Width, slot,
 };
 use alloc::vec::Vec;
 
@@ -82,7 +82,7 @@ impl Registers {
 /// What a resource register is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResourceKind {
-    Image(ImageShape),
+    Image(ImageShape, Number),
     Raw,
     /// The bytes from one element to the next.
     Structured(u32),
@@ -467,8 +467,13 @@ impl Translator<'_> {
         let operand = reader.operand()?;
         let kind = match given.opcode {
             88 | 156 => {
-                reader.word()?;
-                ResourceKind::Image(image_shape(given.control(11, 5)).ok_or(Error::Malformed)?)
+                let number = match reader.word()? & 15 {
+                    3 => Number::Signed,
+                    4 => Number::Unsigned,
+                    _ => Number::Float,
+                };
+                let shape = image_shape(given.control(11, 5)).ok_or(Error::Malformed)?;
+                ResourceKind::Image(shape, number)
             }
             157 | 161 => ResourceKind::Raw,
             _ => ResourceKind::Structured(reader.word()?),

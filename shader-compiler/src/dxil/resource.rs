@@ -9,7 +9,7 @@ use crate::dxbc::declare::add_sample_places;
 use crate::dxbc::resource::{image_size, sample_place};
 use crate::ir::{
     Access, Alu, AtomicOperation, BindingClass, Dimension, Few, ImageAccess, ImageQuery,
-    ImageShape, Kind, Level, Resource, Sample, SampleKind, Space, Value, Width,
+    ImageShape, Kind, Level, Number, Resource, Sample, SampleKind, Space, Value, Width,
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -311,9 +311,10 @@ impl Lower<'_, Dxil<'_>> {
     ) -> Result<Vec<Value>, Error> {
         let handle = self.handle(builder, call, 1)?;
         let sampler = self.handle(builder, call, 2)?.resource;
-        let shape = ImageShape {
-            arrayed: handle.image()?.arrayed && operation != 81,
-            ..handle.image()?
+        let shape = handle.image()?;
+        let axes = match operation {
+            81 => shape.offsets(),
+            _ => shape.coordinates(),
         };
         let is_gather = matches!(operation, 73 | 74 | 223);
         let mut request = Sample {
@@ -321,7 +322,8 @@ impl Lower<'_, Dxil<'_>> {
             image: handle.resource,
             sampler: Some(sampler),
             shape,
-            coordinates: self.along(builder, call, 3, shape.coordinates(), true)?,
+            number: self.number(call.result, handle),
+            coordinates: self.along(builder, call, 3, axes, true)?,
             level: Level::Implicit,
             compare: None,
             offset: Few::EMPTY,
@@ -459,6 +461,7 @@ impl Lower<'_, Dxil<'_>> {
             .map(|component| {
                 let gather = Sample {
                     kind: SampleKind::Gather(component),
+                    number: Number::Unsigned,
                     ..request.clone()
                 };
                 builder.several(Kind::Sample(Box::new(gather)), Width::W32, MOST_COMPONENTS)
@@ -474,22 +477,29 @@ impl Lower<'_, Dxil<'_>> {
         Ok(found)
     }
 
-    /// A texel of a storage image, its coordinates in the arguments from `first` on.
+    /// What the texels of `handle` are, read or written as LLVM's type `of`.
+    fn number(&self, of: u32, handle: Handle) -> Number {
+        Number::new(self.is_float(of), handle.is_signed)
+    }
+
+    /// A texel of a storage image, its coordinates in the arguments from `first` on; it is read
+    /// or written as LLVM's type `of`.
     fn texel(
         &mut self,
         builder: &mut Builder,
         call: &Call<'_>,
         handle: Handle,
         first: usize,
-        sample: Option<Value>,
+        of: u32,
     ) -> Result<Box<ImageAccess>, Error> {
         let shape = handle.image()?;
         Ok(Box::new(ImageAccess {
             image: handle.resource,
             shape,
+            number: self.number(of, handle),
             format: None,
-            coordinates: self.along(builder, call, first, shape.coordinates(), false)?,
-            sample: sample.filter(|_| shape.multisampled),
+            coordinates: self.along(builder, call, first, shape.texel_coordinates(), false)?,
+            sample: None,
             access: handle.access,
         }))
     }
@@ -551,7 +561,8 @@ impl Lower<'_, Dxil<'_>> {
             58 | 59 => self.constants(builder, operation, call, handle),
             66 if handle.is_storage() => {
                 let sample = self.said(builder, call, 2)?;
-                let texel = self.texel(builder, call, handle, 3, sample)?;
+                let mut texel = self.texel(builder, call, handle, 3, call.result)?;
+                texel.sample = sample.filter(|_| texel.shape.multisampled);
                 let found = builder.several(Kind::ReadImage(texel), Width::W32, MOST_COMPONENTS);
                 self.returned(builder, call, handle, found, None)
             }
@@ -574,16 +585,19 @@ impl Lower<'_, Dxil<'_>> {
                     225 => self.said(builder, call, 10)?,
                     _ => None,
                 };
-                let texel = self.texel(builder, call, handle, 2, sample)?;
+                let of = call.parameters.get(5).copied().ok_or(Error::Malformed)?;
+                let mut texel = self.texel(builder, call, handle, 2, of)?;
+                texel.sample = sample.filter(|_| texel.shape.multisampled);
                 self.write_texel(builder, call, handle, texel, 5)
             }
             69 if matches!(handle.form, Form::Image(_)) => {
-                let texel = self.texel(builder, call, handle, 2, None)?;
+                let of = call.parameters.get(4).copied().ok_or(Error::Malformed)?;
+                let texel = self.texel(builder, call, handle, 2, of)?;
                 self.write_texel(builder, call, handle, texel, 4)
             }
             68 if matches!(handle.form, Form::Image(_)) => match handle.is_storage() {
                 true => {
-                    let texel = self.texel(builder, call, handle, 2, None)?;
+                    let texel = self.texel(builder, call, handle, 2, call.result)?;
                     let kind = Kind::ReadImage(texel);
                     let found = builder.several(kind, Width::W32, MOST_COMPONENTS);
                     self.returned(builder, call, handle, found, None)
@@ -653,6 +667,7 @@ impl Lower<'_, Dxil<'_>> {
             image: handle.resource,
             sampler: None,
             shape,
+            number: self.number(call.result, handle),
             coordinates: self.along(builder, call, first, shape.coordinates(), false)?,
             level: Level::Base,
             compare: None,
@@ -863,7 +878,7 @@ impl Lower<'_, Dxil<'_>> {
         let value = self.scalar(builder, call, value)?;
         let kind = match handle.form {
             Form::Image(_) => Kind::AtomicImage {
-                image: self.texel(builder, call, handle, first, None)?,
+                image: self.texel(builder, call, handle, first, call.result)?,
                 operation: effect,
                 value,
                 compare,

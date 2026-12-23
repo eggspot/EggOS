@@ -223,24 +223,24 @@ and for what the code is built from.
   hand, the next few issues, and facts that took effort to find. A few dozen lines, not a history.
 
 **The flow**
-1. **Pick** an open `P0` or `P1` bug first (never one labelled `needs-owner`), then the open goal with the lowest
-   number:
-   `gh issue list --label goal --state open`. Stay on that goal until every line is done. When you start one, compare it
-   with the system it names (the Windows, macOS or Android documentation, for example) and
-   add every missing feature to the checklist, so the list is the whole goal.
-2. **Write the whole goal, code and tests,** in the largest groups the work allows: read what a group of lines needs
-   in one or two messages, design it as one change, and write all of it. Never one line, then a commit, then the next.
-   Nothing is built or tested until all of the goal is written.
-3. **Commit a group at a time.** The subject says what was built; the body says the choices made and why and names any
-   source learned from (also in the module's NOTICE file); the last line is `Part of #<goal>`. Tick the lines in the
-   same command (`gh issue edit <goal> --body-file <file>`). The commit that finishes the last line ends with
-   `Closes #<goal>`.
+1. **All open goals are one task** (owner, 2026-12-23). Take an open `P0` or `P1` bug first (never one labelled
+   `needs-owner`). Then list the goals with `gh issue list --label goal --state open`, compare every one of them with
+   the systems it names (the Windows, macOS, Android or console documentation, for example) in one go, and add every
+   missing feature to its checklist, so the lists are the whole work before the writing goes on.
+2. **Write every line of every goal, code and tests,** lowest goal number first, with no stop between goals. Read what a
+   section of a goal needs in one or two messages, design it as one change, and write all of it. Never one line, then a
+   commit, then the next. Nothing is reviewed, built or tested until every goal is written. Then come two review rounds,
+   once, over the code of all goals, and only then the tests.
+3. **Commits are only saves,** a whole section of a goal at a time. The subject says what was built; the body says the
+   choices made and why and names any source learned from (also in the module's NOTICE file); the last line is
+   `Part of #<goal>`. Tick the lines in the same command (`gh issue edit <goal> --body-file <file>`). A goal whose lines
+   are all written gets the label `code written (unbuilt)` and stays open. The commit with the second review round's
+   fixes ends with a `Closes #<goal>` line for each goal.
 4. **Found more to do?** Add a line to the goal's checklist. Never a new issue, and never a "Left:", "Not yet" or
    "Follow-up" line in Markdown or code.
 5. **Code-only mode:** commit subjects start with "Code written, unbuilt:" and contain `[skip ci]`
-   as before. After the goal closes, label it: `gh issue edit <n> --add-label
-   "code written (unbuilt)"`. The build-and-fix pass works from
-   `gh issue list --label "code written (unbuilt)" --state closed` and removes the label once that
+   as before. The build-and-fix pass works from
+   `gh issue list --label "code written (unbuilt)" --state all` and removes the label once that
    code builds and its tests pass, reopening the issue if it doesn't.
 6. **A milestone is finished** when every goal line under its heading is ticked: close the GitHub milestone and
    follow "Releases" below.

@@ -21,3 +21,8 @@ All code here is EggOS's own. These sources were read for how things work:
   specification's rules for linking, and the extension texts in the Khronos registry: `src/glsl/`.
 - Microsoft's HLSL language reference, its rules for packing constant buffers among them:
   `src/hlsl/`.
+- Torbjörn Granlund and Peter Montgomery, "Division by Invariant Integers using Multiplication"
+  (PLDI 1994), and the way LLVM's AMDGPU back end divides integers by a float's reciprocal and
+  corrects the quotient: `src/passes/lower/integers.rs`.
+- The Vulkan specification's appendix on the SPIR-V environment, with the capabilities each
+  instruction needs: `src/spirv/write/`.

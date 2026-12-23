@@ -189,7 +189,13 @@ impl Builder {
     /// Arithmetic whose result has the width of its arguments, or is a truth value for a
     /// comparison.
     pub fn alu(&mut self, alu: Alu, arguments: &[Value]) -> Value {
-        let width = match alu {
+        let width = self.natural_width(alu, arguments);
+        self.alu_to(alu, arguments, width)
+    }
+
+    /// The width [`Self::alu`] gives its result.
+    pub(crate) fn natural_width(&self, alu: Alu, arguments: &[Value]) -> Width {
+        match alu {
             _ if alu.is_comparison() => Width::Bool,
             Alu::Select => self.width(arguments[1]),
             Alu::FExponent
@@ -200,8 +206,7 @@ impl Builder {
             Alu::Join => twice(self.width(arguments[0])),
             Alu::Low | Alu::High => half(self.width(arguments[0])),
             _ => self.width(arguments[0]),
-        };
-        self.alu_to(alu, arguments, width)
+        }
     }
 
     /// `a + b`, floats.

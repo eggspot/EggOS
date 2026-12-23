@@ -2,7 +2,7 @@
 
 use super::Error;
 use super::module::{Id, Module, decoration};
-use crate::ir::{Dimension, ImageShape, TexelFormat, TexelKind, Width};
+use crate::ir::{Dimension, ImageShape, Number, TexelFormat, TexelKind, Width};
 use alloc::vec::Vec;
 
 /// The kinds of memory a pointer points to, by SPIR-V's numbers.
@@ -15,6 +15,7 @@ pub(crate) mod class {
     pub const PRIVATE: u32 = 6;
     pub const FUNCTION: u32 = 7;
     pub const PUSH_CONSTANT: u32 = 9;
+    pub const IMAGE: u32 = 11;
     pub const STORAGE_BUFFER: u32 = 12;
     pub const PHYSICAL_STORAGE_BUFFER: u32 = 5349;
     pub const CALLABLE_DATA: u32 = 5328;
@@ -45,6 +46,7 @@ pub(super) struct Member {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ImageType {
     pub shape: ImageShape,
+    pub number: Number,
     pub is_storage: bool,
     /// Reads the attachment being drawn to, at the fragment's own place.
     pub is_attachment: bool,
@@ -439,8 +441,8 @@ impl Types {
     }
 }
 
-/// The image type `OpTypeImage`'s words after its sampled type say.
-pub(super) fn image_type(words: &[u32]) -> Result<ImageType, Error> {
+/// The image type `OpTypeImage`'s words after its sampled type say; its texels are `number`.
+pub(super) fn image_type(words: &[u32], number: Number) -> Result<ImageType, Error> {
     let &[
         dimension,
         _depth,
@@ -468,6 +470,7 @@ pub(super) fn image_type(words: &[u32]) -> Result<ImageType, Error> {
     };
     Ok(ImageType {
         shape,
+        number,
         is_storage: sampled == 2 && !is_attachment,
         is_attachment,
         format: format_of(format),

@@ -9,14 +9,15 @@ mod memory;
 mod module;
 mod stage;
 mod types;
+mod write;
 
 #[cfg(test)]
 mod tests;
 
 use crate::builder::Builder;
 use crate::ir::{
-    BindingClass, DepthPromise, Few, Kind, Label, Local, Shader, Spacing, Stage, Topology, Value,
-    Width,
+    BindingClass, DepthPromise, Few, Kind, Label, Local, Number, Quads, Shader, Spacing, Stage,
+    Topology, Value, Width,
 };
 use crate::passes::{optimise, repair_scopes};
 use crate::structure::{Blocks, Exit, structure};
@@ -32,9 +33,11 @@ use types::{Type, Types, class};
 pub(crate) mod numbers {
     pub(crate) use super::module::{decoration, op};
     pub(crate) use super::types::class;
+    pub(crate) use super::write::{put, text_words};
 }
 
 pub(crate) use module::model_of;
+pub use write::{HEAP_SET, HeapBinding, Host, Root, Unwritable, write};
 
 /// Why a module can't be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,7 +339,11 @@ impl<'a> Translator<'a> {
                     },
                 }
             }
-            25 => Type::Image(types::image_type(instruction.rest(2))?),
+            25 => {
+                let (is_float, is_signed) = self.types.number(instruction.word(1)?)?;
+                let number = Number::new(is_float, is_signed);
+                Type::Image(types::image_type(instruction.rest(2), number)?)
+            }
             26 => Type::Sampler,
             27 => match self.types.get(instruction.word(1)?)? {
                 Type::Image(image) => Type::SampledImage(*image),
@@ -496,7 +503,13 @@ impl<'a> Translator<'a> {
                 5269 => execution.output = Topology::Lines,
                 5270 => execution.primitives = number(0)?,
                 5298 => execution.output = Topology::Triangles,
-                5289 | 5290 => self.has_derivatives = true,
+                5289 | 5290 => {
+                    self.has_derivatives = true;
+                    execution.quads = match mode {
+                        5289 => Quads::Square,
+                        _ => Quads::Row,
+                    };
+                }
                 5366..=5371 => execution.ordered_fragments = true,
                 _ => {}
             }
