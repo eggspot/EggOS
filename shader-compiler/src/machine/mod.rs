@@ -8,11 +8,16 @@
 //! `beside` the further ones the machine itself runs into, which only uniform files follow.
 
 pub(crate) mod allocate;
+#[cfg(test)]
+pub(crate) mod cases;
+pub(crate) mod clean;
+pub(crate) mod follow;
 pub(crate) mod liveness;
 pub(crate) mod moves;
 pub(crate) mod schedule;
 #[cfg(test)]
 mod tests;
+pub(crate) mod uniform;
 
 use alloc::vec::Vec;
 
@@ -176,7 +181,7 @@ impl<I: Instruction> Step<I> {
 
     /// Whether what it writes to virtual register `number`, of `size` units, is all of it.
     pub(crate) fn defines_whole(&self, number: u32, size: u8) -> bool {
-        let mut written = 0u64;
+        let mut written = 0u128;
         self.registers(&mut |register, role| {
             if let Place::Virtual { number: of, part } = register.place
                 && of == number
@@ -190,10 +195,10 @@ impl<I: Instruction> Step<I> {
 }
 
 /// A bit for each of `size` units from `first` on.
-const fn units(first: u8, size: u8) -> u64 {
+const fn units(first: u8, size: u8) -> u128 {
     match size {
         0 => 0,
-        _ => (u64::MAX >> (64 - size as u32)) << first,
+        _ => (u128::MAX >> (128 - size as u32)) << first,
     }
 }
 

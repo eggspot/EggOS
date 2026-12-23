@@ -25,6 +25,7 @@ mod stages;
 mod tests;
 mod waits;
 
+pub use crate::passes::hardware::POINT_COORDINATE;
 pub use prepare::Passed;
 use prepare::{Prepared, own, prepare};
 
@@ -45,9 +46,6 @@ use encode::EncodeError;
 use glue::{AmdMover, AmdTiming, VECTOR_UNITS, WHOLE_FOR_VALUES};
 use instruction::{AmdInstruction, EXEC, SCALAR, VECTOR, WHOLE};
 use select::{Held, Selector};
-
-/// The input slot of a fragment shader for its place in a point, which the hardware makes.
-pub const POINT_COORDINATE: Slot = 120;
 
 /// A family of GPUs with the same instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

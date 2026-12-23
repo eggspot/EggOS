@@ -7,8 +7,9 @@ use super::instruction::{
 };
 use super::opcodes::{Format, Opcode};
 use crate::machine::allocate::{Mover, Scratch};
+use crate::machine::clean::{count_reads, is_read, virtual_of};
 use crate::machine::schedule::{Order, Timing};
-use crate::machine::{Place, Program, Register, Role, Source, Step};
+use crate::machine::{Program, Register, Role, Source, Step};
 use alloc::vec::Vec;
 
 /// The registers of [`WHOLE`] a shader's own instructions may use; those after them hold the
@@ -290,33 +291,6 @@ impl Timing<AmdInstruction> for AmdTiming {
     fn is_jump(&self, instruction: &AmdInstruction) -> bool {
         instruction.is_jump()
     }
-}
-
-fn virtual_of(register: Register) -> Option<usize> {
-    match register.place {
-        Place::Virtual { number, .. } => Some(number as usize),
-        Place::Fixed(_) => None,
-    }
-}
-
-/// How often each virtual register is read.
-pub(super) fn count_reads(program: &Program<AmdInstruction>) -> Vec<u32> {
-    let mut reads = alloc::vec![0; program.virtuals.len()];
-    for step in program.blocks.iter().flat_map(|block| &block.steps) {
-        step.registers(&mut |register, role| {
-            if let Some(number) = virtual_of(register)
-                && matches!(role, Role::Use | Role::LateUse | Role::Update)
-            {
-                reads[number] += 1;
-            }
-        });
-    }
-    reads
-}
-
-/// Whether a result is read by anything but the instruction itself.
-fn is_read(register: Register, reads: &[u32], by_itself: u32) -> bool {
-    virtual_of(register).is_none_or(|number| reads[number] > by_itself)
 }
 
 /// Drops the instructions and moves whose results nothing reads.

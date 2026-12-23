@@ -8,7 +8,8 @@ use super::instruction::{
     AmdInstruction, Details, EXEC, FLAGS, M0, NULL, Operand, SCALAR, SCC, VECTOR,
 };
 use super::opcodes::{Format, Opcode};
-use crate::machine::{Instruction, Program, Register, Role, Step};
+use crate::machine::follow::{Follower, follow};
+use crate::machine::{Program, Register, Role, Step};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
@@ -23,63 +24,6 @@ type Unit = (u8, u16);
 fn units(register: Register) -> impl Iterator<Item = Unit> {
     let first = register.at();
     (first..first + u16::from(register.size)).map(move |at| (register.file, at))
-}
-
-/// Something followed through the blocks of a program.
-trait Follower: Clone {
-    /// Takes in what is so when another block comes before as well; whether that changed it.
-    fn meet(&mut self, other: &Self) -> bool;
-
-    /// Goes past `own`, and puts what must come before it into `before`; whether it stays.
-    fn pass(&mut self, own: &mut AmdInstruction, before: &mut Vec<AmdInstruction>) -> bool;
-}
-
-fn follow<F: Follower>(program: &mut Program<AmdInstruction>, start: F) {
-    let mut entering: Vec<Option<F>> = alloc::vec![None; program.blocks.len()];
-    entering[0] = Some(start);
-    let mut is_changed = true;
-    let mut ignored = Vec::new();
-    while core::mem::take(&mut is_changed) {
-        for index in 0..program.blocks.len() {
-            let Some(mut state) = entering[index].clone() else {
-                continue;
-            };
-            let block = &program.blocks[index];
-            for step in &block.steps {
-                if let Step::Own(own) = step {
-                    state.pass(&mut own.clone(), &mut ignored);
-                }
-            }
-            ignored.clear();
-            for &next in block.next.iter().chain(&block.beside) {
-                match &mut entering[next as usize] {
-                    Some(known) => is_changed |= known.meet(&state),
-                    unknown => {
-                        *unknown = Some(state.clone());
-                        is_changed = true;
-                    }
-                }
-            }
-        }
-    }
-    for (block, state) in program.blocks.iter_mut().zip(entering) {
-        let Some(mut state) = state else {
-            continue;
-        };
-        let mut steps = Vec::with_capacity(block.steps.len());
-        let mut before = Vec::new();
-        for step in core::mem::take(&mut block.steps) {
-            let Step::Own(mut own) = step else {
-                continue;
-            };
-            let stays = state.pass(&mut own, &mut before);
-            steps.extend(before.drain(..).map(Step::Own));
-            if stays {
-                steps.push(Step::Own(own));
-            }
-        }
-        block.steps = steps;
-    }
 }
 
 /// The counters the hardware keeps, as generation 12 has them; earlier ones put some together.
@@ -270,7 +214,7 @@ impl Memory {
     }
 }
 
-impl Follower for Memory {
+impl Follower<AmdInstruction> for Memory {
     fn meet(&mut self, other: &Self) -> bool {
         let mut is_changed = false;
         for (mine, theirs) in self.owed.iter_mut().zip(&other.owed) {
@@ -362,7 +306,7 @@ impl Counted {
 
 const ANY: Unit = (u8::MAX, 0);
 
-impl Follower for Counted {
+impl Follower<AmdInstruction> for Counted {
     fn meet(&mut self, other: &Self) -> bool {
         let mut is_changed = false;
         for (&key, &since) in &other.since {
@@ -686,7 +630,7 @@ impl Unsettled {
     }
 }
 
-impl Follower for Unsettled {
+impl Follower<AmdInstruction> for Unsettled {
     fn meet(&mut self, other: &Self) -> bool {
         let old = self.clone();
         self.read_by_memory.extend(&other.read_by_memory);

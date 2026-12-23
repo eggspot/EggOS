@@ -31,3 +31,10 @@ All code here is EggOS's own. These sources were read for how things work:
 - The way Mesa's RADV and ACO set up a shader's registers, share a wave's branches between lanes,
   wait for memory, keep clear of hazards, export from primitive shaders and hand attributes on
   through memory: `src/amd/`. No code or table was copied.
+- Intel's programmer's reference manuals for its GPUs (Skylake to Xe2): the instructions, their
+  encodings, the messages to the sampler, the memory units and the render targets, and what the
+  hardware puts in registers before a thread starts: `src/intel/`.
+- The way Mesa's Intel compiler lays out registers, splits instructions, says what each waits for
+  from generation 12 on, and brings lanes together again: `src/intel/`. The bytes its assembler
+  tests expect for generation 9 are checked against in `src/intel/tests.rs`. No code or table was
+  copied.

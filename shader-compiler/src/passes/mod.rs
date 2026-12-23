@@ -8,6 +8,7 @@ mod clean;
 mod divergence;
 mod exits;
 mod flatten;
+pub(crate) mod hardware;
 mod layout;
 mod lower;
 mod promote;
