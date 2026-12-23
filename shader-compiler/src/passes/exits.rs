@@ -14,6 +14,14 @@ struct Gatherer {
     end: Label,
 }
 
+/// Takes out the colours there is no target for, after [`gather_outputs`].
+pub(crate) fn drop_absent_colours(shader: &mut Shader, targets: &[bool; 8]) {
+    let is_absent = |slot: Slot| targets.get(usize::from(slot)) == Some(&false);
+    shader.body.operations.retain(
+        |operation| !matches!(&operation.kind, Kind::WriteOutput { slot, .. } if is_absent(*slot)),
+    );
+}
+
 /// Turns the outputs into local arrays that are written out where the shader ends, and every
 /// return into a way to that place. The slots are known: [`super::lower`] has been there.
 pub fn gather_outputs(shader: &mut Shader) {

@@ -8,6 +8,7 @@ use super::instruction::{AmdInstruction, Details, Operand, SCALAR};
 use super::opcodes::Opcode;
 use super::select::{Held, Selector, units};
 use crate::ir::{Kind, Label, Operation, Region, Results, Value};
+use crate::machine::turns::is_empty;
 use crate::machine::{Register, Step};
 use alloc::vec::Vec;
 
@@ -547,14 +548,6 @@ impl Selector<'_> {
             }
         }
     }
-}
-
-/// Whether a region does nothing and gives nothing.
-fn is_empty(region: &Region) -> bool {
-    region
-        .operations
-        .iter()
-        .all(|operation| matches!(&operation.kind, Kind::Yield(values) if values.is_empty()))
 }
 
 /// Whether running a region with no lanes costs less than a jump over it.

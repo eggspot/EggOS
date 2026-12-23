@@ -9,6 +9,7 @@ use super::instruction::{Across, IntelInstruction, Operand, Predicate, SCALAR, T
 use super::opcodes::{Condition, Opcode};
 use super::select::{Held, Selector, words_of};
 use crate::ir::{Kind, Label, Operation, Region, Results, Value};
+use crate::machine::turns::is_empty;
 use crate::machine::{Register, Step};
 use alloc::vec::Vec;
 
@@ -707,12 +708,4 @@ impl Selector<'_> {
             }
         }
     }
-}
-
-/// Whether a region does nothing and gives nothing.
-fn is_empty(region: &Region) -> bool {
-    region
-        .operations
-        .iter()
-        .all(|operation| matches!(&operation.kind, Kind::Yield(values) if values.is_empty()))
 }

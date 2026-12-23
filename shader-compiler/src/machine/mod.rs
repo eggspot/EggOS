@@ -17,6 +17,7 @@ pub(crate) mod moves;
 pub(crate) mod schedule;
 #[cfg(test)]
 mod tests;
+pub(crate) mod turns;
 pub(crate) mod uniform;
 
 use alloc::vec::Vec;
@@ -88,6 +89,8 @@ pub(crate) struct Virtual {
     pub size: u8,
     /// Its first unit's number is a multiple of this.
     pub align: u8,
+    /// It lies among this many first units of its file, or anywhere when there are fewer.
+    pub reach: u16,
     /// Whether it must stay in registers: it is what a spilled one is loaded into.
     pub is_kept: bool,
 }
@@ -244,7 +247,19 @@ impl<I> Program<I> {
 
     /// A new virtual register.
     pub(crate) fn define(&mut self, file: u8, size: u8, align: u8) -> Register {
-        define(&mut self.virtuals, file, size, align, false)
+        self.define_within(file, size, align, u16::MAX)
+    }
+
+    /// The same among the first `reach` units of its file.
+    pub(crate) fn define_within(&mut self, file: u8, size: u8, align: u8, reach: u16) -> Register {
+        let register = Virtual {
+            file,
+            size,
+            align,
+            reach,
+            is_kept: false,
+        };
+        define(&mut self.virtuals, register)
     }
 
     /// Adds a step to the last block.
@@ -282,18 +297,13 @@ fn add(list: &mut Vec<u32>, to: u32) {
     }
 }
 
-fn define(virtuals: &mut Vec<Virtual>, file: u8, size: u8, align: u8, is_kept: bool) -> Register {
+fn define(virtuals: &mut Vec<Virtual>, register: Virtual) -> Register {
     let number = crate::ir::number(virtuals.len());
-    virtuals.push(Virtual {
-        file,
-        size,
-        align,
-        is_kept,
-    });
+    virtuals.push(register);
     Register {
         place: Place::Virtual { number, part: 0 },
-        file,
-        size,
+        file: register.file,
+        size: register.size,
     }
 }
 

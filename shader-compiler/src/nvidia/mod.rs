@@ -34,8 +34,8 @@ use crate::machine::allocate::allocate;
 use crate::machine::schedule::schedule;
 use crate::machine::{Program, clean};
 use crate::passes::{
-    Divergence, carry_truths_as_words, gather_outputs, lower, optimise, order_quads, place_arrays,
-    place_samples, remove_dead, write_out_scans,
+    Divergence, carry_truths_as_words, drop_absent_colours, gather_outputs, lower, optimise,
+    order_quads, place_arrays, place_samples, remove_dead, write_out_scans,
 };
 use alloc::vec::Vec;
 use glue::{NvidiaMover, NvidiaTiming};
@@ -244,7 +244,7 @@ fn simplified(
     lower(&mut shader, &machine);
     gather_outputs(&mut shader);
     if shader.stage == Stage::Fragment {
-        stages::drop_absent_colours(&mut shader, &options.targets);
+        drop_absent_colours(&mut shader, &options.targets);
     }
     let prepared = prepare(&mut shader, options)?;
     optimise(&mut shader);

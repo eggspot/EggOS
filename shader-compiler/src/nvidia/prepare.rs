@@ -8,10 +8,9 @@ use crate::ir::{
     Access, Alu, Dimension, Few, ImageAccess, Interpolation, Kind, Level, Resource, Sample, Shader,
     Slot, Space, Stage, SystemValue, Value, Varying, Width, slot,
 };
-use crate::passes::SAMPLE_PLACES;
 use crate::passes::hardware::{
-    self, Hardware, POINT_COORDINATE, Way, ask, ask_several, is_of_other_stages, keep_least_level,
-    level_of,
+    self, Hardware, POINT_COORDINATE, Way, ask, ask_several, index_in_workgroup,
+    is_of_other_stages, keep_least_level, level_of, place_of_sample,
 };
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
@@ -235,20 +234,11 @@ impl NvidiaHardware<'_> {
 
     /// Where the invocation is in its pixel, along one axis.
     fn within_pixel(&self, builder: &mut Builder, axis: u8) -> Value {
-        const SIXTEENTHS: f64 = 16.0;
         if !self.is_by_sample || self.options.samples <= 1 {
             return builder.float(0.5, Width::W32);
         }
-        let order = self.options.samples.trailing_zeros() as usize;
-        let places: Vec<Value> = SAMPLE_PLACES[order.min(SAMPLE_PLACES.len() - 1)]
-            .iter()
-            .map(|place| {
-                let at = f64::from(place[usize::from(axis)]) / SIXTEENTHS;
-                builder.float(at, Width::W32)
-            })
-            .collect();
         let sample = Self::sample_number(builder);
-        crate::formulas::choose(builder, &places, sample)
+        place_of_sample(builder, self.options.samples, sample, axis)
     }
 
     fn local_place(&self, builder: &mut Builder, axis: u8) -> Value {
@@ -259,11 +249,8 @@ impl NvidiaHardware<'_> {
     }
 
     fn local_index(&self, builder: &mut Builder) -> Value {
-        let [x, y, z] = [0, 1, 2].map(|axis| self.local_place(builder, axis));
-        let rows = builder.imul_constant(z, self.workgroup[1]);
-        let rows = builder.iadd(rows, y);
-        let before = builder.imul_constant(rows, self.workgroup[0]);
-        builder.iadd(before, x)
+        let place = [0, 1, 2].map(|axis| self.local_place(builder, axis));
+        index_in_workgroup(builder, place, self.workgroup)
     }
 
     /// Whether changes of a place in `sample` must become a level: the texture unit takes them

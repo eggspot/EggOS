@@ -73,14 +73,6 @@ impl Written {
     }
 }
 
-/// Takes out the colours there is no target for.
-pub(super) fn drop_absent_colours(shader: &mut Shader, targets: &[bool; 8]) {
-    let is_absent = |slot: Slot| slot < COLOUR_SLOTS && !targets[usize::from(slot)];
-    shader.body.operations.retain(
-        |operation| !matches!(&operation.kind, Kind::WriteOutput { slot, .. } if is_absent(*slot)),
-    );
-}
-
 impl Selector<'_> {
     /// Hands on what the shader wrote and ends it.
     pub(super) fn finish(&mut self) {

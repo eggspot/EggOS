@@ -48,7 +48,14 @@ pub(crate) struct Scratch<'a>(&'a mut Vec<Virtual>);
 
 impl Scratch<'_> {
     pub(crate) fn define(&mut self, file: u8, size: u8, align: u8) -> Register {
-        define(self.0, file, size, align, true)
+        let register = Virtual {
+            file,
+            size,
+            align,
+            reach: u16::MAX,
+            is_kept: true,
+        };
+        define(self.0, register)
     }
 }
 
@@ -198,9 +205,16 @@ impl Allocator<'_> {
         Some(holders)
     }
 
+    /// How many units of its file `register` may lie among.
+    fn units_for(&self, register: Virtual) -> u16 {
+        self.files[usize::from(register.file)]
+            .units
+            .min(register.reach)
+    }
+
     fn fits(&self, number: u32, at: i32) -> Option<u16> {
         let register = self.virtuals[number as usize];
-        let units = self.files[usize::from(register.file)].units;
+        let units = self.units_for(register);
         let at = u16::try_from(at).ok()?;
         (at % u16::from(register.align) == 0 && at + u16::from(register.size) <= units)
             .then_some(at)
@@ -254,7 +268,7 @@ impl Allocator<'_> {
             return Some(BTreeSet::new());
         }
         let register = self.virtuals[number as usize];
-        let units = self.files[usize::from(register.file)].units;
+        let units = self.units_for(register);
         let mut best: Option<(u64, u16, BTreeSet<u32>)> = None;
         for at in (0..units).step_by(usize::from(register.align)) {
             if at + u16::from(register.size) > units {
@@ -511,7 +525,11 @@ fn keep_in_memory<I: Instruction>(
                 continue;
             }
             is_read |= is_written && !step.defines_whole(number, old.size);
-            let new = define(virtuals, old.file, old.size, old.align, true);
+            let kept = Virtual {
+                is_kept: true,
+                ..old
+            };
+            let new = define(virtuals, kept);
             if is_read {
                 match &repeated {
                     Some(repeated) => {

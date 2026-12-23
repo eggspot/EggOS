@@ -4,6 +4,7 @@
 //! [`Hardware`].
 
 use super::rewrite::{Rewriter, rewrite};
+use super::samples::SAMPLE_PLACES;
 use crate::builder::Builder;
 use crate::ir::{
     Alu, Derivative, Dimension, Few, ImageAccess, ImageQuery, InputPlace, Interpolation, Kind,
@@ -191,6 +192,40 @@ pub(crate) fn as_word(builder: &mut Builder, value: Value, number: Number) -> Va
         (_, Number::Signed) => builder.alu_to(Alu::SToS, &[value], Width::W32),
         _ => builder.alu_to(Alu::UToU, &[value], Width::W32),
     }
+}
+
+/// Where `sample` is in a pixel of so many samples along one axis, from its corner.
+pub(crate) fn place_of_sample(
+    builder: &mut Builder,
+    samples: u32,
+    sample: Value,
+    axis: u8,
+) -> Value {
+    const SIXTEENTHS: f64 = 16.0;
+    if samples <= 1 {
+        return builder.float(0.5, Width::W32);
+    }
+    let order = samples.trailing_zeros() as usize;
+    let places: Vec<Value> = SAMPLE_PLACES[order.min(SAMPLE_PLACES.len() - 1)]
+        .iter()
+        .map(|place| {
+            let at = f64::from(place[usize::from(axis)]) / SIXTEENTHS;
+            builder.float(at, Width::W32)
+        })
+        .collect();
+    crate::formulas::choose(builder, &places, sample)
+}
+
+/// The number of the invocation at `place` of a workgroup of this size.
+pub(crate) fn index_in_workgroup(
+    builder: &mut Builder,
+    [x, y, z]: [Value; 3],
+    workgroup: [u32; 3],
+) -> Value {
+    let rows = builder.imul_constant(z, workgroup[1]);
+    let rows = builder.iadd(rows, y);
+    let before = builder.imul_constant(rows, workgroup[0]);
+    builder.iadd(before, x)
 }
 
 /// Rewrites `shader` for what `hardware` hands it.

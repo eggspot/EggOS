@@ -43,3 +43,8 @@ All code here is EggOS's own. These sources were read for how things work:
   header and the words checked against in `src/nvidia/tests.rs`: `src/nvidia/`.
 - The way Mesa's NAK encodes NVIDIA's instructions, brings lanes together again, and says how long
   a result takes and what waits for a counter: `src/nvidia/`. No code or table was copied.
+- The freedreno project's documentation of Adreno's instruction sets and registers (its XML
+  descriptions) and the way Mesa's ir3 compiler waits between instructions, has parted lanes
+  meet, computes constants before a draw and shares registers between lanes: `src/adreno/`. The
+  words its disassembler's tests know are checked against in `src/adreno/tests.rs`. No code or
+  table was copied.

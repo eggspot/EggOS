@@ -26,6 +26,7 @@ pub use arrays::place_arrays;
 pub use buffers::{BUFFER_DESCRIPTOR_BYTES, Bounds, lower_buffers};
 pub use clean::remove_dead;
 pub use divergence::Divergence;
+pub(crate) use exits::drop_absent_colours;
 pub use exits::gather_outputs;
 pub use flatten::flatten_small_branches;
 pub use layout::{Placement, UnknownBinding, bindings_of, layout};
