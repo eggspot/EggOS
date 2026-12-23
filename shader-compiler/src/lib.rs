@@ -1,7 +1,8 @@
 //! The shader compiler (#240): every shader language a program brings goes into one form of
 //! ours ([`ir`]), is made smaller by [`passes`], which also spell out what a machine can't do,
-//! and leaves as a GPU's own machine code, or as SPIR-V for a virtual GPU ([`spirv::write`]). [`evaluate`] runs the form on the CPU: the software device's base,
-//! and the proof in tests that a front end and a pass kept a shader's meaning.
+//! and leaves as a GPU's own machine code ([`amd`]), or as SPIR-V for a virtual GPU
+//! ([`spirv::write`]). [`evaluate`] runs the form on the CPU: the software device's base, and
+//! the proof in tests that a front end and a pass kept a shader's meaning.
 //!
 //! A front end of compiled shaders ([`spirv`], [`dxbc`], [`dxso`], [`dxil`]) writes what it reads
 //! through a [`builder::Builder`], registers and variables as local arrays, and control flow with
@@ -13,6 +14,7 @@
 
 extern crate alloc;
 
+pub mod amd;
 pub mod bitcode;
 pub mod builder;
 pub mod check;
@@ -25,6 +27,7 @@ pub mod formulas;
 pub mod glsl;
 pub mod hlsl;
 pub mod ir;
+mod machine;
 pub mod passes;
 pub mod source;
 pub mod spirv;

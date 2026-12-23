@@ -262,7 +262,8 @@ fn in_memory(width: Width, bits: u64) -> u64 {
     }
 }
 
-fn combine_alu(combine: Combine) -> Alu {
+/// The arithmetic that combines two values.
+pub(crate) fn combine_alu(combine: Combine) -> Alu {
     match combine {
         Combine::IAdd => Alu::IAdd,
         Combine::FAdd => Alu::FAdd,

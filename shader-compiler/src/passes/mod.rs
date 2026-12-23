@@ -2,27 +2,41 @@
 //! turned into values, dead code dropped, known results computed, bindings laid out in tables,
 //! and what a GPU lacks written with what it has.
 
+mod arrays;
 mod buffers;
 mod clean;
+mod divergence;
+mod exits;
 mod flatten;
 mod layout;
 mod lower;
 mod promote;
-mod rewrite;
+mod quads;
+pub(crate) mod rewrite;
+mod samples;
+mod scans;
 mod scopes;
 mod simplify;
 mod tails;
+mod truths;
 mod varyings;
 
+pub use arrays::place_arrays;
 pub use buffers::{BUFFER_DESCRIPTOR_BYTES, Bounds, lower_buffers};
 pub use clean::remove_dead;
+pub use divergence::Divergence;
+pub use exits::gather_outputs;
 pub use flatten::flatten_small_branches;
 pub use layout::{Placement, UnknownBinding, bindings_of, layout};
 pub use lower::{Ability, Machine, Offsets, lower};
 pub use promote::promote_locals;
+pub use quads::order_quads;
+pub use samples::{SAMPLE_PLACES, place_samples};
+pub use scans::write_out_scans;
 pub use scopes::repair_scopes;
 pub use simplify::simplify;
 pub use tails::nest_exits;
+pub use truths::carry_truths_as_words;
 pub use varyings::drop_unused_varyings;
 
 use crate::ir::Shader;

@@ -10,7 +10,7 @@ mod memory;
 #[cfg(test)]
 mod tests;
 
-use super::rewrite::{rewrite};
+use super::rewrite::{Rewriter, rewrite};
 use crate::builder::Builder;
 use crate::ir::{
     Alu, AtomicOperation, Few, ImageQuery, Kind, Level, Sample, SampleKind, Shader, Slot, Space,
@@ -381,5 +381,61 @@ impl Lowerer<'_> {
         };
         let nearest = builder.alu(Alu::FRoundEven, &[level]);
         self.alu_to(builder, Alu::FToU, &[nearest], Width::W32)
+    }
+}
+
+impl Rewriter for Lowerer<'_> {
+    fn rewrite(&mut self, builder: &mut Builder, kind: Kind) -> Option<Kind> {
+        match &kind {
+            Kind::Write { .. } => self.write(builder, kind),
+            Kind::WriteOutput { .. } => self.write_chosen_slot(builder, kind),
+            _ => Some(kind),
+        }
+    }
+
+    fn replace(
+        &mut self,
+        builder: &mut Builder,
+        kind: &Kind,
+        widths: &[Width],
+    ) -> Option<Vec<Value>> {
+        let one = |value: Value| Some(alloc::vec![value]);
+        match kind {
+            &Kind::Constant(bits) => one(builder.constant(bits, widths[0])),
+            Kind::Alu {
+                alu,
+                arguments,
+                exact,
+            } => {
+                let before = builder.set_exact(*exact);
+                let value = self.alu_to(builder, *alu, arguments.as_slice(), widths[0]);
+                builder.set_exact(before);
+                one(value)
+            }
+            Kind::ReadInput { .. } | Kind::ReadOutput { .. } => {
+                self.chosen_slot(builder, kind, widths)
+            }
+            Kind::Read { .. } => self.read(builder, kind, widths),
+            Kind::Atomic { .. } => self.atomic(builder, kind, widths),
+            &Kind::Subgroup {
+                operation: SubgroupOperation::QuadRead,
+                value: Some(value),
+                index: Some(index),
+                ..
+            } if builder.known(index).is_none() && !self.machine.reads_any_of_a_quad() => {
+                one(self.quad_read(builder, value, index))
+            }
+            Kind::Sample(sample) => {
+                let moved = self.placed_sample(builder, sample)?;
+                let kind = Kind::Sample(Box::new(moved));
+                Some(
+                    builder
+                        .define(kind, widths.iter().copied())
+                        .iter()
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
     }
 }

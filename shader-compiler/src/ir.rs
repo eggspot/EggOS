@@ -1022,6 +1022,21 @@ pub struct Label(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Local(pub u32);
 
+/// An operation of one GPU that the form has no word for, which its back end writes and reads.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Own {
+    /// The back end's number for it, and one for the back end to use.
+    pub number: u16,
+    pub detail: u32,
+    pub arguments: Vec<Value>,
+    /// Whether it does more than give its results.
+    pub is_effect: bool,
+    /// Whether its results may differ between invocations whatever it is given.
+    pub differs: bool,
+    /// Whether its results are the same for all that run together whatever it is given.
+    pub is_shared: bool,
+}
+
 /// What an operation does.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -1166,6 +1181,9 @@ pub enum Kind {
     EndAnyHit {
         is_hit: bool,
     },
+
+    /// What only one GPU has, written by its own back end.
+    Own(Box<Own>),
 
     /// Runs one region or the other; its results are what that one yields.
     If {
@@ -1422,6 +1440,11 @@ macro_rules! kind_operands {
                     visit(distance);
                     visit(kind);
                 }
+                Kind::Own(own) => {
+                    for value in &$($exclusive)? own.arguments {
+                        visit(value);
+                    }
+                }
                 Kind::If { condition, .. } => visit(condition),
                 Kind::Loop { initial, .. } => {
                     for value in initial {
@@ -1541,6 +1564,7 @@ impl Kind {
             | Kind::System(_)
             | Kind::Subgroup { .. }
             | Kind::ShaderClock => true,
+            Kind::Own(own) => !own.is_effect,
             _ => self.is_pure(),
         }
     }
@@ -1549,7 +1573,9 @@ impl Kind {
     /// condition of its own.
     pub fn is_convergent(&self) -> bool {
         match self {
-            Kind::Derivative(..) | Kind::Subgroup { .. } | Kind::Barrier { .. } => true,
+            Kind::Derivative(..) | Kind::Subgroup { .. } | Kind::Barrier { .. } | Kind::Own(_) => {
+                true
+            }
             Kind::Sample(sample) => {
                 matches!(sample.level, Level::Implicit | Level::Bias(_))
                     && sample.kind != SampleKind::Fetch

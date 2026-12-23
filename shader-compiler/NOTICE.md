@@ -26,3 +26,8 @@ All code here is EggOS's own. These sources were read for how things work:
   corrects the quotient: `src/passes/lower/integers.rs`.
 - The Vulkan specification's appendix on the SPIR-V environment, with the capabilities each
   instruction needs: `src/spirv/write/`.
+- AMD's machine-readable descriptions of its instruction sets (Vega to RDNA 4) and its published
+  instruction set architecture documents: the numbers, encodings and meanings in `src/amd/`.
+- The way Mesa's RADV and ACO set up a shader's registers, share a wave's branches between lanes,
+  wait for memory, keep clear of hazards, export from primitive shaders and hand attributes on
+  through memory: `src/amd/`. No code or table was copied.
