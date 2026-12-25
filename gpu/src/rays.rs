@@ -89,7 +89,7 @@ impl Recorder {
                     .get(next..next + bytes)
                     .ok_or(GpuError::Invalid("a build without its geometries"))?;
                 next += bytes;
-                let place = MemoryPlace::Upload;
+                let place = MemoryPlace::Tables;
                 let copied = recorder
                     .scratch
                     .piece(place, bytes.max(4) as u64, BLOCK_ALIGNMENT)?;
@@ -133,7 +133,7 @@ impl Recorder {
         [destination, source]: [u64; 2],
     ) -> Result<crate::scratch::Piece, GpuError> {
         let block = self.scratch.piece(
-            MemoryPlace::Upload,
+            MemoryPlace::Tables,
             BUILD_BLOCK_BYTES.into(),
             BLOCK_ALIGNMENT,
         )?;
@@ -168,7 +168,7 @@ impl Recorder {
     pub fn trace_rays(&mut self, pipeline: &Arc<ComputePipeline>, sent: &Launch) {
         self.attempt(|recorder| {
             let block = recorder.scratch.piece(
-                MemoryPlace::Upload,
+                MemoryPlace::Tables,
                 u64::from(launch::BYTES) + 16,
                 BLOCK_ALIGNMENT,
             )?;

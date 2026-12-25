@@ -7,16 +7,17 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 const CHUNK_BYTES: u64 = 1 << 20;
-const PLACES: usize = 2;
+const PLACES: usize = 3;
 
 const fn place_number(place: MemoryPlace) -> usize {
     match place {
         MemoryPlace::Upload | MemoryPlace::Readback => 0,
         MemoryPlace::Local | MemoryPlace::LocalMapped => 1,
+        MemoryPlace::Tables => 2,
     }
 }
 
-/// Chunks of memory that nothing uses now, for programs' memory and the GPU's own.
+/// Chunks of memory that nothing uses now, for programs' memory, the GPU's own and tables.
 #[derive(Debug)]
 pub(crate) struct ScratchPool {
     driver: Arc<dyn Driver>,

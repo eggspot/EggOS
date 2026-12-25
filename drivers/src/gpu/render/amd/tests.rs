@@ -387,7 +387,7 @@ fn bench() -> Bench {
     }
 }
 
-fn commands(address: u64, bytes: u64) -> Commands {
+fn commands(address: u64, bytes: u32) -> Commands {
     Commands {
         address,
         bytes,

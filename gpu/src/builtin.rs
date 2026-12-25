@@ -55,7 +55,7 @@ pub(crate) struct Fetching {
     pub sampler_at: u32,
 }
 
-fn push_constant(builder: &mut Builder, place: u32) -> Value {
+pub(crate) fn push_constant(builder: &mut Builder, place: u32) -> Value {
     let address = builder.integer(place * 4);
     let read = Kind::Read {
         space: Space::PushConstant,
@@ -69,7 +69,7 @@ fn push_constant(builder: &mut Builder, place: u32) -> Value {
     builder.one(read, Width::W32)
 }
 
-fn write(builder: &mut Builder, slot: Slot, values: &[Value]) {
+pub(crate) fn write(builder: &mut Builder, slot: Slot, values: &[Value]) {
     builder.effect(Kind::WriteOutput {
         slot,
         component: 0,

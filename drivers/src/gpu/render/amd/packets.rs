@@ -13,7 +13,7 @@ const FLUSH: u32 = 0x58;
 const SWITCH_BUFFER: u32 = 0x8B;
 
 /// The most words that a call can have.
-pub const MOST_CALLED: u64 = (1 << 20) - 1;
+pub const MOST_CALLED: u32 = (1 << 20) - 1;
 
 const fn header(operation: u32, words: u32) -> u32 {
     3 << 30 | (words - 1) << 16 | operation << 8

@@ -62,6 +62,8 @@ pub enum MemoryPlace {
     Upload,
     /// Written by the GPU, read by the program.
     Readback,
+    /// Written by the program: descriptor tables. Tables that shaders use lie nowhere else.
+    Tables,
 }
 
 /// A piece of memory.
@@ -263,6 +265,18 @@ pub struct RenderParts<'a> {
     pub state: &'a RenderState,
 }
 
+/// The bytes of an entry for a buffer in a table.
+pub const BUFFER_ENTRY_BYTES: usize = 16;
+
+/// A buffer of bytes as a table names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct BufferEntry {
+    pub address: u64,
+    pub bytes: u32,
+    /// The bytes of an element, where the shader counts in elements.
+    pub stride: u32,
+}
+
 /// A GPU's driver, or the software device.
 pub trait Driver: Send + Sync + Debug {
     fn facts(&self) -> &Facts;
@@ -289,6 +303,17 @@ pub trait Driver: Send + Sync + Debug {
     fn image_layout(&self, image: &ImageDescription) -> Option<ImageLayout>;
     /// Writes the entry with which a shader samples, or writes, an image.
     fn write_image_entry(&self, view: &ImageView, is_written: bool, entry: &mut [u8]);
+    /// Writes the entry of a buffer of bytes, 16 bytes: an address, a size and a stride, unless the
+    /// GPU's shaders want something else.
+    fn write_buffer_entry(&self, buffer: &BufferEntry, entry: &mut [u8]) {
+        let [low, high] = [buffer.address as u32, (buffer.address >> 32) as u32];
+        for (to, word) in entry
+            .chunks_exact_mut(4)
+            .zip([low, high, buffer.bytes, buffer.stride])
+        {
+            to.copy_from_slice(&word.to_le_bytes());
+        }
+    }
     fn write_texels_entry(&self, view: &BufferView, is_written: bool, entry: &mut [u8]);
     fn write_sampler_entry(&self, sampler: &Sampler, entry: &mut [u8]);
 

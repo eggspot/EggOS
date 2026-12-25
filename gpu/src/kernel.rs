@@ -33,19 +33,19 @@ impl core::fmt::Debug for Kernel {
 
 /// Ranges that are free, by where they start.
 #[derive(Debug, Default)]
-struct Addresses {
+pub(crate) struct Addresses {
     free: BTreeMap<u64, u64>,
 }
 
 impl Addresses {
-    fn of(start: u64, end: u64) -> Self {
+    pub(crate) fn of(start: u64, end: u64) -> Self {
         Self {
             free: BTreeMap::from([(start, end)]),
         }
     }
 
     /// The lowest free range of `bytes` bytes at a multiple of `alignment`.
-    fn take(&mut self, bytes: u64, alignment: u64) -> Option<u64> {
+    pub(crate) fn take(&mut self, bytes: u64, alignment: u64) -> Option<u64> {
         let (from, end, start) = self.free.iter().find_map(|(&from, &end)| {
             let start = from.checked_next_multiple_of(alignment)?;
             (start.checked_add(bytes)? <= end).then_some((from, end, start))
@@ -60,7 +60,7 @@ impl Addresses {
         Some(start)
     }
 
-    fn give_back(&mut self, start: u64, bytes: u64) {
+    pub(crate) fn give_back(&mut self, start: u64, bytes: u64) {
         let (mut start, mut end) = (start, start + bytes);
         if let Some(after) = self.free.remove(&end) {
             end = after;
@@ -131,7 +131,7 @@ impl Kernel {
             placement: match place {
                 MemoryPlace::Local => placement::LOCAL,
                 MemoryPlace::LocalMapped => placement::LOCAL_MAPPED,
-                MemoryPlace::Upload => placement::UPLOAD,
+                MemoryPlace::Upload | MemoryPlace::Tables => placement::UPLOAD,
                 MemoryPlace::Readback => placement::READBACK,
             },
             handle: 0,
@@ -206,6 +206,11 @@ impl Kernel {
             let _ = self.bind(memory.address, memory.bytes, 0, 0, 0);
             self.release(memory.address, memory.bytes);
         }
+        self.free_unplaced(memory);
+    }
+
+    /// Frees memory that has no address for the GPU any more.
+    pub(crate) fn free_unplaced(&self, memory: &Memory) {
         if !memory.pointer.is_null() {
             // SAFETY: `mapped` mapped all of it, and whoever frees memory no longer uses it.
             unsafe { self.system.unmap(memory.pointer, memory.bytes as usize) };

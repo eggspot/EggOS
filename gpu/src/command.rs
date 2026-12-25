@@ -287,6 +287,17 @@ impl Barrier {
         }
     }
 
+    /// What was drawn, for shaders that read it as images.
+    pub const fn from_targets_to_shaders() -> Self {
+        Self {
+            from: Stages(Stages::COLOUR.0 | Stages::DEPTH.0),
+            to: Stages(Stages::FRAGMENTS.0 | Stages::COMPUTE.0),
+            written: Caches(Caches::COLOUR.0 | Caches::DEPTH.0),
+            read: Caches::SAMPLED,
+            images: Vec::new(),
+        }
+    }
+
     /// What compute shaders wrote, for shaders and arguments that follow.
     pub const fn after_compute() -> Self {
         Self {

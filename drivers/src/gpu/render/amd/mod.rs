@@ -960,7 +960,7 @@ impl<R: RegisterIo + Send, D: RegisterIo + Send> RenderDriver for Amd<R, D> {
                     _ => 4,
                 })
                 && one.address >= ADDRESS_START
-                && one.address.saturating_add(one.bytes) <= ADDRESS_END
+                && one.address.saturating_add(one.bytes.into()) <= ADDRESS_END
         };
         if !commands.iter().all(is_whole) {
             return Err(RenderError::Invalid);
@@ -983,7 +983,7 @@ impl<R: RegisterIo + Send, D: RegisterIo + Send> RenderDriver for Amd<R, D> {
             }
         }
         for one in commands {
-            let count = (one.bytes / 4) as u32;
+            let count = one.bytes / 4;
             match own.ring {
                 COPYING => packets::copy::call(&mut words, written, one.address, count, number),
                 ring => packets::call(&mut words, one.address, count, number, ring != DRAWING),

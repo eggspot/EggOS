@@ -1,7 +1,8 @@
 # Vendor firmware
 
 Some devices run firmware their vendor writes, which the driver loads at start-up: Intel's Wi-Fi
-adapters, and the display microcontroller (DMC) on Intel graphics. None of it is open source, and
+adapters, the display microcontroller (DMC) on Intel graphics, and every processor inside AMD's
+graphics. None of it is open source, and
 none of it is in this repository or in the EggOS image (D265). eggspot mirrors the files whose
 licence allows redistribution in its own component store, as optional components the user installs
 on request:
@@ -9,6 +10,7 @@ on request:
 ```
 component install wifi-firmware
 component install display-firmware
+component install amd-gpu-firmware
 ```
 
 The store is the default source. When it cannot be reached, or does not offer the component,
@@ -52,6 +54,28 @@ copyright notice and licence).
 
 Licence: `LICENSE.i915` (Intel; redistribution in binary form allowed, with the copyright notice
 and licence).
+
+### `amd-gpu-firmware`: AMD graphics (`/usr/lib/firmware/amdgpu/`)
+
+| Files | Graphics |
+| --- | --- |
+| `vega10_*`, `vega12_*`, `vega20_*` | Radeon RX Vega, Pro Vega 20, Radeon VII |
+| `raven_*`, `picasso_*`, `raven2_*`, `renoir_*`, `green_sardine_*` | Ryzen processors with Vega graphics |
+| `navi10_*`, `navi12_*`, `navi14_*` | Radeon RX 5000 |
+| `sienna_cichlid_*`, `navy_flounder_*`, `dimgrey_cavefish_*`, `beige_goby_*` | Radeon RX 6000 |
+| `vangogh_*`, `yellow_carp_*`, `gc_10_3_6_*`, `gc_10_3_7_*` | Processors with RDNA 2 graphics |
+| `gc_11_0_0_*`, `gc_11_0_2_*`, `gc_11_0_3_*`, `psp_13_0_*`, `smu_13_0_*`, `sdma_6_0_*` | Radeon RX 7000 |
+| `gc_11_0_1_*`, `gc_11_0_4_*`, `gc_11_5_*`, `psp_14_0_*_toc`, `sdma_6_1_*` | Processors with RDNA 3 graphics |
+| `gc_12_0_*`, `psp_14_0_*_sos`, `smu_14_0_*`, `sdma_7_0_*` | Radeon RX 9000 |
+| `*_dmcub` | The display microcontroller of all of them from Renoir on |
+
+Of each GPU's files, `sos` or `toc` is for the security processor, `smc` or `smu` for the power
+processor, `sdma` for the copy engine, `pfp`, `me`, `ce`, `mec` and `mes` for the command processors,
+and `rlc` and `imu` for what starts the graphics engine. The driver loads only those of the GPU that
+is there; `/proc/driver/display` names the ones it waits for.
+
+Licence: `LICENSE.amdgpu` (AMD; redistribution in binary form allowed, with the copyright notice and
+licence).
 
 ## Files the store does not carry
 

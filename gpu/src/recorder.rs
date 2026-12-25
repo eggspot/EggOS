@@ -417,15 +417,36 @@ impl Recorder {
             self.commands.push(Command::SetPredicate(part.predicate));
         }
         let mut own = rendering.clone();
-        if !is_last {
+        let mut resolves = Vec::new();
+        let resolves_here = !self.device.driver().facts().copies_images;
+        if !is_last || resolves_here {
             for target in targets_of(&mut own) {
-                target.is_kept = true;
-                target.resolve = None;
+                target.is_kept |= !is_last || target.resolve.is_some();
+                let resolve = target.resolve.take();
+                if is_last && let Some((to, how)) = resolve {
+                    resolves.push((target.view, to, how));
+                }
             }
         }
         self.commands.push(Command::BeginRendering(Box::new(own)));
         self.commands.extend(part.body);
         self.commands.push(Command::EndRendering);
+        if !resolves.is_empty() {
+            self.commands
+                .push(Command::Barrier(Barrier::from_targets_to_shaders()));
+        }
+        let Rectangle {
+            x,
+            y,
+            width,
+            height,
+        } = rendering.area;
+        let corner = [x.max(0) as u32, y.max(0) as u32];
+        for (from, to, how) in resolves {
+            self.attempt(|recorder| {
+                recorder.write_resolve((&from, corner), (&to, corner), [width, height], how)
+            });
+        }
         for target in targets_of(rendering) {
             target.load = LoadTarget::Keep;
         }
@@ -654,7 +675,7 @@ impl Recorder {
         [draw_index, view, before]: [u32; 3],
     ) -> Result<Piece, GpuError> {
         let block = self.scratch.piece(
-            MemoryPlace::Upload,
+            MemoryPlace::Tables,
             DRAW_BLOCK_BYTES.into(),
             BLOCK_ALIGNMENT,
         )?;

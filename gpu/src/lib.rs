@@ -8,14 +8,15 @@
 //! small. Machine code is kept on disk by [`cache`]. [`software`] draws on the processor.
 //! [`kernel`] is the calls that drivers of real GPUs make.
 //!
-//! Buffers are addresses: a descriptor of one is an address, a size and a stride in a table, and
-//! a table is memory that the program fills. What stands in a table for an image or a sampler is
-//! the driver's own, which [`driver::Driver::write_image_entry`] writes.
+//! Buffers are addresses, and a table is memory that the program fills. What stands in a table is
+//! the driver's own, which [`driver::Driver::write_buffer_entry`] and its neighbours write: 16
+//! bytes for a buffer, and as many as [`driver::Facts`] says for an image or a sampler.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+pub mod amd;
 mod bits;
 mod blocks;
 mod builtin;

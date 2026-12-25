@@ -187,6 +187,9 @@ it. Only devices with coherent DMA are driven: a probe refuses the others.
   compute (one of them goes before the others) and one for the copy engine. Queues share the rings,
   and address spaces take turns at the 15 that the hubs know. A shader that doesn't end is stopped by
   itself; only when that fails the engine is reset. `/proc/driver/display` says how far a card came.
+  The other half is in the programs, in `gpu/src/amd/`: it turns commands into packets, says how
+  images lie in memory and writes descriptors. Tables, code and constants of a program lie in one
+  range of 4 GB, so that a shader needs only half an address for each.
 
 - **virtio-input** (D113). One event queue of up to 64 entries and 64 event buffers of 8 bytes
   (type, code, value, little-endian) in one 4 KiB region, every buffer always posted: `poll`

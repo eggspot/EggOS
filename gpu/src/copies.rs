@@ -174,7 +174,7 @@ impl Recorder {
         let driver = self.device().driver();
         driver.write_image_entry(view, false, &mut image_entry);
         driver.write_sampler_entry(sampler, &mut sampler_entry);
-        let piece = self.scratch.piece(MemoryPlace::Upload, bytes, alignment)?;
+        let piece = self.scratch.piece(MemoryPlace::Tables, bytes, alignment)?;
         piece.write(0, &image_entry);
         piece.write(sampler_at.into(), &sampler_entry);
         Ok(piece.address())
@@ -520,7 +520,7 @@ impl Recorder {
         self.attempt(|recorder| recorder.write_resolve(from, to, size, resolve));
     }
 
-    fn write_resolve(
+    pub(crate) fn write_resolve(
         &mut self,
         (from, [from_x, from_y]): (&ImageView, [u32; 2]),
         (to, [x, y]): (&ImageView, [u32; 2]),
