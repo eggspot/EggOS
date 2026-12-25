@@ -48,3 +48,8 @@ All code here is EggOS's own. These sources were read for how things work:
   meet, computes constants before a draw and shares registers between lanes: `src/adreno/`. The
   words its disassembler's tests know are checked against in `src/adreno/tests.rs`. No code or
   table was copied.
+- Arm's published descriptions of the Valhall instruction set and its successors, as Mesa carries
+  them, and the way Mesa's Panfrost compilers wait for messages, bring lanes together, name
+  uniforms, ask the texture unit, write a vertex to memory and call blend shaders: `src/mali/`.
+  The words its assembler's tests know are checked against in `src/mali/tests.rs`. No code or
+  table was copied.

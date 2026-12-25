@@ -5,6 +5,7 @@
 mod arrays;
 mod buffers;
 mod clean;
+mod demotions;
 mod divergence;
 mod exits;
 mod flatten;
@@ -25,6 +26,7 @@ mod varyings;
 pub use arrays::place_arrays;
 pub use buffers::{BUFFER_DESCRIPTOR_BYTES, Bounds, lower_buffers};
 pub use clean::remove_dead;
+pub(crate) use demotions::follow_demotions;
 pub use divergence::Divergence;
 pub(crate) use exits::drop_absent_colours;
 pub use exits::gather_outputs;

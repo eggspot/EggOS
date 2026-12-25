@@ -575,7 +575,7 @@ fn what_looks_across_a_quad_is_known() {
         (Level::Explicit(place), Look::Level),
     ] {
         let mut shader = Shader::new(Stage::Fragment);
-        shader.outputs = vec![crate::ir::Varying::float(0, 4)];
+        shader.outputs = vec![crate::ir::Varying::float(0, 0xF)];
         let mut builder = Builder::new(shader);
         let place = builder.float(0.25, Width::W32);
         let table = builder.integer(0);

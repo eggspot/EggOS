@@ -3,13 +3,12 @@
 use super::{AdrenoOptions, CompileError, Generation, UserData};
 use crate::builder::Builder;
 use crate::ir::{
-    Alu, Interpolation, Kind, Local, Operation, Resource, Results, Shader, Slot, Space, Stage,
-    SystemValue, Value, Varying, Width, slot,
+    Alu, Interpolation, Kind, Resource, Shader, Slot, Space, Stage, SystemValue, Value, Varying,
+    Width, slot,
 };
 use crate::passes::hardware::{
     self, Hardware, Way, ask, index_in_workgroup, is_of_other_stages, place_of_sample,
 };
-use crate::passes::rewrite::{Rewriter, rewrite};
 use alloc::vec::Vec;
 
 /// What an operation of this back end's own does, by its number.
@@ -118,68 +117,6 @@ impl Prepared {
             .map(|one| u16::from(one.words()))
             .sum()
     }
-}
-
-/// Has a fragment that was given up know that it is one of those that only help others.
-struct Demotions {
-    is_given_up: Local,
-}
-
-impl Rewriter for Demotions {
-    fn rewrite(&mut self, builder: &mut Builder, kind: Kind) -> Option<Kind> {
-        if let Kind::Demote(condition) = kind {
-            let zero = builder.integer(0);
-            let given_up = match condition {
-                Some(condition) => {
-                    let before = builder.read_local(self.is_given_up, zero);
-                    builder.alu(Alu::Or, &[before, condition])
-                }
-                None => builder.truth(true),
-            };
-            builder.write_local(self.is_given_up, zero, given_up);
-        }
-        Some(kind)
-    }
-
-    fn replace(&mut self, builder: &mut Builder, kind: &Kind, _: &[Width]) -> Option<Vec<Value>> {
-        if !matches!(kind, Kind::System(SystemValue::HelperInvocation)) {
-            return None;
-        }
-        let zero = builder.integer(0);
-        let given_up = builder.read_local(self.is_given_up, zero);
-        let was_one = builder.system(SystemValue::HelperInvocation);
-        Some(alloc::vec![builder.alu(Alu::Or, &[was_one, given_up])])
-    }
-}
-
-/// Has the shader itself follow which fragments it gave up, where it asks: the hardware only
-/// says which were none from the start.
-pub(super) fn follow_demotions(shader: &mut Shader) {
-    let (mut asks, mut gives_up) = (false, false);
-    shader.body.for_each(&mut |operation| match operation.kind {
-        Kind::System(SystemValue::HelperInvocation) => asks = true,
-        Kind::Demote(_) => gives_up = true,
-        _ => {}
-    });
-    if !asks || !gives_up {
-        return;
-    }
-    let mut start = Builder::new(core::mem::replace(shader, Shader::new(shader.stage)));
-    let is_given_up = start.local(Width::Bool, 1);
-    *shader = start.finish();
-    rewrite(shader, &mut Demotions { is_given_up });
-    let mut define = |kind: Kind, width: Width| {
-        let results: Results = shader.define([width]);
-        (results.first, Operation { results, kind })
-    };
-    let (index, zero) = define(Kind::Constant(0), Width::W32);
-    let (value, no) = define(Kind::Constant(0), Width::Bool);
-    let write = Operation::effect(Kind::WriteLocal {
-        local: is_given_up,
-        index,
-        value,
-    });
-    shader.body.operations.splice(0..0, [zero, no, write]);
 }
 
 struct AdrenoHardware<'a> {

@@ -37,8 +37,8 @@ use crate::machine::allocate::allocate;
 use crate::machine::schedule::schedule;
 use crate::machine::{Program, clean};
 use crate::passes::{
-    Divergence, carry_truths_as_words, drop_absent_colours, gather_outputs, lower, optimise,
-    order_quads, place_arrays, place_samples, remove_dead, write_out_scans,
+    Divergence, carry_truths_as_words, drop_absent_colours, follow_demotions, gather_outputs,
+    lower, optimise, order_quads, place_arrays, place_samples, remove_dead, write_out_scans,
 };
 use alloc::vec::Vec;
 use glue::{AdrenoMover, AdrenoTiming};
@@ -264,7 +264,7 @@ fn simplified(
     }
     write_out_scans(&mut shader, &lanes::has_scan);
     lanes::name_lanes(&mut shader);
-    prepare::follow_demotions(&mut shader);
+    follow_demotions(&mut shader);
     lower(&mut shader, &machine);
     gather_outputs(&mut shader);
     if shader.stage == Stage::Fragment {
