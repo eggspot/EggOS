@@ -38,6 +38,8 @@ pub struct Tables<E> {
     below: BTreeMap<u64, Page>,
     /// Which table each entry of a table names: by the table's address and the entry's place.
     names: BTreeMap<(u64, usize), u64>,
+    /// What each entry that stands for a large page maps, for when a part of it changes.
+    large: BTreeMap<(u64, usize), (Mapping, u32)>,
 }
 
 fn place(level: Level, address: u64) -> usize {
@@ -63,6 +65,7 @@ impl<E: Entries> Tables<E> {
             root,
             below: BTreeMap::new(),
             names: BTreeMap::new(),
+            large: BTreeMap::new(),
         };
         own.clear(&own.root, 0, pages);
         Ok(own)
@@ -107,6 +110,14 @@ impl<E: Entries> Tables<E> {
                     self.clear(&next, above + 1, pages);
                     self.below.insert(next.physical, next);
                     self.names.insert(name, next.physical);
+                    if let Some((mut kind, access)) = self.large.remove(&name) {
+                        let below = E::LEVELS[above + 1];
+                        for entry in 0..1usize << below.bits {
+                            let own = kind.take_first(1 << below.shift);
+                            self.put(&next, above + 1, entry, own, access);
+                        }
+                        pages.write_back(&next);
+                    }
                     table.write(entry, self.entries.table(above, next.physical));
                     pages.write_back(&table);
                     next
@@ -129,6 +140,25 @@ impl<E: Entries> Tables<E> {
                     && start.is_none_or(|start| start.is_multiple_of(page))
             })
             .unwrap_or(last)
+    }
+
+    /// Writes one entry.
+    fn put(&mut self, table: &Page, level: usize, entry: usize, kind: Mapping, access: u32) {
+        if level + 1 < E::LEVELS.len() {
+            let name = (table.physical, entry);
+            match kind {
+                Mapping::Nothing => self.large.remove(&name),
+                _ => self.large.insert(name, (kind, access)),
+            };
+        }
+        let word = match kind {
+            Mapping::Memory(start, is_local) => {
+                self.entries.page(level, Some((start, is_local)), access)
+            }
+            Mapping::Zeros => self.entries.page(level, None, access),
+            Mapping::Nothing => self.entries.nothing(level),
+        };
+        table.write(entry, word);
     }
 
     /// Writes the entries for a range: what `start` says, zeros that can be read, or nothing.
@@ -159,16 +189,8 @@ impl<E: Entries> Tables<E> {
                 if let Some(old) = self.names.remove(&(table.physical, entry)) {
                     self.free_below(old, pages);
                 }
-                let word = match &mut kind {
-                    Mapping::Memory(start, is_local) => {
-                        let own = *start;
-                        *start += page;
-                        self.entries.page(level, Some((own, *is_local)), access)
-                    }
-                    Mapping::Zeros => self.entries.page(level, None, access),
-                    Mapping::Nothing => self.entries.nothing(level),
-                };
-                table.write(entry, word);
+                let own = kind.take_first(page);
+                self.put(&table, level, entry, own, access);
             }
             pages.write_back(&table);
             address += count as u64 * page;
@@ -188,6 +210,14 @@ impl<E: Entries> Tables<E> {
             if let Some(next) = self.names.remove(&name) {
                 self.free_below(next, pages);
             }
+        }
+        let whole: Vec<(u64, usize)> = self
+            .large
+            .range((table, 0)..=(table, usize::MAX))
+            .map(|(name, _)| *name)
+            .collect();
+        for name in whole {
+            self.large.remove(&name);
         }
         if let Some(page) = self.below.remove(&table) {
             pages.give_back(page);
@@ -236,6 +266,17 @@ enum Mapping {
     Memory(u64, bool),
     Zeros,
     Nothing,
+}
+
+impl Mapping {
+    /// What the first bytes of it are; it goes on after them.
+    fn take_first(&mut self, bytes: u64) -> Self {
+        let first = *self;
+        if let Self::Memory(start, _) = self {
+            *start += bytes;
+        }
+        first
+    }
 }
 
 #[cfg(test)]
@@ -342,6 +383,13 @@ pub(crate) mod tests {
         let whole = [piece(0x2000_0000, 0x20_0000)];
         tables.bind(0x4060_0000, &whole, 0, &mut pages).unwrap();
         assert_eq!(walk(&tables, 0x4060_2000), Some((0x2000_2000, 1)));
+        assert_eq!(pages.taken.len(), tables_before - 1);
+        tables.unbind(0x4060_1000, 0x1000, &mut pages);
+        assert_eq!(walk(&tables, 0x4060_0000), Some((0x2000_0000, 2)));
+        assert_eq!(walk(&tables, 0x4060_1000), None);
+        assert_eq!(walk(&tables, 0x407F_F000), Some((0x201F_F000, 2)));
+        tables.bind(0x4060_0000, &whole, 0, &mut pages).unwrap();
+        assert_eq!(walk(&tables, 0x4060_1000), Some((0x2000_1000, 1)));
         assert_eq!(pages.taken.len(), tables_before - 1);
         assert_eq!(
             tables.bind(0x4000_0800, &whole, 0, &mut pages),

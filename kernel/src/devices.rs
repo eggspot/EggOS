@@ -41,6 +41,8 @@ pub mod gpio;
 pub mod i2c;
 #[cfg(any(test, feature = "intel-display"))]
 pub mod intel_display;
+#[cfg(any(test, feature = "intel-display"))]
+mod intel_render;
 #[cfg(any(test, feature = "intel-wifi"))]
 pub mod intel_wifi;
 pub mod interrupts;
@@ -433,20 +435,24 @@ pub fn wifi_status() -> alloc::string::String {
 
 /// What the GPUs without a display driver of their own said at probe (D448): one line each.
 pub fn display_hardware_text() -> alloc::string::String {
+    let mut all = modules::summary();
+    #[cfg(any(test, feature = "intel-display"))]
+    all.insert_str(0, &intel_render::summary());
     #[cfg(any(test, feature = "vendor-gpus"))]
-    return vendor_gpus::summary() + &modules::summary();
-    #[cfg(not(any(test, feature = "vendor-gpus")))]
-    return modules::summary();
+    all.insert_str(0, &vendor_gpus::summary());
+    all
 }
 
 /// Starts loading the Intel display's firmware (D444), or AMD's display microcontroller's
 /// (D514), or NVIDIA's GSP-RM (D522), once the file systems are mounted; and the thread that keeps
-/// Apple's DCPs answered (#196); and AMD's GPUs for programs (#240).
+/// Apple's DCPs answered (#196); and Intel's and AMD's GPUs for programs (#240).
 pub fn start_display_firmware<P: eggos_hal::Platform>() {
     #[cfg(any(test, feature = "apple-display"))]
     let _ = apple_display::start::<P>();
     #[cfg(any(test, feature = "intel-display"))]
     let _ = intel_display::start_firmware::<P>();
+    #[cfg(any(test, feature = "intel-display"))]
+    let _ = intel_render::start::<P>();
     #[cfg(any(test, feature = "vendor-gpus"))]
     let _ = amd_display::start_firmware::<P>();
     #[cfg(any(test, feature = "vendor-gpus"))]

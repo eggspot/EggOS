@@ -7,10 +7,11 @@
 //! (#236).
 
 use super::dma::DmaRegion;
+use super::intel_render::{self, FromScreens};
 use super::interrupts::DeviceEvents;
 use super::{
-    Deadline, DeviceId, DmaCoherence, DriverDescriptor, Identity, Match, Probe, ProbeError,
-    ProbePass,
+    Deadline, DeviceId, DeviceNode, DmaCoherence, DriverDescriptor, Identity, Match, Probe,
+    ProbeError, ProbePass,
 };
 use crate::display::{Mode, Rect, Scanout, ScreenKind};
 use alloc::boxed::Box;
@@ -20,23 +21,35 @@ use alloc::vec::Vec;
 use eggos_drivers::dma::DmaMemory;
 use eggos_drivers::gpu::intel::{self, DisplayEngine, LitPlane, Refusal};
 use eggos_drivers::gpu::intel_outputs;
+use eggos_drivers::gpu::render::intel::GLOBAL_BYTES;
 use eggos_drivers::io::Mmio;
 use eggos_drivers::pci;
 
 const DISPLAY_CONTROLLER: u8 = 0x03;
 const VGA_COMPATIBLE: u8 = 0x00;
+const WITHOUT_SCREENS: u8 = 0x80;
 const CHUNK_BYTES: usize = 4 << 20;
 const MAX_PENDING: usize = 16;
+/// Where the addresses of the engines that work for programs may start.
+const GLOBAL_BOUNDARY: u64 = 256 << 10;
 
-/// Intel's integrated graphics (PCI class 03h, subclass 00h, vendor 8086h).
+/// Intel's graphics (PCI class 03h, vendor 8086h): the screens of those in processors, and all of
+/// them for programs.
 pub static INTEL_DISPLAY_DRIVER: DriverDescriptor = DriverDescriptor {
     name: "intel-display",
     pass: ProbePass::Device,
-    matches: &[Match::PciClass {
-        class: DISPLAY_CONTROLLER,
-        subclass: VGA_COMPATIBLE,
-    }],
-    probe: probe_intel_display,
+    matches: &[
+        Match::PciClass {
+            class: DISPLAY_CONTROLLER,
+            subclass: VGA_COMPATIBLE,
+        },
+        Match::PciVendorClass {
+            vendor: intel::VENDOR_INTEL,
+            class: DISPLAY_CONTROLLER,
+            subclass: WITHOUT_SCREENS,
+        },
+    ],
+    probe: probe_intel_graphics,
 };
 
 struct Buffer {
@@ -333,7 +346,7 @@ fn board_wiring(
     intel_vbt::wiring(vbt, names)
 }
 
-fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
+fn probe_intel_graphics(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeError> {
     let node = *probe
         .table()
         .get(id)
@@ -341,14 +354,43 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
     let Identity::Pci(function) = node.identity else {
         return Err(ProbeError::Refused("not a PCI function"));
     };
-    if function.vendor_id != intel::VENDOR_INTEL || !intel::is_supported(function.device_id) {
+    if function.vendor_id != intel::VENDOR_INTEL {
+        return Err(ProbeError::Refused(Refusal::UnknownDevice.description()));
+    }
+    if node.dma != DmaCoherence::Coherent {
+        return Err(ProbeError::Refused("the device's DMA is not coherent"));
+    }
+    let config = probe
+        .pci_config()
+        .ok_or(ProbeError::Refused("no PCI configuration space"))?;
+    let graphics_control = config.read32(function.address, intel::GRAPHICS_CONTROL) as u16;
+    pci::enable_memory_and_bus_master(config, function.address);
+    let (screens, for_programs) = match take_screens(probe, id, &node, graphics_control) {
+        Ok(left) => (Ok(()), left),
+        Err(refused) => (Err(refused), None),
+    };
+    let taken = match (&screens, for_programs) {
+        (Ok(()), None) => return Ok(()),
+        (_, left) => intel_render::take(probe, id, &node, function, graphics_control, left),
+    };
+    screens.or(taken)
+}
+
+/// Takes the screens of a GPU in a processor; what is left for programs' work, if there is room.
+fn take_screens(
+    probe: &mut dyn Probe,
+    id: DeviceId,
+    node: &DeviceNode,
+    graphics_control: u16,
+) -> Result<Option<FromScreens>, ProbeError> {
+    let Identity::Pci(function) = node.identity else {
+        return Err(ProbeError::Refused("not a PCI function"));
+    };
+    if !intel::is_supported(function.device_id) {
         return Err(ProbeError::Refused(Refusal::UnknownDevice.description()));
     }
     if crate::display::mode().is_some() {
         return Err(ProbeError::Refused("a display is already in use"));
-    }
-    if node.dma != DmaCoherence::Coherent {
-        return Err(ProbeError::Refused("the device's DMA is not coherent"));
     }
     let region = node.regions[0];
     if region.is_empty() {
@@ -361,17 +403,14 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
     let config = probe
         .pci_config()
         .ok_or(ProbeError::Refused("no PCI configuration space"))?;
-    let graphics_control = config.read32(function.address, intel::GRAPHICS_CONTROL) as u16;
     let opregion = config.read32(
         function.address,
         eggos_drivers::gpu::intel_vbt::OPREGION_ADDRESS_REGISTER,
     );
-    pci::enable_memory_and_bus_master(config, function.address);
     let base = probe.map_window(region)?;
-    // SAFETY: BAR 0 of Intel's integrated graphics is its registers and, in its second half, its
-    // global GTT, mapped as device memory by `map_window` for as long as the kernel runs; only
-    // this driver drives the display engine.
+    // SAFETY: BAR 0 is the registers and the global GTT, mapped as device memory for good.
     let regs = Arc::new(unsafe { Mmio::new(base, length) });
+    let registers = Arc::clone(&regs);
     let (mut engine, plane) = DisplayEngine::take(regs, length, function.device_id)
         .map_err(|refusal| ProbeError::Refused(refusal.description()))?;
     if let Some(wiring) = board_wiring(probe, u64::from(opregion), engine.port_names()) {
@@ -437,10 +476,16 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         true => ScreenKind::BuiltIn,
         false => ScreenKind::External,
     };
+    let global_start = firmware_end.next_multiple_of(GLOBAL_BOUNDARY);
+    let global_end = global_start + GLOBAL_BYTES;
+    let has_room = global_end <= u64::from(first);
     let outputs = intel_outputs::free_outputs(
         &mut scanout.engine,
         function.device_id,
-        (firmware_end, u64::from(first)),
+        (
+            if has_room { global_end } else { firmware_end },
+            u64::from(first),
+        ),
     );
     let first_link = intel_outputs::FirstScreenLink::of(&scanout.engine, function.device_id);
     scanout.engine.hide_cursor(cursor_surface);
@@ -472,7 +517,11 @@ fn probe_intel_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeE
         );
         crate::display::hot_plug::register(Box::new(connector), None);
     }
-    Ok(())
+    Ok(has_room.then_some(FromScreens {
+        registers,
+        global_start,
+        events: Some(&VBLANK_EVENTS),
+    }))
 }
 
 #[cfg(test)]

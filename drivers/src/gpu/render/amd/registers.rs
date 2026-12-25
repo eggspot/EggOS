@@ -3,6 +3,7 @@
 //! one generation to the next, and the tables here have them.
 
 use crate::gpu::amd_discovery::IpBlock;
+pub use crate::gpu::render::Pause;
 use crate::io::RegisterIo;
 
 /// The generations of the graphics engine that differ for the driver.
@@ -228,11 +229,6 @@ pub fn read_video(io: &impl RegisterIo, place: u64) -> u32 {
     io.write32(MEMORY_INDEX, place as u32 & 0x7FFF_FFFC | MEMORY_IS_VIDEO);
     io.write32(MEMORY_INDEX_HIGH, (place >> 31) as u32);
     io.read32(MEMORY_DATA)
-}
-
-/// Lets time pass, for polls.
-pub trait Pause: Send {
-    fn microseconds(&mut self, count: u32);
 }
 
 /// The registers of a GPU, by block.

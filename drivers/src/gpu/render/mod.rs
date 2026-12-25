@@ -3,6 +3,7 @@
 //! GPU's page tables, queues and power, and says when work is done.
 
 pub mod amd;
+pub mod intel;
 pub mod radix;
 
 use alloc::vec::Vec;
@@ -76,6 +77,11 @@ impl Page {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.pointer.add(at), bytes.len())
         };
     }
+}
+
+/// Lets time pass, for polls.
+pub trait Pause: Send {
+    fn microseconds(&mut self, count: u32);
 }
 
 /// Where a driver gets memory of the machine for itself.
@@ -154,6 +160,11 @@ pub trait RenderDriver: Send {
     fn submit(&mut self, queue: u32, commands: &[Commands]) -> Result<(), RenderError>;
     /// How many submissions of the queue are done since it was made.
     fn completed(&mut self, queue: u32) -> u64;
+
+    /// Whether the GPU works on the queue's oldest submission, rather than on others' before it.
+    fn has_started(&mut self, _queue: u32) -> bool {
+        true
+    }
 
     /// Looks at what the GPU's interrupts said.
     fn look(&mut self) -> Findings;

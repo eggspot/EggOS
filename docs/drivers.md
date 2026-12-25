@@ -190,6 +190,17 @@ it. Only devices with coherent DMA are driven: a probe refuses the others.
   The other half is in the programs, in `gpu/src/amd/`: it turns commands into packets, says how
   images lie in memory and writes descriptors. Tables, code and constants of a program lie in one
   range of 4 GB, so that a shader needs only half an address for each.
+- **Intel's GPUs** (#240), from Skylake to Panther Lake and the Arc cards, in
+  `drivers/src/gpu/render/intel/` and `kernel/src/devices/intel_render.rs`. They need no firmware
+  file: the driver resets the GPU, sets what each chip needs set differently, and gives the engines
+  for drawing, copies and, since Alchemist, compute shaders their lists of contexts itself. Every
+  queue is a context with a ring of its own. An engine has two contexts at a time; more urgent work
+  goes before what runs, and queues that are equally urgent take turns after 5 ms (within a
+  submission since Tiger Lake, between submissions before). After a hang only the engine is reset,
+  and what others had begun runs once more. The GPU sleeps whenever nothing is to be done. In
+  processors the driver shares the registers, the interrupt and the engines' address table with the
+  screens' driver, which leaves it 64 MB of addresses; on cards 96 MB of the GPU's own memory hold
+  page tables and contexts. `/proc/driver/display` says whether a GPU works for programs.
 
 - **virtio-input** (D113). One event queue of up to 64 entries and 64 event buffers of 8 bytes
   (type, code, value, little-endian) in one 4 KiB region, every buffer always posted: `poll`

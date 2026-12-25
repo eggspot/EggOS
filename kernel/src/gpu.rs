@@ -274,6 +274,11 @@ impl Work {
     fn find_hung<P: Platform>(&mut self, reached: &mut Vec<Moment>) {
         let limit = ticks::<P>(MOST_MILLISECONDS);
         let now = P::clock_ticks();
+        for (&number, queue) in &mut self.queues {
+            if !queue.running.is_empty() && !self.driver.has_started(number) {
+                queue.since = now;
+            }
+        }
         let hung: Vec<u32> = self
             .queues
             .iter()

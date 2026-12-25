@@ -8,9 +8,10 @@ pub const SLICES: usize = 2;
 pub const SUBSLICES: usize = 3;
 pub const EXECUTION_UNITS: usize = 4;
 pub const THREADS: usize = 5;
-/// The kilobytes of the third level cache, and of the unified return buffer.
-pub const CACHE_KILOBYTES: usize = 6;
-pub const RETURN_BUFFER_KILOBYTES: usize = 7;
+/// How many banks the third level cache has.
+pub const CACHE_BANKS: usize = 6;
+/// One of [`family`].
+pub const FAMILY: usize = 7;
 /// Bits as `flag` names them.
 pub const FLAGS: usize = 8;
 /// The index into the memory table for memory that is cached, isn't, and is shown on a screen.
@@ -21,8 +22,30 @@ pub const SCREEN_KIND: usize = 11;
 pub const VERTEX_THREADS: usize = 12;
 pub const FRAGMENT_THREADS: usize = 13;
 pub const COMPUTE_THREADS: usize = 14;
-/// Which subslices work, a bit each.
+/// Which subslices work, a bit each, in as many words as are needed: four bits for each slice
+/// of Skylake to Comet Lake.
 pub const SUBSLICE_MASK: usize = 16;
+
+/// Which chips these are, where the version of the graphics engine doesn't say enough.
+pub mod family {
+    pub const SKYLAKE: u32 = 0;
+    pub const KABY_LAKE: u32 = 1;
+    pub const COFFEE_LAKE: u32 = 2;
+    pub const BROXTON: u32 = 3;
+    pub const GEMINI_LAKE: u32 = 4;
+    pub const ICE_LAKE: u32 = 5;
+    pub const ELKHART_LAKE: u32 = 6;
+    pub const TIGER_LAKE: u32 = 7;
+    pub const ROCKET_LAKE: u32 = 8;
+    pub const ALDER_LAKE: u32 = 9;
+    pub const IRIS_XE_MAX: u32 = 10;
+    pub const ALCHEMIST: u32 = 11;
+    pub const METEOR_LAKE: u32 = 12;
+    pub const ARROW_LAKE: u32 = 13;
+    pub const LUNAR_LAKE: u32 = 14;
+    pub const BATTLEMAGE: u32 = 15;
+    pub const PANTHER_LAKE: u32 = 16;
+}
 
 pub mod flag {
     /// The third level cache is shared with the processor.

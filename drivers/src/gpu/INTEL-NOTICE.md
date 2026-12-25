@@ -22,6 +22,19 @@ clocks follow `display/intel_display_power_map.c`, `display/skl_watermark.c`,
 reference manuals. The notice is reproduced as the licence
 requires.
 
+The GPUs' work for programs (`render/intel/`, #240) was written after reading, in Linux 6.12, i915's
+`gt/intel_lrc.c`, `gt/intel_lrc_reg.h`, `gt/intel_execlists_submission.c`, `gt/gen8_ppgtt.c`,
+`gt/intel_ggtt.c`, `gt/intel_gtt.c`, `gt/gen8_engine_cs.c`, `gt/intel_reset.c`, `gt/intel_rps.c`,
+`gt/intel_rc6.c`, `gt/intel_mocs.c`, `gt/intel_workarounds.c`, `gt/intel_gt_irq.c`,
+`gt/intel_gt_mcr.c`, `gt/intel_sseu.c`, `gt/intel_tlb.c`, `gt/intel_gt_clock_utils.c`,
+`gt/intel_migrate.c`, `intel_uncore.c` and `include/drm/intel/i915_pciids.h`, and the xe driver's
+`xe_execlist.c`, `xe_lrc.c`, `xe_pt.c`, `xe_vm.c`, `xe_ggtt.c`, `xe_pat.c`, `xe_mocs.c`,
+`xe_ring_ops.c`, `xe_gt_mcr.c`, `xe_gt_topology.c`, `xe_vram.c`, `xe_wa.c`, `xe_tuning.c` and
+`xe_migrate.c`, for the registers, the layout of contexts, the settings each chip needs and the
+order of a reset; and Mesa's `src/intel/dev/intel_device_info.c` and `src/intel/isl/isl.c` for the
+numbers of threads and the kinds of caching. All of them are Intel's under the MIT licence below.
+The driver's structure, names and code are our own.
+
 ## Intel i915 display files
 
 Copyright © 2019 Intel Corporation
