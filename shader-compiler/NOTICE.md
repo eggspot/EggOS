@@ -58,3 +58,6 @@ All code here is EggOS's own. These sources were read for how things work:
   samples, takes its inputs from coefficients and reads and writes the tile's memory, and how
   images lie in memory: `src/apple/`. The bytes the disassembler's tests know are checked against
   in `src/apple/tests.rs`. No code or table was copied.
+- The Vulkan, OpenGL and Direct3D 11 specifications: which vertices the primitives of each topology
+  have and which of them provokes, how a patch's levels divide it, which primitives a capture
+  takes, and what task and mesh shaders hand on: `src/geometry/`.

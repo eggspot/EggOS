@@ -50,6 +50,46 @@ pub fn gather_outputs(shader: &mut Shader) {
     let end = shader.label();
     let mut gatherer = Gatherer { homes, end };
     rewrite(shader, &mut gatherer);
+    let mut builder = end_once(shader, end);
+    let zero = builder.integer(0);
+    for ((slot, component), (local, _)) in gatherer.homes {
+        let value = builder.read_local(local, zero);
+        builder.effect(Kind::WriteOutput {
+            slot,
+            component,
+            index: None,
+            vertex: None,
+            values: Few::new(&[value]),
+        });
+    }
+    *shader = builder.finish();
+    super::promote_locals(shader);
+}
+
+struct Returner(Label);
+
+impl Rewriter for Returner {
+    fn rewrite(&mut self, _builder: &mut Builder, kind: Kind) -> Option<Kind> {
+        Some(match kind {
+            Kind::Return => Kind::Branch {
+                label: self.0,
+                values: Vec::new(),
+            },
+            other => other,
+        })
+    }
+}
+
+/// Turns every return into a way to the shader's end, so that something can follow it.
+pub(crate) fn gather_returns(shader: &mut Shader) {
+    let end = shader.label();
+    rewrite(shader, &mut Returner(end));
+    *shader = end_once(shader, end).finish();
+}
+
+/// Takes the shader's body, whose returns are branches to `end` by now, and gives back a builder
+/// that is where they all lead.
+fn end_once(shader: &mut Shader, end: Label) -> Builder {
     let mut body = core::mem::take(&mut shader.body);
     let is_last = |operation: &Operation| matches!(operation.kind, Kind::Branch { label, .. } if label == end);
     if body.operations.last().is_some_and(is_last) {
@@ -69,19 +109,7 @@ pub fn gather_outputs(shader: &mut Shader) {
             builder.push(operation);
         }
     }
-    let zero = builder.integer(0);
-    for ((slot, component), (local, _)) in gatherer.homes {
-        let value = builder.read_local(local, zero);
-        builder.effect(Kind::WriteOutput {
-            slot,
-            component,
-            index: None,
-            vertex: None,
-            values: Few::new(&[value]),
-        });
-    }
-    *shader = builder.finish();
-    super::promote_locals(shader);
+    builder
 }
 
 impl Rewriter for Gatherer {

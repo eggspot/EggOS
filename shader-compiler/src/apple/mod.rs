@@ -45,13 +45,12 @@ mod waits;
 pub use crate::passes::hardware::POINT_COORDINATE;
 pub use instruction::MemoryFormat;
 pub use outputs::{HandedOn, Linked};
-pub use prepare::{
-    Attribute, AttributeFormat, AttributeKind, AttributeLayout, Coefficient, Interpolated,
-};
+pub use prepare::{Coefficient, Interpolated};
 pub use targets::{
     Blend, BlendCombination, BlendEquation, BlendFactor, LogicOperation, Target, TargetNumbers,
 };
 
+use crate::attributes::Attribute;
 use crate::ir::{Kind, Shader, Slot, Stage, slot};
 use crate::machine::allocate::allocate;
 use crate::machine::schedule::schedule;

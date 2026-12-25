@@ -44,6 +44,18 @@ pub(crate) fn rewrite<R: Rewriter>(shader: &mut Shader, rewriter: &mut R) {
     *shader = builder.finish();
 }
 
+/// Writes the operations of `body`, whose values are the builder's shader's own, where `builder`
+/// is, as `rewriter` has them.
+pub(crate) fn rewrite_into<R: Rewriter>(builder: &mut Builder, body: Region, rewriter: &mut R) {
+    let mut pass = Pass {
+        renamed: (0..builder.shader().widths.len())
+            .map(|index| Value(crate::ir::number(index)))
+            .collect(),
+        rewriter,
+    };
+    pass.region(builder, body);
+}
+
 impl<R: Rewriter> Pass<'_, R> {
     fn region(&mut self, builder: &mut Builder, region: Region) {
         for operation in region.operations {

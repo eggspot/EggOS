@@ -10,6 +10,7 @@ use super::instruction::{
     small_float, table, written,
 };
 use super::*;
+use crate::attributes::{AttributeFormat, AttributeKind, AttributeLayout};
 use crate::builder::Builder;
 use crate::evaluate::{read_word, write_word};
 use crate::ir::{Few, InputPlace, Interpolation, Varying, Width};

@@ -307,7 +307,7 @@ fn combined(
         Some(bits) => {
             let mask = builder.integer(u32::MAX >> (u32::BITS - bits.clamp(1, u32::BITS)));
             let number = builder.alu(Alu::And, &[result, mask]);
-            from_normalised(builder, number, bits, is_signed)
+            from_normalised(builder, number, 0, bits, is_signed)
         }
         None => result,
     }

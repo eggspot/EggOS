@@ -3,6 +3,9 @@
 use super::instruction::{MemoryFormat, Spot, special};
 use super::outputs::HandedOn;
 use super::{AppleOptions, CompileError, LANES, UserData, is_by_sample};
+use crate::attributes::{
+    Attribute, AttributeFormat, AttributeKind, AttributeLayout, as_taken, tens,
+};
 use crate::builder::Builder;
 use crate::ir::{
     Alu, Dimension, Kind, Level, Resource, Sample, SampleKind, Shader, Slot, Space, Stage,
@@ -131,68 +134,6 @@ impl Fetched {
             buffer: (detail >> 9) as u8,
         }
     }
-}
-
-/// What the numbers of an attribute mean.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttributeKind {
-    Float,
-    /// From zero, or from minus one, to one.
-    Normalised {
-        is_signed: bool,
-    },
-    Whole {
-        is_signed: bool,
-    },
-    /// Whole numbers that the shader takes as floats.
-    Scaled {
-        is_signed: bool,
-    },
-}
-
-/// How wide the numbers of an attribute are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttributeLayout {
-    Eight,
-    Sixteen,
-    ThirtyTwo,
-    /// Three of ten bits and one of two in a word.
-    Tens,
-    /// Floats of eleven, eleven and ten bits in a word.
-    Elevens,
-}
-
-impl AttributeLayout {
-    const fn bytes(self) -> u32 {
-        match self {
-            Self::Eight => 1,
-            Self::Sixteen => 2,
-            Self::ThirtyTwo | Self::Tens | Self::Elevens => 4,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AttributeFormat {
-    pub kind: AttributeKind,
-    pub layout: AttributeLayout,
-    pub components: u8,
-    /// Whether blue comes first.
-    pub is_reversed: bool,
-}
-
-/// An attribute of a vertex and where it is in memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Attribute {
-    pub slot: Slot,
-    pub format: AttributeFormat,
-    pub buffer: u8,
-    /// Both in bytes, multiples of a component's.
-    pub offset: u32,
-    pub stride: u32,
-    /// How many instances share an element, or none where each vertex has its own; zero where all
-    /// instances share the first.
-    pub instances: Option<u32>,
 }
 
 /// How a fragment's input comes about from its vertices'.
@@ -508,57 +449,6 @@ const fn loaded_as(format: AttributeFormat) -> Option<MemoryFormat> {
         (AttributeLayout::Sixteen, ..) => MemoryFormat::Whole16,
         (AttributeLayout::ThirtyTwo, ..) => MemoryFormat::Whole32,
     })
-}
-
-/// A number of an attribute as the shader takes it, out of the `bits` it was loaded with.
-fn as_taken(builder: &mut Builder, word: Value, kind: AttributeKind, bits: Width) -> Value {
-    let (is_signed, is_scaled) = match kind {
-        AttributeKind::Whole { is_signed } => (is_signed, false),
-        AttributeKind::Scaled { is_signed } => (is_signed, true),
-        _ => return word,
-    };
-    let word = match bits != Width::W32 && is_signed {
-        true => {
-            let small = builder.alu_to(Alu::UToU, &[word], bits);
-            builder.alu_to(Alu::SToS, &[small], Width::W32)
-        }
-        false => word,
-    };
-    match (is_scaled, is_signed) {
-        (false, _) => word,
-        (true, true) => builder.alu_to(Alu::SToF, &[word], Width::W32),
-        (true, false) => builder.alu_to(Alu::UToF, &[word], Width::W32),
-    }
-}
-
-/// The four numbers of a word of ten, ten, ten and two bits.
-fn tens(builder: &mut Builder, word: Value, kind: AttributeKind) -> Vec<Value> {
-    const PLACES: [(u32, u32); 4] = [(0, 10), (10, 10), (20, 10), (30, 2)];
-    let (is_signed, is_normalised, is_whole) = match kind {
-        AttributeKind::Float => (false, false, true),
-        AttributeKind::Normalised { is_signed } => (is_signed, true, false),
-        AttributeKind::Whole { is_signed } => (is_signed, false, true),
-        AttributeKind::Scaled { is_signed } => (is_signed, false, false),
-    };
-    PLACES
-        .iter()
-        .map(|&(at, bits)| {
-            let number = crate::formulas::field(builder, word, at, bits, is_signed);
-            if is_whole {
-                return number;
-            }
-            let conversion = if is_signed { Alu::SToF } else { Alu::UToF };
-            let float = builder.alu_to(conversion, &[number], Width::W32);
-            if !is_normalised {
-                return float;
-            }
-            let most = (1u32 << (bits - u32::from(is_signed))) - 1;
-            let scale = builder.float(1.0 / f64::from(most), Width::W32);
-            let scaled = builder.fmul(float, scale);
-            let least = builder.float(-1.0, Width::W32);
-            builder.alu(Alu::FMax, &[scaled, least])
-        })
-        .collect()
 }
 
 impl Hardware for AppleHardware<'_> {
