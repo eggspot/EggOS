@@ -1,6 +1,7 @@
 //! The shader compiler (#240): every shader language a program brings goes into one form of
 //! ours ([`ir`]), is made smaller by [`passes`], which also spell out what a machine can't do,
-//! and leaves as a GPU's own machine code ([`adreno`], [`amd`], [`intel`], [`mali`], [`nvidia`]), or as
+//! and leaves as a GPU's own machine code ([`adreno`], [`amd`], [`apple`], [`intel`], [`mali`],
+//! [`nvidia`]), or as
 //! SPIR-V for a virtual GPU ([`spirv::write`]). [`evaluate`] runs the form on the CPU: the
 //! software device's base, and the proof in tests that a front end and a pass kept a shader's
 //! meaning.
@@ -17,6 +18,7 @@ extern crate alloc;
 
 pub mod adreno;
 pub mod amd;
+pub mod apple;
 pub mod bitcode;
 pub mod builder;
 pub mod check;

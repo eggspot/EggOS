@@ -53,3 +53,8 @@ All code here is EggOS's own. These sources were read for how things work:
   uniforms, ask the texture unit, write a vertex to memory and call blend shaders: `src/mali/`.
   The words its assembler's tests know are checked against in `src/mali/tests.rs`. No code or
   table was copied.
+- Dougall Johnson's documentation of Apple's G13 instruction set and Mesa's Asahi compiler and
+  drivers: the instructions and their encodings, how lanes are masked, how a fragment tests its
+  samples, takes its inputs from coefficients and reads and writes the tile's memory, and how
+  images lie in memory: `src/apple/`. The bytes the disassembler's tests know are checked against
+  in `src/apple/tests.rs`. No code or table was copied.
