@@ -31,6 +31,12 @@ pub(super) fn drawn(builder: &mut Builder, value: SystemValue) -> Option<Value> 
     Some(block::word(builder, at))
 }
 
+/// The number shaders know primitive `number` of the block's draw by.
+pub(super) fn primitive_id(builder: &mut Builder, number: Value) -> Value {
+    let before = block::word(builder, given::PRIMITIVES_BEFORE);
+    builder.iadd(before, number)
+}
+
 fn has_indices(builder: &mut Builder) -> Value {
     let bytes = block::word(builder, given::INDEX_BYTES);
     builder.is_nonzero(bytes)

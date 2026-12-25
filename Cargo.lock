@@ -234,6 +234,20 @@ name = "eggos-gpt"
 version = "0.4.0"
 
 [[package]]
+name = "eggos-gpu"
+version = "0.4.0"
+dependencies = [
+ "eggos-crypto",
+ "eggos-gpu-abi",
+ "eggos-math",
+ "eggos-shader-compiler",
+]
+
+[[package]]
+name = "eggos-gpu-abi"
+version = "0.4.0"
+
+[[package]]
 name = "eggos-hal"
 version = "0.4.0"
 dependencies = [

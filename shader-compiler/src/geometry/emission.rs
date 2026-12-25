@@ -6,7 +6,7 @@ use super::block::{self, Area, Word, given};
 use super::culling::Culling;
 use super::layout::{Component, Layout};
 use super::patches::PLACE_BYTES;
-use super::vertices::{GROUP, drawn, inline, into_compute, invocation};
+use super::vertices::{GROUP, drawn, inline, into_compute, invocation, primitive_id};
 use crate::builder::Builder;
 use crate::ir::{Alu, Kind, Local, Shader, Stage, SystemValue, Topology, Value, Width};
 use crate::passes::gather_returns;
@@ -464,7 +464,7 @@ impl Rewriter for Emitter<'_> {
             Kind::System(value) => {
                 let value = match value {
                     SystemValue::InvocationId => self.invocation,
-                    SystemValue::PrimitiveId => self.primitive,
+                    SystemValue::PrimitiveId => primitive_id(builder, self.primitive),
                     value => drawn(builder, value)?,
                 };
                 return Some(alloc::vec![value]);

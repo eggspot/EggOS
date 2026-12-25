@@ -1,0 +1,15 @@
+[package]
+name = "eggos-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+eggos-crypto = { path = "../crypto" }
+eggos-gpu-abi = { path = "../gpu-abi" }
+eggos-math = { path = "../math" }
+eggos-shader-compiler = { path = "../shader-compiler" }
+
+[lints]
+workspace = true

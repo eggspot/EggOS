@@ -18,6 +18,8 @@ pub mod given {
     /// draw's buffer of indices starts there too.
     pub const HEAP: u32 = 8;
     pub const HEAP_END: u32 = 16;
+    /// How many primitives of the same draw were in blocks before this one.
+    pub const PRIMITIVES_BEFORE: u32 = 24;
     /// How many vertices, or indices, and instances are drawn: the first four words of any
     /// API's indirect draws in one order. For mesh shaders the three counts of groups.
     pub const VERTICES: u32 = 32;
@@ -111,6 +113,9 @@ pub(super) enum Area {
 const AREAS_AT: u32 = left::END;
 const AREA_COUNT: u32 = 24;
 const WORDS_AT: u32 = AREAS_AT + AREA_COUNT * 8;
+
+/// What the boundaries of all areas may cost.
+pub(super) const MOST_AREAS_BYTES: u64 = AREA_COUNT as u64 * 2 * 256;
 
 /// Numbers the steps leave for each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

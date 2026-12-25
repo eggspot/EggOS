@@ -9,7 +9,7 @@ use super::mesh::{self, MeshLayout, TASK_AREAS, TASK_SUMS};
 use super::patches::{self, PLACE_BYTES, PatchLayout, plain_control};
 use super::tessellator::{self, Division};
 use super::vertices::{self, GROUP, into_compute};
-use super::{Expanded, LastDraw, MeshPipeline, Pipeline, fetch};
+use super::{Expanded, HeapNeeds, LastDraw, MeshPipeline, Pipeline, fetch};
 use crate::builder::Builder;
 use crate::ir::{Alu, Shader, Stage, Topology, Value};
 use crate::steps::code::{self, Counter};
@@ -64,6 +64,7 @@ pub(super) fn expand(pipeline: &Pipeline) -> Expanded {
     let plan = Plan::of(pipeline);
     Expanded {
         steps: plan.steps.iter().map(|&step| plan.shader(step)).collect(),
+        needs: plan.needs(),
         last: pipeline.rasterises.then(|| plan.last()),
     }
 }
@@ -106,6 +107,44 @@ impl<'a> Plan<'a> {
             }
         }
         steps
+    }
+
+    fn needs(&self) -> HeapNeeds {
+        /// The most vertices and primitives that a patch is divided into: a square with every
+        /// level at 64.
+        const MOST_PLACES: u64 = 63 * 63 + 4 * 64;
+        const MOST_DIVIDED: u64 = 2 * 64 * 64;
+        let each = |emission: &Emission| {
+            let sums = 9 * emission.streams.len() as u64;
+            u64::from(emission.room() * emission.layout.bytes + emission.indices() * 4)
+                + u64::from(emission.captured_bytes())
+                + sums
+        };
+        let of_primitive = self.primitives.as_ref().map_or(0, |primitives| {
+            u64::from(primitives.emission.invocations) * each(&primitives.emission)
+        });
+        let assembly = self.pipeline.assembly;
+        let listed = u64::from(assembly.most_corners_of_a_vertex()) * 4;
+        let mut needs = HeapNeeds {
+            vertex: self.vertex.bytes.into(),
+            listed_vertex: if self.pipeline.has_restart { listed } else { 0 },
+            draw: block::MOST_AREAS_BYTES,
+            ..HeapNeeds::default()
+        };
+        match &self.tessellation {
+            None => needs.primitive = of_primitive,
+            Some(patches) => {
+                let corners = u64::from(patches.division.corners());
+                let evaluated = match self.primitives {
+                    Some(_) => u64::from(patches.evaluated.bytes),
+                    None => 0,
+                };
+                needs.patch = u64::from(patches.layout.bytes() + 3 * PATCH_SUMS.bytes());
+                needs.divided_patch = MOST_PLACES * (u64::from(PLACE_BYTES) + evaluated)
+                    + MOST_DIVIDED * (corners * 4 + of_primitive);
+            }
+        }
+        needs
     }
 
     /// The number of `step`, or how many there are where it isn't one.
@@ -482,7 +521,20 @@ pub(super) fn expand_mesh(pipeline: &MeshPipeline) -> Expanded {
         topology: layout.topology(),
         has_indices: false,
     });
-    Expanded { steps, last }
+    let of_group = u64::from(layout.vertex.bytes * layout.most_vertices)
+        + u64::from(layout.primitive.bytes * layout.most_primitives)
+        + 8;
+    let of_task = |task: &Shader| u64::from(mesh::payload_bytes(task) + 3 * TASK_SUMS.bytes());
+    Expanded {
+        steps,
+        needs: HeapNeeds {
+            task: pipeline.task.map_or(0, of_task),
+            mesh: of_group,
+            draw: block::MOST_AREAS_BYTES,
+            ..HeapNeeds::default()
+        },
+        last,
+    }
 }
 
 const TASK_STEP: u32 = 1;

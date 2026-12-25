@@ -75,11 +75,29 @@ pub struct MeshPipeline<'a> {
     pub has_cull_distances: bool,
 }
 
+/// The bytes a draw takes from its heap at most, for each thing it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeapNeeds {
+    /// For each vertex of each instance, each corner that indices list for an instance, and
+    /// each primitive of each instance that isn't a patch.
+    pub vertex: u64,
+    pub listed_vertex: u64,
+    pub primitive: u64,
+    /// For each patch, and what it may take more once it is divided as finely as can be.
+    pub patch: u64,
+    pub divided_patch: u64,
+    /// For each task, each group of a mesh shader, and for any draw at all.
+    pub task: u64,
+    pub mesh: u64,
+    pub draw: u64,
+}
+
 /// What a pipeline becomes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expanded {
     /// The compute shaders, in their order.
     pub steps: Vec<Shader>,
+    pub needs: HeapNeeds,
     /// The draw after them, where there is one.
     pub last: Option<LastDraw>,
 }

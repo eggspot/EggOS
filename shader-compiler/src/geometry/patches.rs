@@ -3,7 +3,7 @@
 
 use super::block::{self, Area, Word, given};
 use super::layout::{Component, Layout};
-use super::vertices::{GROUP, drawn, inline, into_compute, invocation};
+use super::vertices::{GROUP, drawn, inline, into_compute, invocation, primitive_id};
 use crate::builder::Builder;
 use crate::ir::{
     Few, Kind, Shader, Slot, Stage, SystemValue, Topology, Value, Varying, Width, slot,
@@ -272,7 +272,7 @@ impl Rewriter for Controller<'_> {
             Kind::System(value) => {
                 let value = match value {
                     SystemValue::InvocationId => builder.system(SystemValue::LocalInvocationIndex),
-                    SystemValue::PrimitiveId => self.patch,
+                    SystemValue::PrimitiveId => primitive_id(builder, self.patch),
                     SystemValue::PatchVertices => builder.integer(self.vertices),
                     value => drawn(builder, value)?,
                 };
@@ -393,12 +393,13 @@ pub(super) fn last_evaluation(shader: &Shader, inputs: &PatchLayout, gives_patch
     let number = builder.system(SystemValue::VertexIndex);
     let mut evaluator = evaluator(&mut builder, number, inputs, is_triangle);
     if gives_patch {
+        let number = primitive_id(&mut builder, evaluator.patch);
         builder.effect(Kind::WriteOutput {
             slot: slot::PRIMITIVE_ID,
             component: 0,
             index: None,
             vertex: None,
-            values: Few::new(&[evaluator.patch]),
+            values: Few::new(&[number]),
         });
     }
     crate::passes::rewrite::rewrite_into(&mut builder, body, &mut evaluator);
@@ -444,7 +445,7 @@ impl Rewriter for Evaluator<'_> {
                         builder.float(0.0, Width::W32)
                     }
                     SystemValue::TessCoordinate(axis) => self.place[usize::from(axis)],
-                    SystemValue::PrimitiveId => self.patch,
+                    SystemValue::PrimitiveId => primitive_id(builder, self.patch),
                     SystemValue::PatchVertices => builder.integer(self.inputs.vertices),
                     value => drawn(builder, value)?,
                 };

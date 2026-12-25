@@ -5,8 +5,8 @@
 use crate::fold::{float_bits, float_value, fold};
 use crate::ir::{
     Alu, AtomicOperation, BindingClass, Combine, ImageAccess, ImageQuery, ImageShape, InputPlace,
-    Kind, Label, Level, RayQuery, Region, Resource, Results, Sample, SampleKind, Shader, Slot,
-    Space, SubgroupOperation, SystemValue, TexelFormat, TraceRay, Value, Width,
+    Kind, Label, Level, Number, RayQuery, Region, Resource, Results, Sample, SampleKind, Shader,
+    Slot, Space, SubgroupOperation, SystemValue, TexelFormat, TraceRay, Value, Width,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -103,6 +103,10 @@ pub trait Host {
     fn read(&mut self, memory: Memory, address: u64, bytes: &mut [u8]);
     /// Puts `bytes` into `memory`; what is past its end is dropped.
     fn write(&mut self, memory: Memory, address: u64, bytes: &[u8]);
+    /// Runs before and after an atomic operation reads and writes, so that no other group comes
+    /// in between.
+    fn begin_atomic(&mut self) {}
+    fn end_atomic(&mut self) {}
     /// How many bytes a buffer has.
     fn buffer_size(&mut self, _buffer: Bound) -> u32 {
         0
@@ -610,12 +614,14 @@ impl<H: Host> Run<'_, H> {
             } => {
                 let address = self.get(*address, lane);
                 let width = self.shader.width(*value);
+                self.host.begin_atomic();
                 let old = self.load(space, address, width, lane);
                 let compare = compare.map(|compare| self.get(compare, lane));
                 let new = atomic_result(*operation, old, self.get(*value, lane), compare, width);
                 if *operation != AtomicOperation::Load {
                     self.store(space, address, width, new, lane);
                 }
+                self.host.end_atomic();
                 for result in results.iter() {
                     self.set(result, lane, old);
                 }
@@ -835,10 +841,12 @@ impl<H: Host> Run<'_, H> {
         }
     }
 
-    fn set_words(&mut self, results: Results, lane: usize, words: &[u32]) {
+    fn set_words(&mut self, results: Results, lane: usize, words: &[u32], number: Number) {
         for (result, &word) in results.iter().zip(words) {
             let bits = match self.shader.width(result) {
-                Width::W16 => float_bits(f64::from(f32::from_bits(word)), Width::W16),
+                Width::W16 if number == Number::Float => {
+                    float_bits(f64::from(f32::from_bits(word)), Width::W16)
+                }
                 _ => u64::from(word),
             };
             self.set(result, lane, bits);
@@ -855,21 +863,27 @@ impl<H: Host> Run<'_, H> {
                         let count = results.count.saturating_sub(1) as usize;
                         let mut words = texel[..count.min(4)].to_vec();
                         words.push(texel[4]);
-                        self.set_words(results, lane, &words);
+                        self.set_words(results, lane, &words, sample.number);
                     }
-                    false => self.set_words(results, lane, &texel),
+                    false => self.set_words(results, lane, &texel, sample.number),
                 }
             }
             Kind::ReadImage(access) => {
                 let request = self.texel_request(access, lane);
                 let texel = self.host.read_texel(&request);
-                self.set_words(results, lane, &texel);
+                self.set_words(results, lane, &texel, access.number);
             }
             Kind::WriteImage(access, values) if !self.is_helper[lane] => {
                 let request = self.texel_request(access, lane);
                 let mut texel = [0; 4];
                 for (word, &value) in texel.iter_mut().zip(values.as_slice()) {
-                    *word = self.word(value, lane);
+                    *word = match self.shader.width(value) {
+                        Width::W16 if access.number == Number::Float => {
+                            let own = float_value(self.get(value, lane), Width::W16);
+                            (own as f32).to_bits()
+                        }
+                        _ => self.word(value, lane),
+                    };
                 }
                 self.host.write_texel(&request, texel);
             }
@@ -880,6 +894,7 @@ impl<H: Host> Run<'_, H> {
                 compare,
             } => {
                 let request = self.texel_request(image, lane);
+                self.host.begin_atomic();
                 let mut texel = self.host.read_texel(&request);
                 let old = u64::from(texel[0]);
                 let compare = compare.map(|compare| self.get(compare, lane));
@@ -889,6 +904,7 @@ impl<H: Host> Run<'_, H> {
                     texel[0] = new as u32;
                     self.host.write_texel(&request, texel);
                 }
+                self.host.end_atomic();
                 for result in results.iter() {
                     self.set(result, lane, old);
                 }
@@ -902,7 +918,7 @@ impl<H: Host> Run<'_, H> {
                 let image = self.bound(image, lane);
                 let level = level.map_or(0, |level| self.word(level, lane));
                 let answer = self.host.image(image, *query, level);
-                self.set_words(results, lane, &answer);
+                self.set_words(results, lane, &answer, Number::Unsigned);
             }
             Kind::Demote(condition) => {
                 let holds = condition.is_none_or(|condition| self.get(condition, lane) != 0);
@@ -1052,7 +1068,7 @@ impl<H: Host> Run<'_, H> {
                     }
                 }
                 for &lane in lanes {
-                    self.set_words(results, lane, &ballot);
+                    self.set_words(results, lane, &ballot, Number::Unsigned);
                 }
                 return;
             }
