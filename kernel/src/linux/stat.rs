@@ -466,6 +466,31 @@ fn descriptor_status(files: &Descriptors, fd: u64) -> Result<Status, Errno> {
         FileKind::MemoryDevice(_, node) => Ok(node_status(*node)),
         FileKind::Window(_) => Ok(WINDOW),
         FileKind::RenderNode(_) => Ok(RENDER_NODE),
+        FileKind::Gpu(_, number) => {
+            use crate::vfs::devfs;
+            let own = number.map(|number| (devfs::gpu_node(number as usize), number));
+            let (inode, minor) = own.unwrap_or((devfs::NO_GPU, devfs::NO_GPU_MINOR));
+            Ok(Status {
+                inode,
+                represented_device: Device {
+                    major: devfs::GPU_MAJOR,
+                    minor,
+                },
+                ..RENDER_NODE
+            })
+        }
+        FileKind::GpuExport(crate::gpu::Exported::Memory(memory)) => Ok(Status {
+            device: MEMORY_FILES,
+            inode: memory.number(),
+            mode: S_IFREG | 0o600,
+            links: 1,
+            size: memory.bytes(),
+            ..CONSOLE
+        }),
+        FileKind::GpuExport(crate::gpu::Exported::Timeline(timeline)) => Ok(Status {
+            inode: timeline.number(),
+            ..EVENT_FILE
+        }),
         FileKind::GpuBuffer(buffer) => Ok(Status {
             device: MEMORY_FILES,
             inode: u64::from(buffer.resource()),

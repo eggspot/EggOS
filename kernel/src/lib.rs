@@ -25,6 +25,7 @@ pub mod display;
 pub mod drag_payload;
 pub mod elf;
 pub mod exception;
+pub mod gpu;
 pub mod heap;
 pub mod high_memory;
 pub mod init;

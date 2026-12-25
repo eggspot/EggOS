@@ -694,6 +694,8 @@ fn can_be_watched(kind: &FileKind) -> bool {
         | FileKind::RenderNode(_)
         | FileKind::GpuBuffer(_)
         | FileKind::GpuFence(_)
+        | FileKind::Gpu(..)
+        | FileKind::GpuExport(_)
         | FileKind::AgentChannel(_)
         | FileKind::Socket(_)
         | FileKind::InetSocket(_)

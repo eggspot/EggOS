@@ -171,6 +171,15 @@ it. Only devices with coherent DMA are driven: a probe refuses the others.
   no answer). A device without the queue, or without memory for the image, keeps the pointer
   drawn in software.
 
+- **GPUs that work for programs** (#240). `/dev/gpu/<number>` is one device for each GPU, and
+  `/dev/gpu/none` shares memory and timelines without one. The calls are the same for every GPU
+  (the `eggos-gpu-abi` crate): memory, mappings at GPU addresses the program chooses, queues,
+  timelines to wait for, and files to share them with other programs. Every opener has an address
+  space of its own on the GPU. A submission waits in the kernel until its timelines are there, so
+  the GPU never waits for a program; a queue whose work takes more than ten seconds is given up,
+  the GPU is started again, and everybody else goes on. Each GPU's driver implements
+  `RenderDriver` in `drivers/src/gpu/render/`.
+
 - **virtio-input** (D113). One event queue of up to 64 entries and 64 event buffers of 8 bytes
   (type, code, value, little-endian) in one 4 KiB region, every buffer always posted: `poll`
   takes the events the device wrote, oldest first, up to a budget, posts their buffers again and

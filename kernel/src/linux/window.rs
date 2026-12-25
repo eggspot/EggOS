@@ -18,8 +18,8 @@ use crate::terminal::{
     type_in_terminal, with_windows,
 };
 use crate::window::{
-    self, Connection, GpuPicture, PixelBuffer, QueryAnswer, QueryRequest, ServerError,
-    copy_content_rows,
+    self, Connection, GpuPicture, PictureMemory, PixelBuffer, QueryAnswer, QueryRequest,
+    ServerError, copy_content_rows,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -898,13 +898,18 @@ pub fn ioctl<P: Platform>(
                 NO_GPU_BUFFER => None,
                 fd => {
                     let file = thread.files().file(u64::from(fd))?;
-                    let FileKind::GpuBuffer(gpu) = file.kind() else {
-                        return Err(Errno::EINVAL);
+                    let memory: Arc<dyn PictureMemory> = match file.kind() {
+                        FileKind::GpuBuffer(gpu) => {
+                            gpu.wait::<P>(false).map_err(|_| Errno::EIO)?;
+                            Arc::clone(gpu) as _
+                        }
+                        FileKind::GpuExport(crate::gpu::Exported::Memory(memory)) => {
+                            Arc::clone(memory) as _
+                        }
+                        _ => return Err(Errno::EINVAL),
                     };
-                    let picture =
-                        GpuPicture::new(Arc::clone(gpu), width, height, stride, u64::from(offset))
-                            .ok_or(Errno::EINVAL)?;
-                    gpu.wait::<P>(false).map_err(|_| Errno::EIO)?;
+                    let picture = GpuPicture::new(memory, width, height, stride, u64::from(offset))
+                        .ok_or(Errno::EINVAL)?;
                     Some(Arc::new(picture))
                 }
             };

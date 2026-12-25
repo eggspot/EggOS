@@ -12,6 +12,7 @@ eggos-crypto = { path = "../crypto" }
 eggos-drivers = { path = "../drivers" }
 eggos-eggfs = { path = "../eggfs" }
 eggos-gpt = { path = "../gpt" }
+eggos-gpu-abi = { path = "../gpu-abi" }
 eggos-hal = { path = "../hal" }
 eggos-net = { path = "../net" }
 eggos-wifi = { path = "../wifi" }

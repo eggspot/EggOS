@@ -168,6 +168,7 @@ dependencies = [
  "eggos-calendar",
  "eggos-element-tree",
  "eggos-font",
+ "eggos-gpu-abi",
  "eggos-palette",
  "eggos-terminal",
 ]
@@ -291,6 +292,7 @@ dependencies = [
  "eggos-eggfs",
  "eggos-element-tree",
  "eggos-gpt",
+ "eggos-gpu-abi",
  "eggos-hal",
  "eggos-image",
  "eggos-math",

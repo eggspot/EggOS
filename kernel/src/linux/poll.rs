@@ -553,7 +553,10 @@ fn events_of(kind: &FileKind, requested: u16, readable: bool, pending: &dyn Fn()
         | FileKind::MemoryFile(_)
         | FileKind::MemoryDevice(..) => requested & (OUTPUT_EVENTS | INPUT_EVENTS),
         FileKind::RenderNode(_) => requested & OUTPUT_EVENTS,
-        FileKind::GpuBuffer(_) => requested & (OUTPUT_EVENTS | INPUT_EVENTS),
+        FileKind::GpuBuffer(_) | FileKind::GpuExport(_) => {
+            requested & (OUTPUT_EVENTS | INPUT_EVENTS)
+        }
+        FileKind::Gpu(..) => requested & OUTPUT_EVENTS,
         FileKind::GpuFence(fence) => super::sync_file::events(fence.may_have_passed(), requested),
         FileKind::Path(_) => event::NVAL,
         FileKind::Pipe(end) => end.events(requested),
@@ -1478,7 +1481,10 @@ pub(super) fn read_event<P: Platform>(
                 for entry in buffers.entries() {
                     let (base, length) = super::iovec(entry);
                     let part = (bytes.len() - at).min(length as usize);
-                    if process.write_user_memory(base, &bytes[at..at + part]).is_err() {
+                    if process
+                        .write_user_memory(base, &bytes[at..at + part])
+                        .is_err()
+                    {
                         break;
                     }
                     at += part;
@@ -1496,7 +1502,10 @@ pub(super) fn read_event<P: Platform>(
                     for entry in buffers.entries() {
                         let (base, length) = super::iovec(entry);
                         let part = (copied - at).min(length as usize);
-                        if process.write_user_memory(base, &bytes[at..at + part]).is_err() {
+                        if process
+                            .write_user_memory(base, &bytes[at..at + part])
+                            .is_err()
+                        {
                             break;
                         }
                         at += part;

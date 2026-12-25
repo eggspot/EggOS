@@ -190,7 +190,46 @@ pub const DSP: u64 = 35;
 /// `/dev/dsp`'s device number, Linux's OSS major and its first `dsp` minor.
 pub const DSP_DEVICE: (u32, u32) = (14, 3);
 
-const FILES: [(&[u8], u64); 24] = [
+/// `/dev/gpu`, the directory of the GPUs that work for programs (#240).
+const GPUS: u64 = 36;
+
+/// `/dev/gpu/none`'s node: memory and timelines without a GPU.
+pub const NO_GPU: u64 = 37;
+
+const FIRST_GPU: u64 = 0x3_0000;
+const MOST_GPUS: u64 = 64;
+
+/// The major device number of the GPUs, whose minor is a GPU's number, and the minor of
+/// `/dev/gpu/none`.
+pub const GPU_MAJOR: u32 = 241;
+pub const NO_GPU_MINOR: u32 = 255;
+
+/// The node of `/dev/gpu/<number>`.
+pub const fn gpu_node(number: usize) -> u64 {
+    FIRST_GPU + number as u64
+}
+
+fn gpu_of(node: u64) -> Option<usize> {
+    let number = node.checked_sub(FIRST_GPU).filter(|&own| own < MOST_GPUS)?;
+    usize::try_from(number).ok()
+}
+
+fn gpu_name(number: usize) -> Name {
+    let mut digits = [0; 3];
+    let mut start = digits.len();
+    let mut left = number;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 || start == 0 {
+            break;
+        }
+    }
+    Name::new(&digits[start..])
+}
+
+const FILES: [(&[u8], u64); 25] = [
     (eggos_android_properties::AREA_NAME, PROPERTIES),
     (b"agent", AGENT),
     (eggos_android_log::LOG_NAME, ANDROID_LOG),
@@ -199,6 +238,7 @@ const FILES: [(&[u8], u64); 24] = [
     (b"dsp", DSP),
     (b"fd", FD),
     (b"full", FULL),
+    (b"gpu", GPUS),
     (b"kmsg", KMSG),
     (b"null", NULL),
     (b"ptmx", PTMX),
@@ -305,7 +345,7 @@ fn link_of(node: u64) -> Option<&'static [u8]> {
 
 fn kind_of(node: u64) -> NodeKind {
     match node {
-        ROOT | SHM | PTS | SOCKETS | DRI => NodeKind::Directory,
+        ROOT | SHM | PTS | SOCKETS | DRI | GPUS => NodeKind::Directory,
         PROPERTIES | ANDROID_LOG | RTC | SOUND => NodeKind::Regular,
         _ if disk_of(node).is_some() => NodeKind::Regular,
         LOG_WRITER => NodeKind::Socket,
@@ -340,7 +380,7 @@ impl FileSystem for DeviceFiles {
         Attributes {
             kind: self.kind(node),
             permissions: match node {
-                ROOT | PTS | SOCKETS | DRI => 0o755,
+                ROOT | PTS | SOCKETS | DRI | GPUS => 0o755,
                 SHM => 0o1777,
                 PROPERTIES | ANDROID_LOG => 0o444,
                 LOG_WRITER => 0o222,
@@ -378,6 +418,11 @@ impl FileSystem for DeviceFiles {
                 .map(pseudo_terminal_node),
             SOCKETS if name == eggos_android_log::WRITER_NAME => Some(LOG_WRITER),
             DRI if name == RENDER_NODE_NAME => Some(RENDER_NODE),
+            GPUS if name == eggos_gpu_abi::NO_GPU.as_bytes() => Some(NO_GPU),
+            GPUS => parse_number(name)
+                .map(|number| number as usize)
+                .filter(|&number| number < crate::gpu::count())
+                .map(gpu_node),
             _ => None,
         }
     }
@@ -387,6 +432,8 @@ impl FileSystem for DeviceFiles {
             (_, Some(_)) => PTS,
             (LOG_WRITER, None) => SOCKETS,
             (RENDER_NODE, None) => DRI,
+            (NO_GPU, None) => GPUS,
+            _ if gpu_of(node).is_some() => GPUS,
             (_, None) => ROOT,
         }
     }
@@ -400,6 +447,12 @@ impl FileSystem for DeviceFiles {
         }
         if node == RENDER_NODE {
             return Name::new(RENDER_NODE_NAME);
+        }
+        if node == NO_GPU {
+            return Name::new(eggos_gpu_abi::NO_GPU.as_bytes());
+        }
+        if let Some(number) = gpu_of(node) {
+            return gpu_name(number);
         }
         if let Some(index) = disk_of(node) {
             return Name::new(block::facts(index).name.as_bytes());
@@ -475,6 +528,8 @@ impl FileSystem for DeviceFiles {
             URANDOM => Some(URANDOM_DEVICE),
             KMSG => Some(KMSG_DEVICE),
             RENDER_NODE => Some(RENDER_NODE_DEVICE),
+            NO_GPU => Some((GPU_MAJOR, NO_GPU_MINOR)),
+            _ if gpu_of(node).is_some() => gpu_of(node).map(|own| (GPU_MAJOR, own as u32)),
             DSP => Some(DSP_DEVICE),
             TTY => Some(TTY_DEVICE),
             CONSOLE => Some(CONSOLE_DEVICE),
@@ -516,6 +571,17 @@ impl FileSystem for DeviceFiles {
                 node: RENDER_NODE,
                 kind: NodeKind::CharacterDevice,
             }),
+            GPUS if position <= crate::gpu::count() => {
+                let (name, node) = match position.checked_sub(1) {
+                    None => (Name::new(eggos_gpu_abi::NO_GPU.as_bytes()), NO_GPU),
+                    Some(number) => (gpu_name(number), gpu_node(number)),
+                };
+                Some(DirectoryEntry {
+                    name,
+                    node,
+                    kind: NodeKind::CharacterDevice,
+                })
+            }
             _ => None,
         }
     }
@@ -671,6 +737,22 @@ mod tests {
             (&b"renderD128"[..], RENDER_NODE)
         );
         assert!(files.entry(DRI, 1).is_none());
+    }
+
+    #[test]
+    fn gpus_are_listed_after_the_one_that_is_none() {
+        let files = DeviceFiles;
+        let gpus = files.lookup(ROOT, b"gpu").unwrap();
+        assert_eq!(files.kind(gpus), NodeKind::Directory);
+        let none = files.lookup(gpus, b"none").unwrap();
+        assert_eq!(files.character_device(none), Some((241, 255)));
+        assert_eq!(files.parent(none), gpus);
+        let entry = files.entry(gpus, 0).unwrap();
+        assert_eq!((entry.name.as_bytes(), entry.node), (&b"none"[..], none));
+        assert_eq!(files.lookup(gpus, b"63"), None);
+        assert_eq!(files.name(gpu_node(12)).as_bytes(), b"12");
+        assert_eq!(files.parent(gpu_node(3)), gpus);
+        assert_eq!(files.character_device(gpu_node(3)), Some((241, 3)));
     }
 
     #[test]

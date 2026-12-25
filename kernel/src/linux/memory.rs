@@ -171,6 +171,8 @@ fn mapped_file(file: Option<MappedFile<'_>>) -> Result<Arc<OpenFile>, Errno> {
         FileKind::Window(_)
         | FileKind::RenderNode(_)
         | FileKind::GpuBuffer(_)
+        | FileKind::Gpu(..)
+        | FileKind::GpuExport(crate::gpu::Exported::Memory(_))
         | FileKind::MemoryFile(_)
         | FileKind::Regular(_)
         | FileKind::MemoryDevice(MemoryDevice::Zero, _) => Ok(open),
@@ -189,7 +191,11 @@ pub fn brk<P: Platform>(process: &Process<P>, address: u64) -> u64 {
     let limit = process.mmap_top(mmap_top::<P>());
     let current = process.move_program_break(0, limit);
     if address > current
-        && !within_limits(process, address.next_multiple_of(FRAME_SIZE) - current.next_multiple_of(FRAME_SIZE), true)
+        && !within_limits(
+            process,
+            address.next_multiple_of(FRAME_SIZE) - current.next_multiple_of(FRAME_SIZE),
+            true,
+        )
     {
         return current;
     }
@@ -203,8 +209,14 @@ fn within_limits<P: Platform>(process: &Process<P>, length: u64, data: bool) -> 
     let (address_space, data_limit) = {
         let state = process.credentials_and_limits().lock();
         (
-            state.limits.get(resource::AS).map_or(u64::MAX, |limit| limit.soft),
-            state.limits.get(resource::DATA).map_or(u64::MAX, |limit| limit.soft),
+            state
+                .limits
+                .get(resource::AS)
+                .map_or(u64::MAX, |limit| limit.soft),
+            state
+                .limits
+                .get(resource::DATA)
+                .map_or(u64::MAX, |limit| limit.soft),
         )
     };
     if address_space == u64::MAX && (!data || data_limit == u64::MAX) {
@@ -389,7 +401,13 @@ fn map_file<P: Platform>(
         return map_regular(process, *node, &file, wanted);
     }
     match file.kind() {
-        FileKind::Window(_) | FileKind::RenderNode(_) | FileKind::GpuBuffer(_) if !shared => {
+        FileKind::Window(_)
+        | FileKind::RenderNode(_)
+        | FileKind::GpuBuffer(_)
+        | FileKind::Gpu(..)
+        | FileKind::GpuExport(_)
+            if !shared =>
+        {
             return Err(Errno::EACCES);
         }
         FileKind::MemoryFile(_) if !shared && attributes.is_some_and(|a| a.writable) => {
@@ -410,6 +428,12 @@ fn map_file<P: Platform>(
         }
         FileKind::GpuBuffer(buffer) => {
             super::render_node::map_buffer(process, buffer, placement, length, attributes, offset)
+        }
+        FileKind::Gpu(client, _) => {
+            super::gpu_device::map(process, client, placement, length, attributes, offset)
+        }
+        FileKind::GpuExport(crate::gpu::Exported::Memory(memory)) if offset == 0 => {
+            super::gpu_device::map_memory(process, memory, placement, length, attributes)
         }
         FileKind::MemoryFile(memory) => super::memfd::map(
             process, memory, placement, length, attributes, offset, shared,

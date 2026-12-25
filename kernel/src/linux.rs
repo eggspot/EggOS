@@ -71,6 +71,7 @@ pub mod file_locks;
 pub mod files;
 pub mod fork;
 pub mod futex;
+pub mod gpu_device;
 pub mod identity;
 pub mod inotify;
 pub mod job_control;
@@ -1043,7 +1044,9 @@ fn out_of_line_result<P: Platform>(
         number::CAPGET => capabilities::capget(process, first, second),
         number::CAPSET => capabilities::capset(process, first, second),
         number::PIDFD_OPEN => pidfd::pidfd_open(process, thread, first, second),
-        number::PIDFD_SEND_SIGNAL => pidfd::pidfd_send_signal(process, thread, first, second, fourth),
+        number::PIDFD_SEND_SIGNAL => {
+            pidfd::pidfd_send_signal(process, thread, first, second, fourth)
+        }
         number::PIDFD_GETFD => pidfd::pidfd_getfd(process, thread, first, second, third),
         number::SETXATTR | number::LSETXATTR | number::FSETXATTR => {
             let named = match number {
@@ -1051,7 +1054,12 @@ fn out_of_line_result<P: Platform>(
                 number::LSETXATTR => extended_attributes::Named::PathNoFollow,
                 _ => extended_attributes::Named::Descriptor,
             };
-            extended_attributes::set(process, thread, named, [first, second, third, fourth, fifth])
+            extended_attributes::set(
+                process,
+                thread,
+                named,
+                [first, second, third, fourth, fifth],
+            )
         }
         number::GETXATTR | number::LGETXATTR | number::FGETXATTR => {
             let named = match number {
@@ -1077,11 +1085,15 @@ fn out_of_line_result<P: Platform>(
             };
             extended_attributes::remove(process, thread, named, [first, second])
         }
-        number::COPY_FILE_RANGE => splice::copy_file_range(process, thread, context.syscall_arguments()),
+        number::COPY_FILE_RANGE => {
+            splice::copy_file_range(process, thread, context.syscall_arguments())
+        }
         number::SPLICE => splice::splice(process, thread, context.syscall_arguments()),
         number::TEE => splice::tee(thread, first, second, third, fourth),
         number::SENDFILE => splice::sendfile(process, thread, first, second, third, fourth),
-        number::FCHOWNAT => file_changes::fchownat(process, thread, first, second, third, fourth, fifth),
+        number::FCHOWNAT => {
+            file_changes::fchownat(process, thread, first, second, third, fourth, fifth)
+        }
         number::FCHOWN => file_changes::fchown(process, thread, first, second, third),
         #[cfg(linux_abi_legacy_calls)]
         number::CHOWN => file_changes::fchownat(process, thread, CWD, first, second, third, 0),
@@ -1391,7 +1403,9 @@ fn block_ioctl<P: Platform>(
         BLKSSZGET => write(&512i32.to_ne_bytes()),
         BLKBSZGET => write(&4096i32.to_ne_bytes()),
         BLKROGET => write(&i32::from(facts.read_only).to_ne_bytes()),
-        BLKFLSBUF => crate::block::flush(disk).map(|()| 0).map_err(|_| Errno::EIO),
+        BLKFLSBUF => crate::block::flush(disk)
+            .map(|()| 0)
+            .map_err(|_| Errno::EIO),
         _ => Err(Errno::ENOTTY),
     }
 }
@@ -1709,6 +1723,7 @@ fn ioctl<P: Platform>(
         FileKind::RenderNode(context) => {
             render_node::ioctl(process, thread, context, request, argument)
         }
+        FileKind::Gpu(client, _) => gpu_device::ioctl(process, thread, client, request, argument),
         FileKind::GpuFence(fence) => sync_file::ioctl(process, thread, *fence, request, argument),
         FileKind::MemoryDevice(memory_devices::MemoryDevice::Sound, _) => {
             memory_devices::sound_ioctl(process, request, argument)
@@ -1728,9 +1743,12 @@ fn ioctl<P: Platform>(
         FileKind::Regular(node) if crate::vfs::devfs::is_rtc(*node) => {
             rtc_device::ioctl(process, request, argument)
         }
-        FileKind::Regular(node) if crate::vfs::devfs::disk_index(*node).is_some() => {
-            block_ioctl(process, crate::vfs::devfs::disk_index(*node).unwrap_or(0), request, argument)
-        }
+        FileKind::Regular(node) if crate::vfs::devfs::disk_index(*node).is_some() => block_ioctl(
+            process,
+            crate::vfs::devfs::disk_index(*node).unwrap_or(0),
+            request,
+            argument,
+        ),
         FileKind::Pipe(end) if request as u32 == terminal::request::FIONREAD => {
             let available = i32::try_from(end.available()).unwrap_or(i32::MAX);
             process
@@ -1761,6 +1779,8 @@ fn lseek(files: &Descriptors, fd: u64, offset: u64, whence: u64) -> Result<u64, 
         | FileKind::RenderNode(_)
         | FileKind::GpuBuffer(_)
         | FileKind::GpuFence(_)
+        | FileKind::Gpu(..)
+        | FileKind::GpuExport(_)
         | FileKind::AgentChannel(_)
         | FileKind::Socket(_)
         | FileKind::InetSocket(_)

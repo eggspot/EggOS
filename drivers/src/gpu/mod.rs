@@ -94,6 +94,7 @@ pub mod qualcomm_late_dp;
 pub mod qualcomm_mdp5;
 pub mod qualcomm_mmcc;
 pub mod qualcomm_qmp_dp;
+pub mod render;
 pub mod rockchip_cru;
 pub mod rockchip_display;
 pub mod rockchip_hdptx;

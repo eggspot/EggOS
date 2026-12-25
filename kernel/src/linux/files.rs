@@ -476,6 +476,7 @@ fn open_device<P: Platform>(
     match device {
         devfs::WINDOW_DEVICE => super::window::open::<P>(process.id().get()),
         devfs::RENDER_NODE_DEVICE => super::render_node::open::<P>(),
+        (devfs::GPU_MAJOR, number) => super::gpu_device::open(number),
         devfs::AGENT_DEVICE => super::agent_channel::open(process),
         devfs::CONSOLE_DEVICE => Ok(FileKind::Console),
         devfs::PTMX_DEVICE => pseudo_terminal::open_controlling_side::<P>(),
@@ -1027,7 +1028,6 @@ fn change_directory(thread: &LinuxThread, node: Node) -> Result<u64, Errno> {
     thread.working_directory().set(node);
     Ok(0)
 }
-
 
 /// Moves `node`'s access time for a read as its mount asks (D534, D562): `relatime` by
 /// default, never under `noatime`, on every read under `strictatime`.

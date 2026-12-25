@@ -137,6 +137,10 @@ pub enum FileKind {
     GpuBuffer(Arc<crate::rendering::Buffer>),
     /// A GPU fence handed out as a file, Linux's sync file (D460).
     GpuFence(crate::rendering::Fence),
+    /// A GPU that works for programs, or none (`/dev/gpu/<number>`, #240), and its number.
+    Gpu(Arc<crate::gpu::Client>, Option<u32>),
+    /// Memory or a timeline that a program with a GPU handed out as a file.
+    GpuExport(crate::gpu::Exported),
     /// The agent channel's one opener (`/dev/agent`, D136).
     AgentChannel(super::agent_channel::AgentChannelEnd),
     /// An `AF_UNIX` stream socket (D138).
@@ -240,6 +244,8 @@ impl FileKind {
             | Self::RenderNode(_)
             | Self::GpuBuffer(_)
             | Self::GpuFence(_)
+            | Self::Gpu(..)
+            | Self::GpuExport(_)
             | Self::AgentChannel(_)
             | Self::Socket(_)
             | Self::InetSocket(_)
@@ -1011,11 +1017,13 @@ pub fn descriptor_ioctl<P: Platform>(
                             file.set_nonblocking(on);
                             Ok(0)
                         }
-                        _ => super::signal_driven_io::set_asynchronous(process, file, fd as u32, on)
-                            .map(|()| {
-                                file.set_asynchronous(on);
-                                0
-                            }),
+                        _ => {
+                            super::signal_driven_io::set_asynchronous(process, file, fd as u32, on)
+                                .map(|()| {
+                                    file.set_asynchronous(on);
+                                    0
+                                })
+                        }
                     }
                 }
                 Err(_) => Err(Errno::EFAULT),

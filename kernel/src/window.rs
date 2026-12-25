@@ -165,12 +165,49 @@ impl WindowPixels for PixelBuffer {
     }
 }
 
+/// Memory a GPU leaves pictures in for windows to show.
+pub trait PictureMemory: core::fmt::Debug + Send + Sync {
+    /// Whether the kernel reaches it.
+    fn is_reached(&self) -> bool;
+    fn bytes(&self) -> u64;
+    /// Reads whole pixels from byte `offset` on into `out`; whether they are all there.
+    fn read_pixels(&self, offset: u64, out: &mut [u32]) -> bool;
+}
+
+impl PictureMemory for crate::rendering::Buffer {
+    fn is_reached(&self) -> bool {
+        self.is_in_guest_memory()
+    }
+
+    fn bytes(&self) -> u64 {
+        self.size()
+    }
+
+    fn read_pixels(&self, offset: u64, out: &mut [u32]) -> bool {
+        crate::rendering::Buffer::read_pixels(self, offset, out)
+    }
+}
+
+impl PictureMemory for crate::gpu::SharedMemory {
+    fn is_reached(&self) -> bool {
+        self.is_mappable()
+    }
+
+    fn bytes(&self) -> u64 {
+        crate::gpu::SharedMemory::bytes(self)
+    }
+
+    fn read_pixels(&self, offset: u64, out: &mut [u32]) -> bool {
+        crate::gpu::SharedMemory::read_pixels(self, offset, out)
+    }
+}
+
 /// A GPU buffer's frame a window shows in place of its own pixels (`SHOW_GPU_BUFFER`, D461):
 /// `width` by `height` `0x00RRGGBB` pixels from byte `offset` of the buffer's guest memory,
 /// rows `stride` bytes apart, read where the GPU left them.
 #[derive(Debug)]
 pub struct GpuPicture {
-    buffer: Arc<crate::rendering::Buffer>,
+    buffer: Arc<dyn PictureMemory>,
     width: u32,
     height: u32,
     stride: u32,
@@ -181,7 +218,7 @@ impl GpuPicture {
     /// The picture, or `None` when it does not lie inside the buffer's guest memory: a host
     /// blob, a stride shorter than a row or not a whole number of pixels, or rows past the end.
     pub fn new(
-        buffer: Arc<crate::rendering::Buffer>,
+        buffer: Arc<dyn PictureMemory>,
         width: u32,
         height: u32,
         stride: u32,
@@ -192,12 +229,12 @@ impl GpuPicture {
             .checked_mul(u64::from(stride))?
             .checked_add(offset)?
             .checked_add(row)?;
-        let fits = buffer.is_in_guest_memory()
+        let fits = buffer.is_reached()
             && width > 0
             && u64::from(stride) >= row
             && stride.is_multiple_of(4)
             && offset.is_multiple_of(4)
-            && last_row_end <= buffer.size();
+            && last_row_end <= buffer.bytes();
         fits.then_some(Self {
             buffer,
             width,
