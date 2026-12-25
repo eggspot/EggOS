@@ -1,29 +1,24 @@
 //! Which steps a draw takes, and the shaders between them that say how much the next ones do.
 
 use super::block::{self, Area, Heap, Word, given};
-use super::capture::Capturing;
-use super::code::{self, Counter};
+use super::capture::{CAPTURE_AREAS, Capturing};
 use super::culling::Culling;
 use super::emission::{self, Emission, Source};
 use super::layout::Layout;
-use super::mesh::{self, MeshLayout, TASK_SUMS};
+use super::mesh::{self, MeshLayout, TASK_AREAS, TASK_SUMS};
 use super::patches::{self, PLACE_BYTES, PatchLayout, plain_control};
-use super::sums::{self, Sums};
 use super::tessellator::{self, Division};
 use super::vertices::{self, GROUP, into_compute};
 use super::{Expanded, LastDraw, MeshPipeline, Pipeline, fetch};
 use crate::builder::Builder;
 use crate::ir::{Alu, Shader, Stage, Topology, Value};
+use crate::steps::code::{self, Counter};
+use crate::steps::sums::{self, Sums};
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-const PATCH_SUMS: Sums = Sums {
-    counts: Area::PatchCounts,
-    sums: Area::PatchSums,
-    blocks: Area::PatchBlocks,
-    columns: 2,
-    count: Word::Patches,
-};
+const PATCH_AREAS: [Area; 3] = [Area::PatchCounts, Area::PatchSums, Area::PatchBlocks];
+const PATCH_SUMS: Sums = block::sums_of(PATCH_AREAS, 2, Word::Patches);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -288,7 +283,8 @@ impl<'a> Plan<'a> {
         for step in [Step::Count, Step::Divide] {
             block::leave_groups(builder, self.number(step), [groups, one, one]);
         }
-        PATCH_SUMS.size(builder, heap, self.number(Step::PatchSums(0)), all);
+        let first = self.number(Step::PatchSums(0));
+        block::size_sums(builder, heap, (&PATCH_SUMS, PATCH_AREAS), first, all);
     }
 
     /// The step in the middle of the sums over patches: how many vertices and corners they are
@@ -346,7 +342,8 @@ impl<'a> Plan<'a> {
         if let Some(capturing) = &primitives.capturing {
             heap.give(builder, Area::Captured, all, emission.captured_bytes());
             let first = self.number(Step::CaptureSums(0));
-            capturing.sums.size(builder, heap, first, all);
+            let sums = (&capturing.sums, CAPTURE_AREAS);
+            block::size_sums(builder, heap, sums, first, all);
             let groups = code::groups_for(builder, all, GROUP);
             let step = self.number(Step::Capture);
             block::leave_groups(builder, step, [groups, one, one]);
@@ -513,7 +510,8 @@ fn start_tasks(task: &Shader) -> Shader {
     block::leave_number(&mut builder, Word::Tasks, all);
     block::leave_groups(&mut builder, TASK_STEP, groups);
     heap.give(&mut builder, Area::Payloads, all, mesh::payload_bytes(task));
-    TASK_SUMS.size(&mut builder, &heap, TASK_SUM_STEP, all);
+    let sums = (&TASK_SUMS, TASK_AREAS);
+    block::size_sums(&mut builder, &heap, sums, TASK_SUM_STEP, all);
     heap.close(&mut builder, TASK_STEP..MESH_STEP_AFTER_TASKS + 1);
     into_compute(builder.finish(), [1; 3])
 }

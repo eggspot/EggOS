@@ -1,8 +1,8 @@
 //! Which vertices the primitives of a draw have.
 
-use super::code;
 use crate::builder::Builder;
 use crate::ir::{Alu, Value};
+use crate::steps::code;
 use alloc::vec::Vec;
 
 /// How vertices one after another make primitives.

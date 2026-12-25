@@ -2,13 +2,17 @@
 //! were drawn, only whole ones and only as many as every buffer of the stream has room for.
 
 use super::block::{self, Area, Word, given};
-use super::code;
 use super::emission::Emission;
-use super::sums::Sums;
 use super::vertices::{GROUP, into_compute, invocation};
 use crate::builder::Builder;
 use crate::ir::{Alu, Capture, Shader, Stage, Value, Width};
+use crate::steps::code;
+use crate::steps::sums::Sums;
 use alloc::vec::Vec;
+
+/// Where the counts of primitives, their sums and those of their blocks are.
+pub(super) const CAPTURE_AREAS: [Area; 3] =
+    [Area::CaptureCounts, Area::CaptureSums, Area::CaptureBlocks];
 
 /// What is captured of a draw, or only counted.
 #[derive(Debug, Clone)]
@@ -40,13 +44,7 @@ impl Capturing {
         Self {
             captures: shader.captures.clone(),
             strides: shader.capture_strides,
-            sums: Sums {
-                counts: Area::CaptureCounts,
-                sums: Area::CaptureSums,
-                blocks: Area::CaptureBlocks,
-                columns: crate::ir::number(streams),
-                count: Word::Invocations,
-            },
+            sums: block::sums_of(CAPTURE_AREAS, crate::ir::number(streams), Word::Invocations),
         }
     }
 

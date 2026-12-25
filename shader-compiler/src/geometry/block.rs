@@ -1,17 +1,19 @@
 //! The draw block: what the driver says about a draw, and what the steps of its geometry leave
 //! for each other, in one piece of memory.
 
-use super::code;
 use crate::builder::Builder;
 use crate::ir::{Access, Alu, Few, Kind, Space, Value, Width};
+use crate::steps::sums::{self, Sums};
+use crate::steps::{self, code};
+pub(super) use crate::steps::{address, leave, word};
 
 /// The descriptor table the driver binds the draw block as.
-pub const DRAW_TABLE: u8 = 15;
+pub const DRAW_TABLE: u8 = steps::TABLE;
 
 /// Where in the block the driver puts what it knows.
 pub mod given {
     /// The block's own address, 64 bits.
-    pub const SELF: u32 = 0;
+    pub const SELF: u32 = crate::steps::SELF;
     /// Where free memory for the draw starts and ends, 64 bits each, multiples of 256. The last
     /// draw's buffer of indices starts there too.
     pub const HEAP: u32 = 8;
@@ -134,13 +136,13 @@ pub(super) enum Word {
 pub const DRAW_BLOCK_BYTES: u32 = WORDS_AT + 64;
 
 impl Area {
-    const fn at(self) -> u32 {
+    pub(super) const fn at(self) -> u32 {
         AREAS_AT + self as u32 * 8
     }
 }
 
 impl Word {
-    const fn at(self) -> u32 {
+    pub(super) const fn at(self) -> u32 {
         let place = match self {
             Self::Primitives => 0,
             Self::Patches => 1,
@@ -155,44 +157,12 @@ impl Word {
     }
 }
 
-/// The word at byte `at` of the block, as it was before the step.
-pub(super) fn word(builder: &mut Builder, at: u32) -> Value {
-    let at = builder.integer(at);
-    word_at(builder, at)
-}
-
-pub(super) fn word_at(builder: &mut Builder, address: Value) -> Value {
-    let read = Kind::Read {
-        space: Space::Table(DRAW_TABLE),
-        address,
-        alignment: 4,
-        access: Access {
-            constant: true,
-            ..Access::default()
-        },
-    };
-    builder.one(read, Width::W32)
-}
-
-/// The number of 64 bits at byte `at` of the block.
-pub(super) fn address(builder: &mut Builder, at: u32) -> Value {
-    let [low, high] = [at, at + 4].map(|at| word(builder, at));
-    code::join(builder, low, high)
-}
-
 pub(super) fn area(builder: &mut Builder, area: Area) -> Value {
     address(builder, area.at())
 }
 
 pub(super) fn number(builder: &mut Builder, name: Word) -> Value {
     word(builder, name.at())
-}
-
-/// Leaves `values` from byte `at` of the block on for the next steps.
-pub(super) fn leave(builder: &mut Builder, at: u32, values: &[Value]) {
-    let own = address(builder, given::SELF);
-    let place = code::after_known(builder, own, at);
-    code::store(builder, place, values);
 }
 
 pub(super) fn leave_number(builder: &mut Builder, name: Word, value: Value) {
@@ -296,6 +266,37 @@ impl Heap {
             }
             leave_draw(builder, zero, None);
         });
+    }
+}
+
+/// Gives memory for `count` counts of `sums`, their sums and the `areas` of all three, and says
+/// how large the steps from `step` on are.
+pub(super) fn size_sums(
+    builder: &mut Builder,
+    heap: &Heap,
+    (sums, areas): (&Sums, [Area; 3]),
+    step: u32,
+    count: Value,
+) {
+    let blocks = sums::blocks_for(builder, count);
+    for (area, count) in areas.into_iter().zip([count, count, blocks]) {
+        heap.give(builder, area, count, sums.bytes());
+    }
+    let one = builder.integer(1);
+    let groups = sums::groups_for(builder, count);
+    for (step, groups) in (step..).zip(groups) {
+        leave_groups(builder, step, [groups, one, one]);
+    }
+}
+
+/// The sums of counts in the first of `areas`, whose blocks are in the last.
+pub(super) const fn sums_of(areas: [Area; 3], columns: u32, count: Word) -> Sums {
+    Sums {
+        counts: areas[0].at(),
+        sums: areas[1].at(),
+        blocks: areas[2].at(),
+        columns,
+        count: count.at(),
     }
 }
 

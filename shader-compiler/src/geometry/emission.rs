@@ -3,7 +3,6 @@
 
 use super::assembly::Assembly;
 use super::block::{self, Area, Word, given};
-use super::code::{self, Counter};
 use super::culling::Culling;
 use super::layout::{Component, Layout};
 use super::patches::PLACE_BYTES;
@@ -12,6 +11,7 @@ use crate::builder::Builder;
 use crate::ir::{Alu, Kind, Local, Shader, Stage, SystemValue, Topology, Value, Width};
 use crate::passes::gather_returns;
 use crate::passes::rewrite::Rewriter;
+use crate::steps::code::{self, Counter};
 use alloc::vec::Vec;
 
 /// The index that ends a strip.

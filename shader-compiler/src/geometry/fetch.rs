@@ -1,7 +1,6 @@
 //! The vertex shaders of the last draw, which only fetch what the steps before it left.
 
 use super::block::{self, Area};
-use super::code;
 use super::culling::{Culling, is_cull_distance};
 use super::layout::{Component, Layout};
 use super::mesh::MeshLayout;
@@ -9,6 +8,7 @@ use crate::builder::Builder;
 use crate::ir::{
     Alu, Few, Interpolation, Kind, Shader, Stage, SystemValue, Value, Varying, Width, slot,
 };
+use crate::steps::code;
 use alloc::vec::Vec;
 
 /// A shader that gives `outputs` of the record of its vertex, whose first number is one without a

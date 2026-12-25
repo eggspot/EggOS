@@ -3,11 +3,11 @@
 //! side fit.
 
 use super::block::{self, Area, Word};
-use super::code::{self, Counter};
 use super::patches::{PLACE_BYTES, PatchLayout};
 use super::vertices::{GROUP, into_compute, invocation};
 use crate::builder::Builder;
 use crate::ir::{Alu, Shader, Spacing, Stage, Topology, Value, Width};
+use crate::steps::code::{self, Counter};
 
 /// How patches are divided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

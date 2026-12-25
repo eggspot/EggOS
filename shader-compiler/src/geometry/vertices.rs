@@ -2,19 +2,17 @@
 //! gives in memory.
 
 use super::block::{self, Area, given};
-use super::code;
 use super::layout::{Component, Layout};
 use crate::attributes::{Attribute, VertexBuffer, fetch};
 use crate::builder::Builder;
-use crate::ir::{Access, Alu, Kind, Shader, Slot, Space, Stage, SystemValue, Value, Width};
+use crate::ir::{Access, Alu, Kind, Shader, Slot, Space, SystemValue, Value, Width};
 use crate::passes::gather_outputs;
 use crate::passes::hardware::from_word;
-use crate::passes::rewrite::{Rewriter, rewrite};
+use crate::passes::rewrite::Rewriter;
+use crate::steps::code;
+pub(super) use crate::steps::{GROUP, into_compute, invocation};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-
-/// How many invocations of these shaders are a workgroup.
-pub(super) const GROUP: u32 = 64;
 
 /// What only the draw knows, of what shaders of any of its stages may ask.
 pub(super) fn drawn(builder: &mut Builder, value: SystemValue) -> Option<Value> {
@@ -144,29 +142,6 @@ pub(super) fn as_compute(shader: &Shader, attributes: &[Attribute], layout: &Lay
     inline(&mut builder, body, &mut fetcher);
     builder.end();
     into_compute(builder.finish(), [GROUP, 1, 1])
-}
-
-/// `shader` as one of the compute stage, without what only drawing has.
-pub(super) fn into_compute(mut shader: Shader, workgroup: [u32; 3]) -> Shader {
-    let subgroup_size = shader.execution.subgroup_size;
-    shader.stage = Stage::Compute;
-    shader.execution = crate::ir::Execution {
-        workgroup,
-        subgroup_size,
-        ..Default::default()
-    };
-    shader.inputs.clear();
-    shader.outputs.clear();
-    shader.captures.clear();
-    shader
-}
-
-/// The invocation's number along the first axis of the dispatch.
-pub(super) fn invocation(builder: &mut Builder) -> Value {
-    let group = builder.system(SystemValue::WorkgroupId(0));
-    let before = builder.imul_constant(group, GROUP);
-    let own = builder.system(SystemValue::LocalInvocationIndex);
-    builder.iadd(before, own)
 }
 
 /// Writes the operations of `body`, whose returns are only at its end, into `builder` as

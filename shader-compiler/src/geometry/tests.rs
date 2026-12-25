@@ -1,8 +1,7 @@
 use super::*;
 use crate::check::check;
-use crate::evaluate::{self, Group, Host, Memory};
 use crate::ir::{Alu, Capture, Few, Slot, Space, Spacing, Stage, SystemValue, Value, Width, slot};
-use alloc::collections::BTreeMap;
+use crate::steps::testing::{Gpu, Vertex};
 
 const BLOCK: usize = 0x1000;
 const CAPTURED: usize = 0x4000;
@@ -11,156 +10,52 @@ const INDICES: usize = 0x3000;
 const HEAP: usize = 0x1_0000;
 const MEMORY: usize = 1 << 23;
 
-type Vertex = BTreeMap<(Slot, u8), u32>;
-
-/// A GPU that has one draw block and the memory after it.
-struct Machine {
-    memory: Vec<u8>,
-    group: [u32; 3],
-    groups: [u32; 3],
-    workgroup: [u32; 3],
-    vertex: u32,
-    outputs: Vertex,
+/// A draw of so many vertices and instances, or of groups.
+fn drawing(counts: [u32; 3]) -> Gpu {
+    let mut gpu = Gpu::new(MEMORY, BLOCK);
+    gpu.give(given::SELF, BLOCK as u32);
+    gpu.give(given::HEAP, HEAP as u32);
+    gpu.give(given::HEAP_END, MEMORY as u32);
+    for (at, count) in [given::VERTICES, given::INSTANCES, given::FIRST]
+        .into_iter()
+        .zip(counts)
+    {
+        gpu.give(at, count);
+    }
+    gpu
 }
 
-impl Host for Machine {
-    fn read(&mut self, memory: Memory, address: u64, bytes: &mut [u8]) {
-        let start = self.place(memory, address);
-        bytes.copy_from_slice(&self.memory[start..start + bytes.len()]);
+fn give_indices(gpu: &mut Gpu, indices: &[u32], restart: u32) {
+    gpu.give(given::INDEX_BYTES, 4);
+    gpu.give(given::INDICES, INDICES as u32);
+    gpu.give(given::INDEX_COUNT, indices.len() as u32);
+    gpu.give(given::RESTART, restart);
+    for (place, &index) in indices.iter().enumerate() {
+        gpu.set(INDICES + place * 4, index);
     }
+}
 
-    fn write(&mut self, memory: Memory, address: u64, bytes: &[u8]) {
-        let start = self.place(memory, address);
-        self.memory[start..start + bytes.len()].copy_from_slice(bytes);
-    }
-
-    fn set_output(&mut self, _lane: usize, to: evaluate::Component, bits: u64) {
-        self.outputs.insert((to.slot, to.component), bits as u32);
-    }
-
-    fn system(&mut self, lane: usize, value: SystemValue) -> u64 {
-        let lane = lane as u32;
-        let [across, down, _] = self.workgroup;
-        u64::from(match value {
-            SystemValue::VertexIndex => self.vertex,
-            SystemValue::WorkgroupId(axis) => self.group[usize::from(axis)],
-            SystemValue::WorkgroupCount(axis) => self.groups[usize::from(axis)],
-            SystemValue::LocalInvocationIndex => lane,
-            SystemValue::LocalInvocationId(0) => lane % across,
-            SystemValue::LocalInvocationId(1) => lane / across % down,
-            SystemValue::LocalInvocationId(_) => lane / across / down,
-            other => panic!("{other:?} isn't known in the steps of a draw"),
+/// The primitives of the last draw that are anywhere on the screen.
+fn draw(gpu: &mut Gpu, last: &LastDraw) -> Vec<Vec<Vertex>> {
+    check(&last.vertex).unwrap();
+    let count = gpu.left(left::DRAW);
+    let first = gpu.left(left::DRAW + 8);
+    let numbers: Vec<u32> = (0..count)
+        .map(|place| match last.has_indices {
+            true => gpu.word(HEAP + (first + place) as usize * 4),
+            false => place,
         })
+        .collect();
+    let mut primitives = Vec::new();
+    for strip in numbers.split(|&number| last.has_indices && number == u32::MAX) {
+        let shade = |&number: &u32| gpu.shade(&last.vertex, number);
+        let vertices: Vec<Vertex> = strip.iter().map(shade).collect();
+        primitives.extend(put_together(last.topology, &vertices));
     }
-}
-
-impl Machine {
-    /// A draw of so many vertices and instances, or of groups.
-    fn drawing(counts: [u32; 3]) -> Self {
-        let mut machine = Self {
-            memory: vec![0; MEMORY],
-            group: [0; 3],
-            groups: [1; 3],
-            workgroup: [1; 3],
-            vertex: 0,
-            outputs: Vertex::new(),
-        };
-        machine.give(given::SELF, BLOCK as u32);
-        machine.give(given::HEAP, HEAP as u32);
-        machine.give(given::HEAP_END, MEMORY as u32);
-        for (at, count) in [given::VERTICES, given::INSTANCES, given::FIRST]
-            .into_iter()
-            .zip(counts)
-        {
-            machine.give(at, count);
-        }
-        machine
-    }
-
-    fn place(&self, memory: Memory, address: u64) -> usize {
-        match memory {
-            Memory::Global => address as usize,
-            Memory::Table(DRAW_TABLE) => BLOCK + address as usize,
-            other => panic!("the steps of a draw don't reach {other:?}"),
-        }
-    }
-
-    fn word(&self, at: usize) -> u32 {
-        u32::from_le_bytes(self.memory[at..at + 4].try_into().unwrap())
-    }
-
-    fn set(&mut self, at: usize, word: u32) {
-        self.memory[at..at + 4].copy_from_slice(&word.to_le_bytes());
-    }
-
-    fn give(&mut self, at: u32, word: u32) {
-        self.set(BLOCK + at as usize, word);
-    }
-
-    fn left(&self, at: u32) -> u32 {
-        self.word(BLOCK + at as usize)
-    }
-
-    fn give_indices(&mut self, indices: &[u32], restart: u32) {
-        self.give(given::INDEX_BYTES, 4);
-        self.give(given::INDICES, INDICES as u32);
-        self.give(given::INDEX_COUNT, indices.len() as u32);
-        self.give(given::RESTART, restart);
-        for (place, &index) in indices.iter().enumerate() {
-            self.set(INDICES + place * 4, index);
-        }
-    }
-
-    /// Runs the steps as a driver does.
-    fn run(&mut self, expanded: &Expanded) {
-        for (number, step) in expanded.steps.iter().enumerate() {
-            check(step).unwrap_or_else(|fault| panic!("step {number}: {fault:?}"));
-            assert_eq!(step.stage, Stage::Compute);
-            self.groups = match number {
-                0 => [1; 3],
-                _ => [0, 4, 8].map(|at| self.left(left::STEPS + number as u32 * 16 + at)),
-            };
-            self.workgroup = step.execution.workgroup;
-            let lanes = self.workgroup.iter().product::<u32>() as usize;
-            let [across, down, deep] = self.groups;
-            for group in 0..across * down * deep {
-                self.group = [group % across, group / across % down, group / across / down];
-                evaluate::run(step, Group::of(lanes), &[], self).unwrap();
-            }
-        }
-    }
-
-    /// The primitives of the last draw that are anywhere on the screen.
-    fn draw(&mut self, last: &LastDraw) -> Vec<Vec<Vertex>> {
-        check(&last.vertex).unwrap();
-        let count = self.left(left::DRAW);
-        let first = self.left(left::DRAW + 8);
-        let numbers: Vec<u32> = (0..count)
-            .map(|place| match last.has_indices {
-                true => self.word(HEAP + (first + place) as usize * 4),
-                false => place,
-            })
-            .collect();
-        let mut primitives = Vec::new();
-        for strip in numbers.split(|&number| last.has_indices && number == u32::MAX) {
-            let vertices: Vec<Vertex> = strip
-                .iter()
-                .map(|&number| self.shade(last, number))
-                .collect();
-            primitives.extend(put_together(last.topology, &vertices));
-        }
-        let is_on_screen =
-            |primitive: &Vec<Vertex>| primitive.iter().any(|vertex| place(vertex)[3] > 0.0);
-        primitives.retain(is_on_screen);
-        primitives
-    }
-
-    fn shade(&mut self, last: &LastDraw, number: u32) -> Vertex {
-        self.vertex = number;
-        self.outputs.clear();
-        evaluate::run(&last.vertex, Group::of(1), &[], self).unwrap();
-        core::mem::take(&mut self.outputs)
-    }
+    let is_on_screen =
+        |primitive: &Vec<Vertex>| primitive.iter().any(|vertex| place(vertex)[3] > 0.0);
+    primitives.retain(is_on_screen);
+    primitives
 }
 
 fn put_together(topology: Topology, vertices: &[Vertex]) -> Vec<Vec<Vertex>> {
@@ -276,12 +171,12 @@ fn divide(evaluation: &Shader, levels: [f32; 6], instances: u32) -> Vec<Vec<Vert
     };
     assert!(pipeline.needs_expansion());
     let expanded = expand(&pipeline);
-    let mut machine = Machine::drawing([8, instances, 0]);
+    let mut gpu = drawing([8, instances, 0]);
     for (at, level) in (0..).zip(levels) {
-        machine.give(given::LEVELS + at * 4, level.to_bits());
+        gpu.give(given::LEVELS + at * 4, level.to_bits());
     }
-    machine.run(&expanded);
-    machine.draw(&expanded.last.unwrap())
+    gpu.run(&expanded.steps, left::STEPS);
+    draw(&mut gpu, &expanded.last.unwrap())
 }
 
 const SPACINGS: [Spacing; 3] = [
@@ -419,11 +314,11 @@ fn a_geometry_shader_s_strips_end_where_it_says() {
         ..plain(&vertex, Assembly::Points)
     };
     let expanded = expand(&pipeline);
-    let mut machine = Machine::drawing([70, 2, 0]);
-    machine.run(&expanded);
+    let mut gpu = drawing([70, 2, 0]);
+    gpu.run(&expanded.steps, left::STEPS);
     let last = expanded.last.unwrap();
     assert_eq!(last.topology, Topology::TriangleStrip);
-    let triangles = machine.draw(&last);
+    let triangles = draw(&mut gpu, &last);
     assert_eq!(triangles.len(), 70 * 2 * 2 * 4);
     assert!(triangles.iter().all(|one| area(one) == 1.0));
 }
@@ -446,9 +341,9 @@ fn a_geometry_shader_that_gives_nothing_draws_nothing() {
         ..plain(&vertex, Assembly::Triangles)
     };
     let expanded = expand(&pipeline);
-    let mut machine = Machine::drawing([9, 1, 0]);
-    machine.run(&expanded);
-    assert!(machine.draw(&expanded.last.unwrap()).is_empty());
+    let mut gpu = drawing([9, 1, 0]);
+    gpu.run(&expanded.steps, left::STEPS);
+    assert!(draw(&mut gpu, &expanded.last.unwrap()).is_empty());
 }
 
 #[test]
@@ -461,10 +356,10 @@ fn a_restart_starts_another_strip() {
     };
     let expanded = expand(&pipeline);
     let indices = [0, 1, 2, 3, 0xFFFF, 0xFFFF, 6, 7, 8, 0xFFFF, 1, 2];
-    let mut machine = Machine::drawing([indices.len() as u32, 1, 0]);
-    machine.give_indices(&indices, 0xFFFF);
-    machine.run(&expanded);
-    let triangles = machine.draw(&expanded.last.unwrap());
+    let mut gpu = drawing([indices.len() as u32, 1, 0]);
+    give_indices(&mut gpu, &indices, 0xFFFF);
+    gpu.run(&expanded.steps, left::STEPS);
+    let triangles = draw(&mut gpu, &expanded.last.unwrap());
     assert_eq!(triangles.len(), 3);
     assert!(triangles.iter().all(|one| area(one) == 1.0));
 }
@@ -492,26 +387,26 @@ fn only_whole_primitives_are_captured() {
     };
     let expanded = expand(&pipeline);
     assert!(expanded.last.is_none());
-    let mut machine = Machine::drawing([6, 1, 0]);
+    let mut gpu = drawing([6, 1, 0]);
     let room_for_two_and_a_half = 8 + 36 * 5 / 2;
-    machine.give(given::CAPTURE_BUFFERS, CAPTURED as u32);
-    machine.give(given::CAPTURE_BUFFERS + 8, room_for_two_and_a_half);
-    machine.give(given::CAPTURE_BUFFERS + 12, 8);
-    machine.give(given::CAPTURE_BUFFERS + 16, COUNTER as u32);
-    machine.give(given::COUNTED, COUNTER as u32 + 8);
-    machine.run(&expanded);
-    assert_eq!(machine.word(COUNTER), 8 + 72);
-    assert_eq!(machine.word(COUNTER + 8), 2);
-    assert_eq!(machine.word(COUNTER + 16), 4);
+    gpu.give(given::CAPTURE_BUFFERS, CAPTURED as u32);
+    gpu.give(given::CAPTURE_BUFFERS + 8, room_for_two_and_a_half);
+    gpu.give(given::CAPTURE_BUFFERS + 12, 8);
+    gpu.give(given::CAPTURE_BUFFERS + 16, COUNTER as u32);
+    gpu.give(given::COUNTED, COUNTER as u32 + 8);
+    gpu.run(&expanded.steps, left::STEPS);
+    assert_eq!(gpu.word(COUNTER), 8 + 72);
+    assert_eq!(gpu.word(COUNTER + 8), 2);
+    assert_eq!(gpu.word(COUNTER + 16), 4);
     let captured = |vertex: usize| {
-        [0, 4].map(|at| f32::from_bits(machine.word(CAPTURED + 8 + vertex * 12 + 4 + at)))
+        [0, 4].map(|at| f32::from_bits(gpu.word(CAPTURED + 8 + vertex * 12 + 4 + at)))
     };
     let places: Vec<[f32; 2]> = (0..6).map(captured).collect();
     let first = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
     let second = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     assert_eq!(places[..3], first);
     assert_eq!(places[3..], second);
-    assert_eq!(machine.word(CAPTURED + 8 + 72 + 4), 0);
+    assert_eq!(gpu.word(CAPTURED + 8 + 72 + 4), 0);
 }
 
 #[test]
@@ -529,8 +424,8 @@ fn a_primitive_outside_by_all_its_distances_is_left_out() {
     let pipeline = plain(&vertex, Assembly::Triangles);
     assert!(pipeline.needs_expansion());
     let expanded = expand(&pipeline);
-    let mut machine = Machine::drawing([9, 1, 0]);
-    machine.run(&expanded);
+    let mut gpu = drawing([9, 1, 0]);
+    gpu.run(&expanded.steps, left::STEPS);
     let last = expanded.last.unwrap();
     assert!(
         last.vertex
@@ -538,7 +433,7 @@ fn a_primitive_outside_by_all_its_distances_is_left_out() {
             .iter()
             .all(|one| one.slot != slot::CULL_DISTANCE)
     );
-    assert_eq!(machine.draw(&last).len(), 2);
+    assert_eq!(draw(&mut gpu, &last).len(), 2);
     let on_its_own = Pipeline {
         has_cull_distances: true,
         ..pipeline
@@ -551,16 +446,16 @@ fn a_draw_that_needs_more_memory_does_nothing_and_says_how_much() {
     let mut vertex = ladder(|_, _| {}, &[]);
     capturing(&mut vertex);
     let expanded = expand(&plain(&vertex, Assembly::Points));
-    let mut machine = Machine::drawing([1000, 1, 0]);
-    machine.give(given::HEAP_END, HEAP as u32 + 0x1000);
-    machine.run(&expanded);
-    assert_eq!(machine.left(left::IS_TOO_MUCH), 1);
-    assert_eq!(machine.left(left::DRAW), 0);
-    let needed = machine.left(left::NEEDED);
-    machine.give(given::HEAP_END, HEAP as u32 + needed);
-    machine.run(&expanded);
-    assert_eq!(machine.left(left::IS_TOO_MUCH), 0);
-    assert_eq!(machine.draw(&expanded.last.unwrap()).len(), 1000);
+    let mut gpu = drawing([1000, 1, 0]);
+    gpu.give(given::HEAP_END, HEAP as u32 + 0x1000);
+    gpu.run(&expanded.steps, left::STEPS);
+    assert_eq!(gpu.left(left::IS_TOO_MUCH), 1);
+    assert_eq!(gpu.left(left::DRAW), 0);
+    let needed = gpu.left(left::NEEDED);
+    gpu.give(given::HEAP_END, HEAP as u32 + needed);
+    gpu.run(&expanded.steps, left::STEPS);
+    assert_eq!(gpu.left(left::IS_TOO_MUCH), 0);
+    assert_eq!(draw(&mut gpu, &expanded.last.unwrap()).len(), 1000);
 }
 
 /// A mesh shader that gives a triangle as far to the right as `right` says, in a colour that only
@@ -623,9 +518,9 @@ fn draw_meshes(task: Option<&Shader>, mesh: &Shader, groups: [u32; 3]) -> Vec<Ve
         rasterises: true,
         has_cull_distances: false,
     });
-    let mut machine = Machine::drawing(groups);
-    machine.run(&expanded);
-    machine.draw(&expanded.last.unwrap())
+    let mut gpu = drawing(groups);
+    gpu.run(&expanded.steps, left::STEPS);
+    draw(&mut gpu, &expanded.last.unwrap())
 }
 
 fn lefts(triangles: &[Vec<Vertex>]) -> Vec<f32> {

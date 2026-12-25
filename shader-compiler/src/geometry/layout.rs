@@ -1,9 +1,9 @@
 //! Where the outputs of a stage are in memory for the next one.
 
-use super::code;
 use crate::builder::Builder;
 use crate::ir::{Access, Alu, Few, Kind, Number, Slot, Space, Value, Varying, Width};
 use crate::passes::hardware::{as_word, from_word};
+use crate::steps::code;
 use alloc::collections::BTreeMap;
 
 const COMPONENTS: u32 = 4;

@@ -1,9 +1,9 @@
 //! Leaves out primitives that are outside by their own cull distances.
 
-use super::code;
 use super::layout::{Component, Layout};
 use crate::builder::Builder;
 use crate::ir::{Alu, Slot, Value, Varying, Width, slot};
+use crate::steps::code;
 use alloc::vec::Vec;
 
 const CULL_SLOTS: core::ops::Range<Slot> = slot::CULL_DISTANCE..slot::CULL_DISTANCE + 2;

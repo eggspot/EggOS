@@ -2,7 +2,6 @@
 //! one that stands in where a patch has no control shader.
 
 use super::block::{self, Area, Word, given};
-use super::code;
 use super::layout::{Component, Layout};
 use super::vertices::{GROUP, drawn, inline, into_compute, invocation};
 use crate::builder::Builder;
@@ -11,6 +10,7 @@ use crate::ir::{
 };
 use crate::passes::gather_outputs;
 use crate::passes::rewrite::Rewriter;
+use crate::steps::code;
 use alloc::vec::Vec;
 
 /// The bytes of a place in a patch: its three coordinates and the patch's number.

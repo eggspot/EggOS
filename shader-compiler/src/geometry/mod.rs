@@ -21,7 +21,6 @@
 mod assembly;
 mod block;
 mod capture;
-mod code;
 mod culling;
 mod emission;
 mod fetch;
@@ -29,7 +28,6 @@ mod layout;
 mod mesh;
 mod patches;
 mod plan;
-mod sums;
 mod tessellator;
 #[cfg(test)]
 mod tests;

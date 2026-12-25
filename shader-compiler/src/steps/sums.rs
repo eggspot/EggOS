@@ -1,8 +1,7 @@
 //! Sums before each of many counts, so that what they count can go one after another.
 
-use super::block::{self, Area, Heap, Word};
 use super::code::{self, Counter};
-use super::vertices::{GROUP, into_compute, invocation};
+use super::{GROUP, invocation};
 use crate::builder::Builder;
 use crate::ir::{Shader, Stage, Value};
 use alloc::vec::Vec;
@@ -10,51 +9,54 @@ use alloc::vec::Vec;
 /// How many counts one invocation adds up.
 const BLOCK: u32 = 256;
 
-/// Counts in memory, a few beside each other, and where their sums go.
+/// Counts in memory, a few beside each other, and where their sums go, all by the bytes of the
+/// block that say so: addresses of 64 bits and a number.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Sums {
-    pub counts: Area,
-    pub sums: Area,
-    pub blocks: Area,
+pub(crate) struct Sums {
+    pub counts: u32,
+    pub sums: u32,
+    /// Room for [`blocks_for`] what there is.
+    pub blocks: u32,
     /// How many counts are beside each other.
     pub columns: u32,
     /// How many of them there are.
-    pub count: Word,
+    pub count: u32,
 }
 
 /// How many steps the sums take.
-pub(super) const STEPS: u32 = 3;
+pub(crate) const STEPS: u32 = 3;
+
+/// How many blocks there are of so many counts.
+pub(crate) fn blocks_for(builder: &mut Builder, count: Value) -> Value {
+    code::groups_for(builder, count, BLOCK)
+}
+
+/// How many groups each of the three steps has for so many counts.
+pub(crate) fn groups_for(builder: &mut Builder, count: Value) -> [Value; STEPS as usize] {
+    let blocks = blocks_for(builder, count);
+    let one = builder.integer(1);
+    let groups = code::groups_for(builder, blocks, GROUP);
+    [groups, one, groups]
+}
 
 impl Sums {
-    const fn bytes(&self) -> u32 {
+    /// The bytes of the counts beside each other.
+    pub(crate) const fn bytes(&self) -> u32 {
         self.columns * 4
     }
 
-    /// Gives memory for `count` counts, and says how large the steps from `step` on are.
-    pub(super) fn size(&self, builder: &mut Builder, heap: &Heap, step: u32, count: Value) {
-        let blocks = code::groups_for(builder, count, BLOCK);
-        heap.give(builder, self.counts, count, self.bytes());
-        heap.give(builder, self.sums, count, self.bytes());
-        heap.give(builder, self.blocks, blocks, self.bytes());
-        let one = builder.integer(1);
-        let groups = code::groups_for(builder, blocks, GROUP);
-        block::leave_groups(builder, step, [groups, one, one]);
-        block::leave_groups(builder, step + 1, [one; 3]);
-        block::leave_groups(builder, step + 2, [groups, one, one]);
-    }
-
-    fn place(&self, builder: &mut Builder, area: Area, number: Value) -> Value {
-        let start = block::area(builder, area);
+    fn place(&self, builder: &mut Builder, at: u32, number: Value) -> Value {
+        let start = super::address(builder, at);
         code::element(builder, start, number, self.bytes())
     }
 
-    fn load(&self, builder: &mut Builder, area: Area, number: Value) -> Vec<Value> {
-        let place = self.place(builder, area, number);
+    fn load(&self, builder: &mut Builder, at: u32, number: Value) -> Vec<Value> {
+        let place = self.place(builder, at, number);
         code::load(builder, place, self.columns as usize)
     }
 
-    fn store(&self, builder: &mut Builder, area: Area, number: Value, values: &[Value]) {
-        let place = self.place(builder, area, number);
+    fn store(&self, builder: &mut Builder, at: u32, number: Value, values: &[Value]) {
+        let place = self.place(builder, at, number);
         code::store(builder, place, values);
     }
 
@@ -76,7 +78,7 @@ impl Sums {
         let mut builder = Builder::new(Shader::new(Stage::Compute));
         let own = invocation(&mut builder);
         let first = builder.imul_constant(own, BLOCK);
-        let count = block::number(&mut builder, self.count);
+        let count = super::word(&mut builder, self.count);
         let is_there = code::less(&mut builder, first, count);
         code::when(&mut builder, is_there, |builder| {
             let start = start(builder, own);
@@ -96,11 +98,11 @@ impl Sums {
             let sums: Vec<Value> = sums.iter().map(|sum| sum.get(builder)).collect();
             end(builder, own, &sums);
         });
-        into_compute(builder.finish(), [GROUP, 1, 1])
+        super::into_compute(builder.finish(), [GROUP, 1, 1])
     }
 
     /// The first step: what the counts of each block are together.
-    pub(super) fn add_blocks(&self) -> Shader {
+    pub(crate) fn add_blocks(&self) -> Shader {
         self.for_blocks(
             |builder, _| {
                 let zero = builder.integer(0);
@@ -112,9 +114,9 @@ impl Sums {
     }
 
     /// The second step: what comes before each block; `then` sees what there is in all.
-    pub(super) fn add_all(&self, then: impl FnOnce(&mut Builder, &[Value])) -> Shader {
+    pub(crate) fn add_all(&self, then: impl FnOnce(&mut Builder, &[Value])) -> Shader {
         let mut builder = Builder::new(Shader::new(Stage::Compute));
-        let count = block::number(&mut builder, self.count);
+        let count = super::word(&mut builder, self.count);
         let blocks = code::groups_for(&mut builder, count, BLOCK);
         let zero = builder.integer(0);
         let totals = self.counters(&mut builder, &alloc::vec![zero; self.columns as usize]);
@@ -129,11 +131,11 @@ impl Sums {
         });
         let totals: Vec<Value> = totals.iter().map(|total| total.get(&mut builder)).collect();
         then(&mut builder, &totals);
-        into_compute(builder.finish(), [1; 3])
+        super::into_compute(builder.finish(), [1; 3])
     }
 
     /// The third step: what comes before each count.
-    pub(super) fn spread(&self) -> Shader {
+    pub(crate) fn spread(&self) -> Shader {
         self.for_blocks(
             |builder, block| self.load(builder, self.blocks, block),
             |builder, number, before| self.store(builder, self.sums, number, before),

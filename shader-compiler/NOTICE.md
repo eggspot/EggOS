@@ -61,3 +61,8 @@ All code here is EggOS's own. These sources were read for how things work:
 - The Vulkan, OpenGL and Direct3D 11 specifications: which vertices the primitives of each topology
   have and which of them provokes, how a patch's levels divide it, which primitives a capture
   takes, and what task and mesh shaders hand on: `src/geometry/`.
+- Tero Karras, "Maximizing Parallelism in the Construction of BVHs, Octrees, and k-d Trees" (2012),
+  Sven Woop, Carsten Benthin and Ingo Wald, "Watertight Ray/Triangle Intersection" (2013), and the
+  Vulkan and DirectX Raytracing specifications: how a tree is built on a GPU, how a ray meets a
+  triangle without gaps, and what builds, rays, shader tables and serialised structures mean:
+  `src/rays/`.

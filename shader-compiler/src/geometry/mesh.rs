@@ -2,29 +2,24 @@
 //! of each there are, and the last draw goes through all the primitives there could be.
 
 use super::block::{self, Area, Heap, Word, given};
-use super::code;
 use super::layout::{Component, Layout};
 use super::patches::order_memory;
-use super::sums::Sums;
 use super::vertices::{drawn, into_compute};
 use crate::builder::Builder;
 use crate::ir::{
     Alu, Kind, Shader, Slot, Space, SystemValue, Topology, Value, Varying, Width, slot,
 };
 use crate::passes::rewrite::{Rewriter, rewrite_into};
+use crate::steps::code;
+use crate::steps::sums::Sums;
 use alloc::vec::Vec;
 
 /// The bytes before a task's payload: how many groups it starts, along three axes.
 const PAYLOAD_AT: u32 = 16;
 
 /// How many groups each task starts.
-pub(super) const TASK_SUMS: Sums = Sums {
-    counts: Area::TaskCounts,
-    sums: Area::TaskSums,
-    blocks: Area::TaskBlocks,
-    columns: 1,
-    count: Word::Tasks,
-};
+pub(super) const TASK_SUMS: Sums = block::sums_of(TASK_AREAS, 1, Word::Tasks);
+pub(super) const TASK_AREAS: [Area; 3] = [Area::TaskCounts, Area::TaskSums, Area::TaskBlocks];
 
 /// Where what the groups of a mesh shader give is.
 #[derive(Debug, Clone)]
