@@ -179,6 +179,14 @@ it. Only devices with coherent DMA are driven: a probe refuses the others.
   the GPU never waits for a program; a queue whose work takes more than ten seconds is given up,
   the GPU is started again, and everybody else goes on. Each GPU's driver implements
   `RenderDriver` in `drivers/src/gpu/render/`.
+- **AMD's GPUs** (#240), from Vega to RDNA 4, in `drivers/src/gpu/render/amd/` and
+  `kernel/src/devices/amd_render.rs`. At probe the discovery table says which blocks the card has;
+  48 MB of video memory after the screens' become the driver's. Once the files of the GPU's firmware
+  are in `/usr/lib/firmware/amdgpu/`, a thread has the security processor load them, tells the power
+  processor of the board, sets up the memory hubs and starts six rings: one for drawing, four for
+  compute (one of them goes before the others) and one for the copy engine. Queues share the rings,
+  and address spaces take turns at the 15 that the hubs know. A shader that doesn't end is stopped by
+  itself; only when that fails the engine is reset. `/proc/driver/display` says how far a card came.
 
 - **virtio-input** (D113). One event queue of up to 64 entries and 64 event buffers of 8 bytes
   (type, code, value, little-endian) in one 4 KiB region, every buffer always posted: `poll`

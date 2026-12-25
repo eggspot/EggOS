@@ -63,3 +63,16 @@ display's clocks as the display core does: the I2C engine's arbitration, transac
 tables (`command_table2.c`), and the SMU's messages and the clock dividers of each generation's
 clock manager (`dcn30_clk_mgr.c`, `dcn31_smu.c`, `dcn314_smu.c`, `dcn315_smu.c`, `dcn32_clk_mgr.c`,
 `dcn35_smu.c`, `dcn20_clk_mgr.c`). All of it is EggOS's own code.
+
+## AMD's GPUs at work for programs
+
+`render/amd/` (#240) follows what AMD's `amdgpu` driver (`drivers/gpu/drm/amd/` in the Linux source
+tree, under the MIT licence above) shows of the hardware: the register places and fields of the
+headers in `include/asic_reg/` (`gc_*`, `mmhub_*`, `osssys_*`, `mp_*`, `nbio_*`, `hdp_*`, `sdma0_*`),
+the discovery table (`include/discovery.h`), the security processor's commands and the headers of
+firmware files (`amdgpu/psp_gfx_if.h`, `amdgpu/amdgpu_ucode.h`, `psp_v3_1.c` to `psp_v14_0.c`), the
+order in which hubs, rings, interrupts and the copy engine are started (`gfx_v9_0.c` to
+`gfx_v12_0.c`, `gfxhub_*`, `mmhub_*`, `gmc_v9_0.c` to `gmc_v12_0.c`, `sdma_v4_0.c` to `sdma_v7_0.c`,
+`vega10_ih.c` to `ih_v7_0.c`), the packets (`soc15d.h`, `nvd.h`), and the power processor's messages
+and tables (`pm/swsmu/`). It has no scheduler of AMD's: the design, the names and all of the code are
+EggOS's own.

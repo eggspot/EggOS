@@ -32,5 +32,11 @@ pub const CACHE_LINE_BYTES: usize = 18;
 pub const ATTRIBUTE_RING_BYTES: usize = 19;
 /// `PA_SC_TILE_STEERING_OVERRIDE` as the kernel left it.
 pub const TILE_STEERING: usize = 20;
+/// Whether the GPU is part of a processor and shares its memory.
+pub const IS_IN_PROCESSOR: usize = 21;
 /// Which compute units work, for up to 16 arrays, engine after engine.
 pub const UNIT_MASKS: usize = 24;
+
+/// The kind of a mapping, in the bits from [`crate::access::KIND_SHIFT`] on, whose memory RDNA 4
+/// compresses by itself.
+pub const KIND_COMPRESSED: u32 = 1;

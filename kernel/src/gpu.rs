@@ -14,7 +14,7 @@ mod memory;
 mod tests;
 mod timeline;
 
-pub use memory::SharedMemory;
+pub use memory::{KernelPages, SharedMemory};
 pub use timeline::{Moment, Timeline, wait};
 
 use crate::devices::interrupts::DeviceEvents;
@@ -29,7 +29,7 @@ use eggos_gpu_abi::{self as abi, Commands, Info, queue_kind, queue_state};
 use eggos_hal::Platform;
 use eggos_hal::atomic::AtomicU64;
 use eggos_hal::paging::MemoryType;
-use memory::{KernelPages, Ranges};
+use memory::Ranges;
 
 /// Why a call failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

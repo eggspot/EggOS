@@ -17,6 +17,7 @@ pub const DISPLAY_BLOCK: u16 = 271;
 pub const MOST_BASES: usize = 8;
 const TABLE_LIST: usize = 12;
 const IP_DISCOVERY_TABLE: usize = 0;
+const ENGINE_TABLE: usize = 1;
 const DIE_COUNT: usize = 12;
 const DIE_LIST: usize = 14;
 const MOST_DIES: usize = 16;
@@ -95,6 +96,92 @@ fn walk(binary: &[u8], found: &mut dyn FnMut(IpBlock)) -> Option<()> {
     Some(())
 }
 
+/// How the graphics engine is made: the shapes and numbers of its parts before any of them are
+/// off because they don't work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EngineShape {
+    pub engines: u32,
+    /// Shader arrays in each engine.
+    pub arrays: u32,
+    /// Compute units in each array.
+    pub units: u32,
+    /// Render backends and scan converters in each engine, and packers for each converter.
+    pub backends: u32,
+    pub converters: u32,
+    pub packers: u32,
+    /// Blocks of the second level cache.
+    pub cache_blocks: u32,
+    /// Vector registers and waves of each SIMD.
+    pub registers: u32,
+    pub waves: u32,
+}
+
+/// The graphics engine's shape as a discovery binary says it.
+pub fn engine_shape(binary: &[u8]) -> Option<EngineShape> {
+    if word(binary, 0)? != BINARY_SIGNATURE {
+        return None;
+    }
+    let table = usize::from(half(binary, TABLE_LIST + 8 * ENGINE_TABLE)?);
+    if table == 0 {
+        return None;
+    }
+    const TABLE_HEADER_BYTES: usize = 12;
+    let major = half(binary, table + 4)?;
+    let field = |place: usize| word(binary, table + TABLE_HEADER_BYTES + 4 * place);
+    let common = EngineShape {
+        engines: field(0)?,
+        ..EngineShape::default()
+    };
+    match major {
+        1 => Some(EngineShape {
+            units: 2 * (field(1)? + field(2)?),
+            backends: field(3)?,
+            cache_blocks: field(4)?,
+            registers: field(5)?,
+            waves: field(12)?,
+            converters: field(15)?,
+            arrays: field(16)?,
+            packers: field(17)?,
+            ..common
+        }),
+        2 => Some(EngineShape {
+            units: field(1)?,
+            arrays: field(2)?,
+            backends: field(3)?,
+            cache_blocks: field(4)?,
+            registers: field(5)?,
+            waves: field(12)?,
+            converters: field(15)?,
+            packers: field(16)?,
+            ..common
+        }),
+        _ => None,
+    }
+}
+
+/// The shape of a GPU from before the discovery table, by its PCI device number.
+pub fn known_shape(device: u16, revision: u8) -> Option<EngineShape> {
+    const SECOND_RAVEN: u8 = 8;
+    let (engines, units, backends, cache_blocks) = match device {
+        0x6860..=0x687F | 0x66A0..=0x66AF => (4, 16, 4, 16),
+        0x69A0..=0x69AF => (4, 5, 2, 4),
+        0x15DD | 0x15D8 if revision >= SECOND_RAVEN => (1, 3, 1, 2),
+        0x15DD | 0x15D8 => (1, 11, 2, 4),
+        _ => return None,
+    };
+    Some(EngineShape {
+        engines,
+        arrays: 1,
+        units,
+        backends,
+        converters: 1,
+        packers: 1,
+        cache_blocks,
+        registers: 256,
+        waves: 10,
+    })
+}
+
 /// The display block a discovery binary lists, if any.
 pub fn display_block(binary: &[u8]) -> Option<IpBlock> {
     let mut display = None;
@@ -106,10 +193,22 @@ pub fn display_block(binary: &[u8]) -> Option<IpBlock> {
     display
 }
 
-/// The DMCUB firmware file's name for display block version `version`, as the component
-/// store mirrors it: `dcn_3_0_1_dmcub.bin`.
+/// The DMCUB firmware file's name for display block version `version`, as linux-firmware has it:
+/// the GPU's own name up to DCN 3.1.3, the display block's version from then on.
 pub fn dmcub_file_name(version: (u8, u8, u8)) -> alloc::string::String {
-    alloc::format!("dcn_{}_{}_{}_dmcub.bin", version.0, version.1, version.2)
+    let name = match version {
+        (2, 1, _) => "renoir",
+        (3, 0, 0) => "sienna_cichlid",
+        (3, 0, 1) => "vangogh",
+        (3, 0, 2) => "dimgrey_cavefish",
+        (3, 0, 3) => "beige_goby",
+        (3, 1, 2 | 3) => "yellow_carp",
+        (3, 5, 0) => "dcn_3_5",
+        (major, minor, revision) => {
+            return alloc::format!("dcn_{major}_{minor}_{revision}_dmcub.bin");
+        }
+    };
+    alloc::format!("{name}_dmcub.bin")
 }
 
 /// What a DMCUB firmware file holds: the display IP version it is for, its version, and
@@ -177,6 +276,25 @@ mod tests {
         put32(&mut bytes, 0x118, 0x12);
         put32(&mut bytes, 0x11c, 0xc0);
         bytes
+    }
+
+    #[test]
+    fn the_engine_s_shape_is_in_its_own_table() {
+        let mut bytes = binary();
+        assert_eq!(engine_shape(&bytes), None);
+        put16(&mut bytes, TABLE_LIST + 8 * ENGINE_TABLE, 0x180);
+        put16(&mut bytes, 0x184, 1);
+        let fields = [6, 2, 2, 8, 24, 1536, 0, 0, 0, 0, 0, 0, 16, 0, 0, 4, 2, 2, 4];
+        for (place, value) in fields.into_iter().enumerate() {
+            put32(&mut bytes, 0x18C + 4 * place, value);
+        }
+        let shape = engine_shape(&bytes).unwrap();
+        assert_eq!((shape.engines, shape.arrays, shape.units), (6, 2, 8));
+        assert_eq!((shape.backends, shape.cache_blocks), (8, 24));
+        assert_eq!((shape.registers, shape.waves), (1536, 16));
+        assert_eq!((shape.converters, shape.packers), (4, 2));
+        assert_eq!(known_shape(0x15DD, 8).unwrap().units, 3);
+        assert_eq!(known_shape(0x15DD, 0).unwrap().units, 11);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! calls are in `eggos-gpu-abi`. The kernel keeps memory, waits and timelines; a driver keeps the
 //! GPU's page tables, queues and power, and says when work is done.
 
+pub mod amd;
 pub mod radix;
 
 use alloc::vec::Vec;

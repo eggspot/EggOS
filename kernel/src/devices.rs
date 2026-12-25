@@ -25,6 +25,8 @@ mod acpi_bus;
 pub mod acpi_namespace;
 #[cfg(any(test, feature = "vendor-gpus"))]
 pub mod amd_display;
+#[cfg(any(test, feature = "vendor-gpus"))]
+mod amd_render;
 #[cfg(any(test, feature = "apple-display"))]
 pub mod apple_display;
 mod channel_bus;
@@ -439,7 +441,7 @@ pub fn display_hardware_text() -> alloc::string::String {
 
 /// Starts loading the Intel display's firmware (D444), or AMD's display microcontroller's
 /// (D514), or NVIDIA's GSP-RM (D522), once the file systems are mounted; and the thread that keeps
-/// Apple's DCPs answered (#196).
+/// Apple's DCPs answered (#196); and AMD's GPUs for programs (#240).
 pub fn start_display_firmware<P: eggos_hal::Platform>() {
     #[cfg(any(test, feature = "apple-display"))]
     let _ = apple_display::start::<P>();
@@ -449,6 +451,8 @@ pub fn start_display_firmware<P: eggos_hal::Platform>() {
     let _ = amd_display::start_firmware::<P>();
     #[cfg(any(test, feature = "vendor-gpus"))]
     let _ = vendor_gpus::start_gsp::<P>();
+    #[cfg(any(test, feature = "vendor-gpus"))]
+    let _ = amd_render::start::<P>();
 }
 
 /// The regular file at `path` whole, when it is there and at most `largest` bytes: the

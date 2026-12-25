@@ -14,7 +14,7 @@ use eggos_drivers::dma::DmaMemory;
 use eggos_drivers::gpu::amd_atom::AtomBios;
 use eggos_drivers::gpu::amd_atom_interpreter::Interpreter;
 use eggos_drivers::gpu::amd_dcn;
-use eggos_drivers::gpu::amd_discovery::{OFFSET_FROM_TOP, display_block, dmcub_file_name};
+use eggos_drivers::gpu::amd_discovery::{display_block, dmcub_file_name};
 use eggos_drivers::gpu::amd_pipe;
 use eggos_drivers::gpu::nvidia_bios::NvidiaBios;
 use eggos_drivers::gpu::nvidia_display_mode;
@@ -230,6 +230,11 @@ fn probe_nvidia_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), Probe
     line.push('\n');
     SUMMARY.lock().push_str(&line);
     Ok(())
+}
+
+/// Adds a line to what `/proc/driver/display` says.
+pub(super) fn note(line: &str) {
+    SUMMARY.lock().push_str(line);
 }
 
 /// What the AMD and NVIDIA boards' video BIOSes said, one line each; empty without one.
@@ -1086,23 +1091,6 @@ fn read_gsp_memories(probe: &mut dyn Probe, registers: PhysicalRange) -> Option<
     Some(falcon.memory_bytes())
 }
 
-fn read_discovery(probe: &mut dyn Probe, aperture: PhysicalRange) -> Option<Vec<u8>> {
-    if aperture.len() < OFFSET_FROM_TOP {
-        return None;
-    }
-    let region = PhysicalRange::from_start_length(aperture.end - OFFSET_FROM_TOP, OFFSET_FROM_TOP);
-    let start = probe.map_window(region).ok()?;
-    let mut binary = Vec::new();
-    binary.try_reserve_exact(OFFSET_FROM_TOP as usize).ok()?;
-    for offset in 0..OFFSET_FROM_TOP as usize {
-        // SAFETY: `map_window` mapped the aperture's top `OFFSET_FROM_TOP` bytes as device
-        // memory for good; video memory there is the firmware's discovery binary, which only
-        // this probe reads.
-        binary.push(unsafe { core::ptr::read_volatile((start + offset) as *const u8) });
-    }
-    Some(binary)
-}
-
 fn read_rom(
     probe: &mut dyn Probe,
     address: eggos_drivers::pci::Address,
@@ -1169,16 +1157,15 @@ fn probe_amd_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeErr
     if let Some(config) = probe.pci_config() {
         eggos_drivers::pci::enable_memory_and_bus_master(config, function.address);
     }
-    let display = read_discovery(probe, node.regions[0])
-        .as_deref()
-        .and_then(display_block);
+    let discovery = super::amd_render::read_discovery(probe, node.regions[REGISTER_BAR]);
+    let display = discovery.as_deref().and_then(display_block);
     match display {
         Some(display) => {
             let (major, minor, revision) = display.version;
             let firmware = dmcub_file_name(display.version);
             let _ = write!(line, " dcn {major}.{minor}.{revision} needs {firmware}");
         }
-        None => line.push_str(" no IP discovery in the aperture"),
+        None => line.push_str(" no display block in a discovery table"),
     }
     line.push('\n');
     SUMMARY.lock().push_str(&line);
@@ -1203,5 +1190,20 @@ fn probe_amd_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), ProbeErr
             SUMMARY.lock().push_str(&sinks);
         }
     }
+    let screens_end = super::amd_display::screens_end(probe, node.regions[0]);
+    let taken = super::amd_render::take(
+        probe,
+        id,
+        function,
+        &node.regions,
+        discovery.as_deref(),
+        image,
+        screens_end,
+    );
+    note(&match taken {
+        Ok(line) => line,
+        Err(ProbeError::Refused(reason)) => alloc::format!("amd gpu not for programs: {reason}\n"),
+        Err(_) => String::from("amd gpu not for programs\n"),
+    });
     Ok(())
 }

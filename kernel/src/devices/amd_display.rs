@@ -445,6 +445,22 @@ const LARGEST_FIRMWARE: u64 = 1 << 20;
 const FIRMWARE_RETRY: core::time::Duration = core::time::Duration::from_secs(10);
 
 static FIRMWARE_VERSION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SCREENS_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Where in the aperture `aperture` the memory of the screens ends: what this driver took, or
+/// else the firmware's framebuffer, where it lies there.
+pub fn screens_end(probe: &mut dyn Probe, aperture: PhysicalRange) -> u64 {
+    let inside = |end: u64| match end > aperture.start && end <= aperture.end {
+        true => end - aperture.start,
+        false => 0,
+    };
+    let taken = inside(SCREENS_END.load(core::sync::atomic::Ordering::Acquire));
+    let firmware = probe.boot_framebuffer().map_or(0, |framebuffer| {
+        let bytes = u64::from(framebuffer.stride_pixels) * 4 * u64::from(framebuffer.height);
+        inside(framebuffer.address + bytes)
+    });
+    taken.max(firmware)
+}
 
 /// Starts the thread that loads DMCUB's firmware once the `display-firmware` component's file
 /// for the taken engine's DCN version is there (D514); whether an AMD display was taken.
@@ -526,6 +542,7 @@ pub fn take(
     }
     let surfaces = PhysicalRange::from_start_length(framebuffer.address, mapped_bytes);
     let mapped = probe.map_write_combining(surfaces)?;
+    SCREENS_END.store(surfaces.end, core::sync::atomic::Ordering::Release);
     let surface = |offset: u64| Surface {
         pixels: mapped + offset as usize,
         address: lit.address + offset,
