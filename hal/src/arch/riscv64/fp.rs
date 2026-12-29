@@ -126,6 +126,7 @@ eggos_vector_save:
     sd      t0, 24(a0)
     csrr    t0, vlenb
     sd      t0, 32(a0)
+    csrwi   vstart, 0
     slli    t1, t0, 3
     addi    a1, a0, 40
     vs8r.v  v0, (a1)
@@ -142,6 +143,7 @@ eggos_vector_save:
     .global eggos_vector_restore
 eggos_vector_restore:
     csrr    t0, vlenb
+    csrwi   vstart, 0
     slli    t1, t0, 3
     addi    a1, a0, 40
     vl8re8.v v0, (a1)
