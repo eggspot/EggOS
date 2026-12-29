@@ -75,17 +75,10 @@ impl Addresses {
     }
 }
 
-/// The parts of a driver that only hand on to the kernel, for one whose lists are `$list` with
-/// their `calls`.
-macro_rules! kernel_calls {
-    ($list:ty) => {
-        fn export(
-            &self,
-            memory: &$crate::driver::Memory,
-        ) -> Result<$crate::system::File, $crate::driver::GpuError> {
-            self.kernel.export(memory.handle)
-        }
-
+/// What a [`crate::driver::Driver`] does alike whose memory has one address and needs no
+/// notice taken of it.
+macro_rules! memory_calls {
+    () => {
         fn import(
             &self,
             file: $crate::system::File,
@@ -107,6 +100,20 @@ macro_rules! kernel_calls {
             memory: Option<(&$crate::driver::Memory, u64)>,
         ) -> Result<(), $crate::driver::GpuError> {
             self.kernel.bind_part(address, bytes, memory)
+        }
+    };
+}
+pub(crate) use memory_calls;
+
+/// The parts of a driver that only hand on to the kernel, for one whose lists are `$list` with
+/// their `calls`.
+macro_rules! kernel_calls {
+    ($list:ty) => {
+        fn export(
+            &self,
+            memory: &$crate::driver::Memory,
+        ) -> Result<$crate::system::File, $crate::driver::GpuError> {
+            self.kernel.export(memory.handle)
         }
 
         fn create_queue(

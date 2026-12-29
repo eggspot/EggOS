@@ -793,7 +793,7 @@ fn map_aperture(
     Ok(Some(tables))
 }
 
-/// The kind of a page of an image in tiles.
+/// The kind of a page of an image in tiles; those below it are for depths and stencils.
 const IMAGE_KIND: u32 = 6;
 
 fn describe(card: &Card, classes: &Classes, own: &Static) -> Info {
@@ -900,7 +900,7 @@ impl<R: RegisterIo + Send> RenderDriver for Nvidia<R> {
         pages: &mut dyn Pages,
     ) -> Result<(), RenderError> {
         let kind = access >> access::KIND_SHIFT;
-        if kind != 0 && kind != IMAGE_KIND {
+        if kind > IMAGE_KIND {
             return Err(RenderError::Invalid);
         }
         let own = self.spaces.get_mut(&space).ok_or(RenderError::Invalid)?;

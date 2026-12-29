@@ -219,20 +219,27 @@ pub(crate) struct ListMemory {
     pieces: Vec<Piece>,
     /// How much of the last piece is taken.
     taken: u64,
+    alignment: u64,
 }
 
 impl ListMemory {
     pub(crate) fn new(heap: &Arc<Heap>) -> Self {
+        Self::aligned(heap, LIST_DATA_ALIGNMENT)
+    }
+
+    /// Memory whose parts lie at multiples of `alignment`, a power of two up to a page.
+    pub(crate) fn aligned(heap: &Arc<Heap>, alignment: u64) -> Self {
         Self {
             heap: Arc::clone(heap),
             pieces: Vec::new(),
             taken: 0,
+            alignment,
         }
     }
 
-    /// Room at a multiple of 64 bytes: the piece, and where in it.
+    /// Room for a part: the piece, and where in it.
     fn room(&mut self, bytes: u64) -> Result<(&Piece, u64), GpuError> {
-        let start = self.taken.next_multiple_of(LIST_DATA_ALIGNMENT);
+        let start = self.taken.next_multiple_of(self.alignment);
         let has_room = |piece: &Piece| start + bytes <= piece.bytes;
         let fits = self.pieces.last().is_some_and(has_room);
         let start = if fits { start } else { 0 };

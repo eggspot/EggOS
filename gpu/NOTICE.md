@@ -20,3 +20,9 @@ Everything here is our own code. These were read to learn how formats and graphi
   its start and in which order (`vulkan/`), how levels, layers, samples and tiles are placed
   (`isl/`), the numbers of formats and since when each can be used (`isl/isl_format.c`), and how
   the shared cache is divided (`common/`). The code, its structure and its names are our own.
+- NVIDIA's GPUs (`src/nvidia/`): NVIDIA's class headers (`clc597.h`, `clc5c0.h`, `clc7c0.h`,
+  `clc5b5.h`, `clc46f.h`, their `tex` and `qmd` files, MIT licence) for the numbers and fields of
+  methods, texture headers and what describes a dispatch; Mesa's `src/nouveau/` (MIT licence) for what
+  a list has to set at its start and in which order (`vulkan/`), how levels, layers, samples and tiles
+  are placed and which formats there are (`nil/`), and how the instructions of the unit that runs
+  macros are encoded (`mme/`). The code, its structure and its names are our own.

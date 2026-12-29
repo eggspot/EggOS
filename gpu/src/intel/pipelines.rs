@@ -9,7 +9,7 @@ use crate::cache::key_of;
 use crate::driver::{CodeCache, GpuError, RenderParts};
 use crate::near::Piece;
 use crate::pipeline::{BlendOperation, BlendPart, ColourTarget, Factor, Raster, RenderState};
-use alloc::borrow::Cow;
+use crate::samples::for_samples;
 use alloc::vec::Vec;
 use eggos_shader_compiler::intel::{
     Compiled, ComputeFacts, FragmentFacts, Generation, IntelOptions, POINT_COORDINATE, StageFacts,
@@ -379,18 +379,6 @@ const fn registers(generation: Generation) -> u32 {
         Generation::Xe3 => EVERY_REGISTER,
         _ => 0,
     }
-}
-
-/// The shader as it is run for each sample, where the program wants that and it doesn't say so.
-fn for_samples<'a>(shader: &'a Shader, state: &RenderState, samples: u32) -> Cow<'a, Shader> {
-    let wanted = state.multisampling.shades_samples;
-    let is_wanted = wanted.is_some_and(|part| part.get() * samples as f32 > 1.0);
-    if !is_wanted || shader.execution.per_sample {
-        return Cow::Borrowed(shader);
-    }
-    let mut own = shader.clone();
-    own.execution.per_sample = true;
-    Cow::Owned(own)
 }
 
 /// The rows of eight numbers that a vertex shader starts with.

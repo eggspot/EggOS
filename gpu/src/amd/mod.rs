@@ -27,7 +27,7 @@ use crate::image::{
     BorderColour, BufferView, ImageDescription, ImageLayout, ImageView, LINEAR_MODIFIER, Sampler,
     Tiling,
 };
-use crate::kernel::{Kernel, kernel_calls};
+use crate::kernel::{Kernel, kernel_calls, memory_calls};
 use crate::near::{Heap, Near, Piece};
 use crate::spill::SpillMemory;
 use crate::system::{Lock, System};
@@ -516,5 +516,6 @@ impl Driver for AmdDriver {
         Ok(Box::new(list))
     }
 
+    memory_calls!();
     kernel_calls!(List);
 }

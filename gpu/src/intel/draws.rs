@@ -12,6 +12,7 @@ use crate::command::{Draw, DrawCount, IndexKind, Rectangle, Rendering, Target, V
 use crate::driver::GpuError;
 use crate::image::Compare;
 use crate::pipeline::{Cull, DepthStencil, Dynamic, Fill, StencilChange};
+use crate::samples::usual_place;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use eggos_shader_compiler::geometry::Assembly;
@@ -75,70 +76,27 @@ const fn draws_lines(topology: Assembly) -> bool {
     )
 }
 
-/// The places of samples in a pixel, in sixteenths across and down, as every API has them.
-mod usual {
-    pub(super) const ONE: [[u8; 2]; 1] = [[8, 8]];
-    pub(super) const TWO: [[u8; 2]; 2] = [[12, 12], [4, 4]];
-    pub(super) const FOUR: [[u8; 2]; 4] = [[6, 2], [14, 6], [2, 10], [10, 14]];
-    pub(super) const EIGHT: [[u8; 2]; 8] = [
-        [9, 5],
-        [7, 11],
-        [13, 9],
-        [5, 3],
-        [3, 13],
-        [1, 7],
-        [11, 15],
-        [15, 1],
-    ];
-    pub(super) const SIXTEEN: [[u8; 2]; 16] = [
-        [9, 9],
-        [7, 5],
-        [5, 10],
-        [12, 7],
-        [3, 6],
-        [10, 13],
-        [13, 11],
-        [11, 3],
-        [6, 14],
-        [8, 1],
-        [4, 2],
-        [2, 12],
-        [0, 8],
-        [15, 4],
-        [14, 15],
-        [1, 0],
-    ];
-}
-
 /// The places for every count of samples, with the program's own for one of them.
 fn sample_places(samples: u32, chosen: Option<&[[u8; 2]; 16]>) -> [u32; 8] {
-    let pick = |count: u32, place: usize, usual: [u8; 2]| match chosen {
+    let pick = |count: u32, place: usize| match chosen {
         Some(chosen) if samples == count => chosen[place].map(|side| side.min(15)),
-        _ => usual,
+        _ => usual_place(count, place),
     };
     let four = |places: [[u8; 2]; 4]| {
         places.iter().rev().fold(0, |all, [x, y]| {
             all << 8 | u32::from(*x) << 4 | u32::from(*y)
         })
     };
-    let sixteen: [[u8; 2]; 16] = core::array::from_fn(|own| pick(16, own, usual::SIXTEEN[own]));
-    let eight: [[u8; 2]; 8] = core::array::from_fn(|own| pick(8, own, usual::EIGHT[own]));
-    let of_sixteen = |first: usize| four(core::array::from_fn(|own| sixteen[first + own]));
-    let of_eight = |first: usize| four(core::array::from_fn(|own| eight[first + own]));
+    let of = |count: u32, first: usize| four(core::array::from_fn(|own| pick(count, first + own)));
     [
-        of_sixteen(0),
-        of_sixteen(4),
-        of_sixteen(8),
-        of_sixteen(12),
-        of_eight(4),
-        of_eight(0),
-        four(core::array::from_fn(|own| pick(4, own, usual::FOUR[own]))),
-        four([
-            pick(2, 0, usual::TWO[0]),
-            pick(2, 1, usual::TWO[1]),
-            pick(1, 0, usual::ONE[0]),
-            [0; 2],
-        ]),
+        of(16, 0),
+        of(16, 4),
+        of(16, 8),
+        of(16, 12),
+        of(8, 4),
+        of(8, 0),
+        of(4, 0),
+        four([pick(2, 0), pick(2, 1), pick(1, 0), [0; 2]]),
     ]
 }
 

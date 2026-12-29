@@ -29,7 +29,7 @@ use crate::format::{Coding, Format};
 use crate::image::{
     BufferView, ImageDescription, ImageLayout, ImageView, LINEAR_MODIFIER, Sampler, Tiling,
 };
-use crate::kernel::{Kernel, kernel_calls};
+use crate::kernel::{Kernel, kernel_calls, memory_calls};
 use crate::moves::MoveShader;
 use crate::near::{Heap, Near};
 use crate::spill::SpillMemory;
@@ -436,5 +436,6 @@ impl Driver for IntelDriver {
         Ok(Box::new(list))
     }
 
+    memory_calls!();
     kernel_calls!(List);
 }

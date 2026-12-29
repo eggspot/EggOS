@@ -215,6 +215,12 @@ it. Only devices with coherent DMA are driven: a probe refuses the others.
   pieces into the channel's list and rings the channel's bell, without asking the firmware. When the
   firmware stops a channel, or a queue hangs, only that channel is made again. The driver keeps 4 MB
   of the GPU's memory after the screens' and up to a thirty-second of all of it for what is drawn.
+  In the program, `gpu/src/nvidia/` turns commands into methods of the channel's engines. A table
+  holds a word for an image or a sampler: the number of its header among those the driver keeps, once
+  for each that differs, until the memory under it is freed. How the bytes of a tile lie is a matter
+  of its pages' kind, so an image in tiles is seen through a second address of the same memory, made
+  when it is first needed. Small programs in front of the engine that draws read from memory how many
+  draws there are and take the counts of queries from each other; the copy engine moves memory.
 
 - **virtio-input** (D113). One event queue of up to 64 entries and 64 event buffers of 8 bytes
   (type, code, value, little-endian) in one 4 KiB region, every buffer always posted: `poll`
