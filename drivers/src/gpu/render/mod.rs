@@ -4,6 +4,7 @@
 
 pub mod amd;
 pub mod intel;
+pub mod nvidia;
 pub mod radix;
 
 use alloc::vec::Vec;

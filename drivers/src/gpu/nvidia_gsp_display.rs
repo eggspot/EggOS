@@ -34,19 +34,19 @@ pub const DEVICE: u32 = 0xde1d_0000;
 /// The handle of the display's common object.
 pub const DISPLAY: u32 = 0xd150_0000;
 
-const ROOT_CLASS: u32 = 0x0000;
-const DEVICE_CLASS: u32 = 0x0080;
+pub(crate) const ROOT_CLASS: u32 = 0x0000;
+pub(crate) const DEVICE_CLASS: u32 = 0x0080;
 const DISPLAY_COMMON_CLASS: u32 = 0x0073;
 const GET_SUPPORTED: u32 = 0x0073_0120;
 const GET_CONNECT_STATE: u32 = 0x0073_0122;
 const GET_EDID: u32 = 0x0073_0245;
-const ALLOC_HEADER_BYTES: usize = 32;
-const CONTROL_HEADER_BYTES: usize = 40;
-const ALLOC_STATUS: usize = 16;
-const CONTROL_STATUS: usize = 12;
-const ROOT_PARAMETERS_BYTES: usize = 108;
-const DEVICE_PARAMETERS_BYTES: usize = 56;
-const NO_PROCESS: u32 = u32::MAX;
+pub(crate) const ALLOC_HEADER_BYTES: usize = 32;
+pub(crate) const CONTROL_HEADER_BYTES: usize = 40;
+pub(crate) const ALLOC_STATUS: usize = 16;
+pub(crate) const CONTROL_STATUS: usize = 12;
+pub(crate) const ROOT_PARAMETERS_BYTES: usize = 108;
+pub(crate) const DEVICE_PARAMETERS_BYTES: usize = 56;
+pub(crate) const NO_PROCESS: u32 = u32::MAX;
 const EDID_HEADER_BYTES: usize = 16;
 const EDID_MOST_BYTES: usize = 2048;
 
@@ -262,7 +262,13 @@ pub fn bring_up_window(
     answered(&answer, CONTROL_STATUS, CONTROL_HEADER_BYTES)?;
     let mut parameters = [0u8; CHANNEL_PARAMETERS_BYTES];
     put(&mut parameters, 0, index);
-    let channel = alloc_call(CLIENT, root << 16, window << 16 | index, window, &parameters);
+    let channel = alloc_call(
+        CLIENT,
+        root << 16,
+        window << 16 | index,
+        window,
+        &parameters,
+    );
     let answer = call(ALLOC, &channel).map_err(DisplayError::Call)?;
     answered(&answer, ALLOC_STATUS, ALLOC_HEADER_BYTES).map(|_| ())
 }
@@ -297,7 +303,11 @@ pub fn reserve_video_memory(
     let mut parameters = [0u8; MEMORY_PARAMETERS_BYTES];
     put(&mut parameters, 0, CLIENT);
     put(&mut parameters, MEMORY_FLAGS_AT, FIXED_ADDRESS);
-    put(&mut parameters, MEMORY_ATTRIBUTES_AT, CONTIGUOUS_4_KIB_VIDEO_MEMORY);
+    put(
+        &mut parameters,
+        MEMORY_ATTRIBUTES_AT,
+        CONTIGUOUS_4_KIB_VIDEO_MEMORY,
+    );
     parameters[MEMORY_SIZE_AT..MEMORY_SIZE_AT + 8].copy_from_slice(&bytes.to_le_bytes());
     parameters[MEMORY_ALIGNMENT_AT..MEMORY_ALIGNMENT_AT + 8]
         .copy_from_slice(&MEMORY_ALIGNMENT.to_le_bytes());
@@ -423,7 +433,12 @@ pub fn control_call(client: u32, object: u32, command: u32, parameters: &[u8]) -
     payload
 }
 
-fn answered(answer: &[u8], status_at: usize, header: usize) -> Result<&[u8], DisplayError> {
+/// What follows the header of an answer, where GSP-RM did what was asked.
+pub(crate) fn answered(
+    answer: &[u8],
+    status_at: usize,
+    header: usize,
+) -> Result<&[u8], DisplayError> {
     match word(answer, status_at).ok_or(DisplayError::ShortAnswer)? {
         0 => answer.get(header..).ok_or(DisplayError::ShortAnswer),
         status => Err(DisplayError::Refused(status)),

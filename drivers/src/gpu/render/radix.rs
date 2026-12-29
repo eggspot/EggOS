@@ -27,6 +27,11 @@ pub trait Entries {
     fn nothing(&self, _level: usize) -> u64 {
         0
     }
+    /// Whether an entry of a level has two words, the first for a large page and the second for
+    /// a table.
+    fn is_double(_level: usize) -> bool {
+        false
+    }
 }
 
 /// The tables of an address space.
@@ -46,9 +51,13 @@ fn place(level: Level, address: u64) -> usize {
     (address >> level.shift) as usize & ((1 << level.bits) - 1)
 }
 
-const fn table_bytes(level: Level) -> u64 {
-    let bytes = 8 << level.bits;
-    if bytes < 4096 { 4096 } else { bytes }
+/// How many words a table of a level has.
+fn words<E: Entries>(level: usize) -> usize {
+    (1 + usize::from(E::is_double(level))) << E::LEVELS[level].bits
+}
+
+fn table_bytes<E: Entries>(level: usize) -> u64 {
+    (words::<E>(level) as u64 * 8).max(4096)
 }
 
 impl<E: Entries> Tables<E> {
@@ -58,7 +67,7 @@ impl<E: Entries> Tables<E> {
     /// Without memory for the root.
     pub fn new(entries: E, pages: &mut dyn Pages) -> Result<Self, RenderError> {
         let root = pages
-            .take(table_bytes(E::LEVELS[0]))
+            .take(table_bytes::<E>(0))
             .ok_or(RenderError::OutOfMemory)?;
         let own = Self {
             entries,
@@ -82,8 +91,8 @@ impl<E: Entries> Tables<E> {
     fn clear(&self, table: &Page, level: usize, pages: &mut dyn Pages) {
         let nothing = self.entries.nothing(level);
         if nothing != 0 {
-            for entry in 0..1usize << E::LEVELS[level].bits {
-                table.write(entry, nothing);
+            for word in 0..words::<E>(level) {
+                table.write(word, nothing);
             }
         }
         pages.write_back(table);
@@ -105,7 +114,7 @@ impl<E: Entries> Tables<E> {
                 Some(&next) => next,
                 None => {
                     let next = pages
-                        .take(table_bytes(E::LEVELS[above + 1]))
+                        .take(table_bytes::<E>(above + 1))
                         .ok_or(RenderError::OutOfMemory)?;
                     self.clear(&next, above + 1, pages);
                     self.below.insert(next.physical, next);
@@ -118,7 +127,7 @@ impl<E: Entries> Tables<E> {
                         }
                         pages.write_back(&next);
                     }
-                    table.write(entry, self.entries.table(above, next.physical));
+                    self.name(&table, above, entry, next.physical);
                     pages.write_back(&table);
                     next
                 }
@@ -158,7 +167,41 @@ impl<E: Entries> Tables<E> {
             Mapping::Zeros => self.entries.page(level, None, access),
             Mapping::Nothing => self.entries.nothing(level),
         };
-        table.write(entry, word);
+        match E::is_double(level) {
+            true => {
+                table.write(2 * entry + 1, 0);
+                table.write(2 * entry, word);
+            }
+            false => table.write(entry, word),
+        }
+    }
+
+    /// Has an entry name the table below it.
+    fn name(&self, table: &Page, level: usize, entry: usize, physical: u64) {
+        let word = self.entries.table(level, physical);
+        match E::is_double(level) {
+            true => {
+                table.write(2 * entry + 1, word);
+                table.write(2 * entry, 0);
+            }
+            false => table.write(entry, word),
+        }
+    }
+
+    /// The physical addresses of the first `count` tables on the way to an address, made where
+    /// they aren't there.
+    ///
+    /// # Errors
+    /// Without memory for them.
+    pub fn path(
+        &mut self,
+        address: u64,
+        count: usize,
+        pages: &mut dyn Pages,
+    ) -> Result<Vec<u64>, RenderError> {
+        (0..count)
+            .map(|level| Ok(self.table_for(level, address, pages)?.physical))
+            .collect()
     }
 
     /// Writes the entries for a range: what `start` says, zeros that can be read, or nothing.

@@ -5,14 +5,13 @@
 
 use super::interrupts::DeviceEvents;
 use super::{DeviceId, DeviceNode, Probe, ProbeError};
-use crate::gpu::KernelPages;
+use crate::gpu::{KernelPages, ThreadPause};
 use crate::sync::SpinLock;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use eggos_drivers::gpu::intel::gtt_span;
-use eggos_drivers::gpu::render::Pause;
 use eggos_drivers::gpu::render::intel::memory::OWN_BYTES;
 use eggos_drivers::gpu::render::intel::{Card, Intel, StartError, free_global_range};
 use eggos_drivers::io::Mmio;
@@ -145,18 +144,6 @@ pub(super) fn take(
     Ok(())
 }
 
-struct ThreadPause<P>(core::marker::PhantomData<fn() -> P>);
-
-impl<P: Platform> Pause for ThreadPause<P> {
-    fn microseconds(&mut self, count: u32) {
-        let ticks = eggos_hal::time::mul_div_ceil(count.into(), P::clock_frequency(), 1_000_000);
-        let end = P::clock_ticks().saturating_add(ticks);
-        while P::clock_ticks() < end {
-            core::hint::spin_loop();
-        }
-    }
-}
-
 fn start_one<P: Platform>(waiting: &Waiting) -> Result<Intel<Arc<Mmio>>, StartError> {
     let mut retries = 0;
     loop {
@@ -164,7 +151,7 @@ fn start_one<P: Platform>(waiting: &Waiting) -> Result<Intel<Arc<Mmio>>, StartEr
             &waiting.card,
             Arc::clone(&waiting.registers),
             waiting.own_memory.map(|address| address as *mut u8),
-            Box::new(ThreadPause::<P>(core::marker::PhantomData)),
+            Box::new(ThreadPause::<P>::new()),
             &mut KernelPages,
         );
         match started {

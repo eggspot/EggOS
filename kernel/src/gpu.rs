@@ -24,7 +24,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
-use eggos_drivers::gpu::render::{LocalMemory, RenderDriver, RenderError};
+use eggos_drivers::gpu::render::{LocalMemory, Pause, RenderDriver, RenderError};
 use eggos_gpu_abi::{self as abi, Commands, Info, queue_kind, queue_state};
 use eggos_hal::Platform;
 use eggos_hal::atomic::AtomicU64;
@@ -133,6 +133,27 @@ pub fn add<P: Platform>(driver: Box<dyn RenderDriver>, events: &'static DeviceEv
     let gpu = Gpu::new(driver, events);
     GPUS.lock().push(Arc::clone(&gpu));
     let _ = crate::thread::spawn::<P, _>(move || gpu.serve::<P>());
+}
+
+/// How a driver's thread lets a few microseconds pass.
+#[derive(Debug)]
+pub struct ThreadPause<P>(core::marker::PhantomData<fn() -> P>);
+
+impl<P> ThreadPause<P> {
+    #[expect(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl<P: Platform> Pause for ThreadPause<P> {
+    fn microseconds(&mut self, count: u32) {
+        let ticks = eggos_hal::time::mul_div_ceil(count.into(), P::clock_frequency(), 1_000_000);
+        let end = P::clock_ticks().saturating_add(ticks);
+        while P::clock_ticks() < end {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 fn ticks<P: Platform>(milliseconds: u64) -> u64 {

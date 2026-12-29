@@ -25,6 +25,8 @@ use eggos_drivers::edid::{Edid, Timing};
 use eggos_drivers::gpu::nvidia_display_mode as methods;
 use eggos_drivers::gpu::nvidia_gsp_boot;
 use eggos_drivers::gpu::nvidia_gsp_display::{self as gsp_display, CORE_GET, CORE_PUT, Sink};
+use eggos_drivers::gpu::nvidia_gsp_queue::Message;
+use eggos_drivers::gpu::render::nvidia::rm::Rm;
 use eggos_drivers::io::{Mmio, RegisterIo};
 
 const SURFACE_ALIGNMENT: u64 = 1 << 16;
@@ -47,6 +49,34 @@ pub(super) fn keep(gsp_rm: GspRm) {
 /// Takes GSP-RM back for the shutdown's unload; mode changes find it gone after.
 pub(super) fn take() -> Option<GspRm> {
     GSP_RM.lock().take()
+}
+
+/// GSP-RM for the GPU's work for programs, which shares it with the screens.
+pub(super) struct Shared {
+    delay: fn(u32),
+}
+
+impl Shared {
+    pub(super) const fn new(delay: fn(u32)) -> Self {
+        Self { delay }
+    }
+}
+
+impl Rm for Shared {
+    fn call(&mut self, function: u32, payload: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let mut gsp_rm = GSP_RM.lock();
+        let gsp_rm = gsp_rm.as_mut().ok_or("GSP-RM is not running")?;
+        let later = self.delay;
+        gsp_rm.call(function, payload, &mut |microseconds| later(microseconds))
+    }
+
+    fn take_events(&mut self) -> Vec<Message> {
+        let later = self.delay;
+        let mut gsp_rm = GSP_RM.lock();
+        gsp_rm.as_mut().map_or_else(Vec::new, |gsp_rm| {
+            gsp_rm.take_events(&mut |microseconds| later(microseconds))
+        })
+    }
 }
 
 /// Where the second surface, the cursor's image and the notifiers go after a firmware
@@ -138,7 +168,13 @@ pub(super) fn light(
     let mut heads = Vec::new();
     let mut line = String::new();
     for (index, (display, timing)) in screens.into_iter().enumerate() {
-        match light_head(gsp_rm, &mut core, (index as u32, display, timing), surface, delay) {
+        match light_head(
+            gsp_rm,
+            &mut core,
+            (index as u32, display, timing),
+            surface,
+            delay,
+        ) {
             Ok(head) => {
                 let _ = write!(
                     line,
@@ -298,7 +334,12 @@ fn light_head(
         methods::SURFACE_HANDLE,
     );
     let put = methods::window_put(window);
-    let pushed = push_methods(&gsp_rm.regs, &mut push, (put, put + 4), (0, &window_push.words));
+    let pushed = push_methods(
+        &gsp_rm.regs,
+        &mut push,
+        (put, put + 4),
+        (0, &window_push.words),
+    );
     let put_after = match pushed {
         Ok(end) => end,
         Err(reason) => {
@@ -357,9 +398,7 @@ impl NvidiaDisplay {
     }
 
     fn notifier_address(&self, window: u32) -> usize {
-        self.run
-            + self.place.notifiers as usize
-            + (methods::NOTIFIER_BYTES * window) as usize
+        self.run + self.place.notifiers as usize + (methods::NOTIFIER_BYTES * window) as usize
     }
 
     fn flip_finished(&self) -> bool {
@@ -389,11 +428,7 @@ impl NvidiaDisplay {
             let offset = y as usize * self.pitch as usize + rect.x as usize * 4;
             // SAFETY: the clipped row lies inside the surface, mapped for good in the run.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    row.as_ptr(),
-                    (base + offset) as *mut u8,
-                    row.len(),
-                );
+                core::ptr::copy_nonoverlapping(row.as_ptr(), (base + offset) as *mut u8, row.len());
             }
         }
     }
@@ -616,7 +651,10 @@ impl Scanout for NvidiaDisplay {
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         if let Some(timing) = self.timing_for(mode)
-            && self.heads.first().is_some_and(|first| first.timing != timing)
+            && self
+                .heads
+                .first()
+                .is_some_and(|first| first.timing != timing)
         {
             self.retime_first_head(timing)?;
         }

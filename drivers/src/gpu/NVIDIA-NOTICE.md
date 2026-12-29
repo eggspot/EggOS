@@ -81,3 +81,15 @@ MIT-licensed `nvkm/subdev/gsp/fwsec.c`, `nvkm/subdev/gsp/tu102.c` and `include/n
 cursor methods and the cursor channel's position are from NVIDIA's MIT-licensed `clc67d.h`,
 `clc67e.h` and `clc67a.h`; the video memory allocation's parameters and flags from NVIDIA's
 MIT-licensed `nvos.h` (535.113.01). All of it is written in EggOS's own code.
+
+## Work for programs (`render/nvidia/`, #240)
+
+How a client of GSP-RM's gets an address space with page tables of its own, a channel, the buffers
+of its drawing state and the engines' objects, and the order of all this, are learned from nouveau's
+MIT-licensed `nvkm/subdev/gsp/rm/r535/` (`gr.c`, `fifo.c`, `vmm.c`, `ce.c`, `client.c`, `device.c`,
+`bar.c`), `nvkm/subdev/mmu/vmmgp100.c` and `vmmtu102.c` (the page tables' entries and forgetting
+them), `nvkm/subdev/vfn/tu102.c` (interrupts) and `nvkm/engine/fifo/tu102.c` (the bell), copyright
+Red Hat Inc. and NVIDIA Corporation. The layouts of parameters are from the 535.113.01 headers of
+NVIDIA's open GPU kernel modules (`nvos.h`, `ctrl0080`, `ctrl2080`, `ctrl90f1`, `ctrla06f`), and the
+methods of channels and of the copy engine from NVIDIA's `clc46f.h` and `clc5b5.h`, all under the MIT
+licence above. All of it is written in EggOS's own code.

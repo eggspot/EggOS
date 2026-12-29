@@ -206,6 +206,15 @@ it. Only devices with coherent DMA are driven: a probe refuses the others.
   differs, until the memory under it is freed. Colours, depths and stencils lie in the GPU's own
   tiles, not yet compressed. Compute shaders of ours copy and fill memory; the engine itself counts
   indirect draws and works out queries.
+- **NVIDIA's GPUs** (#240), from Turing to Ada, in `drivers/src/gpu/render/nvidia/` and
+  `kernel/src/devices/nvidia_render.rs`. The firmware that runs on the GPU, GSP-RM 535.113.01 of the
+  `display-firmware` component, makes channels and shares the engines among them; the screens' driver
+  starts it, and both ask it in turn. The driver keeps the page tables, in the machine's memory, and
+  the lists of commands. Each address space is a client of GSP-RM's, and each queue a channel in it:
+  one that draws and computes, or one that copies on an engine of its own. A submission writes its
+  pieces into the channel's list and rings the channel's bell, without asking the firmware. When the
+  firmware stops a channel, or a queue hangs, only that channel is made again. The driver keeps 4 MB
+  of the GPU's memory after the screens' and up to a thirty-second of all of it for what is drawn.
 
 - **virtio-input** (D113). One event queue of up to 64 entries and 64 event buffers of 8 bytes
   (type, code, value, little-endian) in one 4 KiB region, every buffer always posted: `poll`

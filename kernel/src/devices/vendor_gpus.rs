@@ -22,6 +22,7 @@ use eggos_drivers::gpu::nvidia_gsp::{self, Chip};
 use eggos_drivers::gpu::nvidia_gsp_boot::{self, SharedMemory, SystemImages, WprLayout};
 use eggos_drivers::gpu::nvidia_gsp_display;
 use eggos_drivers::gpu::nvidia_gsp_queue::{self, Queues, SequencerStep, SystemInfo};
+use eggos_drivers::gpu::render::nvidia::rm::stopped_channel;
 use eggos_drivers::gpu::{nvidia_falcon, nvidia_fwsec};
 use eggos_drivers::io::RegisterIo;
 use eggos_hal::PhysicalRange;
@@ -98,6 +99,14 @@ struct FirmwareSurface {
     height: u32,
     pitch: u32,
     mapped: Option<usize>,
+}
+
+impl FirmwareSurface {
+    /// Where in the GPU's memory what the screens use ends.
+    fn end(&self) -> u64 {
+        let bytes = u64::from(self.pitch) * u64::from(self.height);
+        self.offset + nvidia_scanout::placement(bytes).total
+    }
 }
 
 static GSP_TARGET: SpinLock<Option<GspTarget>> = SpinLock::new(None);
@@ -215,7 +224,20 @@ fn probe_nvidia_display(probe: &mut dyn Probe, id: DeviceId) -> Result<(), Probe
                         (surface, fwsec_rom.take()),
                     );
                     match kept {
-                        Ok(()) => line.push_str(", gsp-rm boots once its firmware is there"),
+                        Ok(()) => {
+                            line.push_str(", gsp-rm boots once its firmware is there");
+                            let screens_end = surface.map_or(0, |own| own.end());
+                            if let Err(ProbeError::Refused(reason)) = super::nvidia_render::take(
+                                probe,
+                                id,
+                                function,
+                                &node.regions,
+                                chip,
+                                screens_end,
+                            ) {
+                                let _ = write!(line, ", not for programs: {reason}");
+                            }
+                        }
                         Err(reason) => {
                             let _ = write!(line, ", gsp-rm cannot boot: {reason}");
                         }
@@ -473,6 +495,7 @@ fn boot_gsp(
         regs,
         length: target.length,
         falcon: gsp_falcon,
+        events: Vec::new(),
     };
     gsp_rm.await_message(nvidia_gsp_queue::event::INIT_DONE, delay)?;
     let sinks = nvidia_gsp_display::find_sinks(&mut |function, payload| {
@@ -627,6 +650,8 @@ struct GspRm {
     regs: eggos_drivers::io::Mmio,
     length: usize,
     falcon: nvidia_falcon::Falcon<eggos_drivers::io::Mmio>,
+    /// What it said of channels while others waited for an answer.
+    events: Vec<nvidia_gsp_queue::Message>,
 }
 
 // SAFETY: GSP-RM's queues and registers belong to this one owner; its lock serializes every use.
@@ -640,28 +665,54 @@ impl GspRm {
     ) -> Result<nvidia_gsp_queue::Message, &'static str> {
         let mut keep_waiting = polls();
         loop {
-            let message = self
-                .channel
-                .receive()
-                .map_err(nvidia_gsp_queue::QueueError::description)?;
-            let Some(message) = message else {
+            let Some(message) = self.receive()? else {
                 if !keep_waiting() {
                     return Err("GSP-RM did not answer in time");
                 }
                 core::hint::spin_loop();
                 continue;
             };
+            let is_starting = function == nvidia_gsp_queue::event::INIT_DONE;
             match message.function {
                 found if found == function => return Ok(message),
-                nvidia_gsp_queue::event::RUN_CPU_SEQUENCER => {
-                    let steps = nvidia_gsp_queue::sequencer_steps(&message.payload)
-                        .ok_or("GSP-RM sent an unknown sequencer operation")?;
-                    run_sequencer(&self.regs, self.length, &self.falcon, &steps, delay)?;
+                nvidia_gsp_queue::event::OS_ERROR_LOG if is_starting => {
+                    return Err("GSP-RM reported an error");
                 }
-                nvidia_gsp_queue::event::OS_ERROR_LOG => return Err("GSP-RM reported an error"),
-                _ => {}
+                _ => self.take_note(message, delay)?,
             }
         }
+    }
+
+    fn receive(&mut self) -> Result<Option<nvidia_gsp_queue::Message>, &'static str> {
+        self.channel
+            .receive()
+            .map_err(nvidia_gsp_queue::QueueError::description)
+    }
+
+    /// Does what GSP-RM asks for by itself, and keeps what it says of channels.
+    fn take_note(
+        &mut self,
+        message: nvidia_gsp_queue::Message,
+        delay: &mut dyn FnMut(u32),
+    ) -> Result<(), &'static str> {
+        if message.function == nvidia_gsp_queue::event::RUN_CPU_SEQUENCER {
+            let steps = nvidia_gsp_queue::sequencer_steps(&message.payload)
+                .ok_or("GSP-RM sent an unknown sequencer operation")?;
+            run_sequencer(&self.regs, self.length, &self.falcon, &steps, delay)?;
+        } else if stopped_channel(&message).is_some() {
+            self.events.push(message);
+        }
+        Ok(())
+    }
+
+    /// What it said of channels since the last time.
+    fn take_events(&mut self, delay: &mut dyn FnMut(u32)) -> Vec<nvidia_gsp_queue::Message> {
+        while let Ok(Some(message)) = self.receive() {
+            if self.take_note(message, delay).is_err() {
+                break;
+            }
+        }
+        core::mem::take(&mut self.events)
     }
 
     fn call(
@@ -778,6 +829,7 @@ pub fn start_gsp<P: eggos_hal::Platform>() -> bool {
         let mut delay = |microseconds: u32| {
             crate::thread::sleep::<P>(core::time::Duration::from_micros(microseconds.into()));
         };
+        let mut for_programs = String::new();
         let line = match boot_gsp(
             &target,
             (&gsp, &boot, &booter, loader.as_deref()),
@@ -785,13 +837,15 @@ pub fn start_gsp<P: eggos_hal::Platform>() -> bool {
             spin_microseconds::<P>,
         ) {
             Ok(sinks) => {
+                let rm = nvidia_scanout::Shared::new(spin_microseconds::<P>);
+                for_programs = super::nvidia_render::start::<P>(alloc::boxed::Box::new(rm));
                 alloc::format!("nvidia {} gsp-rm {version} started{sinks}\n", target.chip)
             }
             Err(reason) => {
                 alloc::format!("nvidia {} gsp-rm did not start: {reason}\n", target.chip)
             }
         };
-        SUMMARY.lock().push_str(&line);
+        SUMMARY.lock().push_str(&(line + &for_programs));
         if let Some(unload_booter) = unload_booter {
             *SHUTDOWN.lock() = Some(Shutdown {
                 registers: target.registers,
