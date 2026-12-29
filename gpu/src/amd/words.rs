@@ -2,6 +2,7 @@
 //! registers. A register is named by its place in one of three banks, and those of the drawing
 //! state moved with RDNA 4.
 
+pub(super) use crate::words::halves;
 use alloc::vec::Vec;
 use eggos_shader_compiler::amd::Generation;
 
@@ -36,10 +37,6 @@ pub(super) struct Words {
     pub generation: Generation,
     /// Whether the queue only computes.
     pub is_compute: bool,
-}
-
-pub(super) const fn halves(value: u64) -> [u32; 2] {
-    [value as u32, (value >> 32) as u32]
 }
 
 impl Words {

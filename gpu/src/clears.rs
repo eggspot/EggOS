@@ -2,7 +2,7 @@
 //! colour, a depth or a stencil of the program's.
 
 use crate::builtin::{push_constant, write};
-use crate::command::{LoadTarget, Rendering, Target};
+use crate::command::{Draw, LoadTarget, Rendering, Target};
 use crate::format::Format;
 use crate::image::{Compare, Float};
 use crate::pipeline::{
@@ -17,8 +17,8 @@ use eggos_shader_compiler::ir::{
 };
 
 /// What the pipelines for clears differ in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct ClearKey {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub(crate) struct ClearKey {
     colours: [Option<Format>; MOST_COLOURS],
     depth: Option<Format>,
     clears_depth: bool,
@@ -27,7 +27,7 @@ pub(super) struct ClearKey {
     has_layers: bool,
 }
 
-pub(super) struct Clear {
+pub(crate) struct Clear {
     pub key: ClearKey,
     /// The depth, then four words for each colour.
     pub constants: Vec<u32>,
@@ -43,7 +43,7 @@ fn cleared(target: Option<&Target>) -> Option<([u32; 4], &Target)> {
 }
 
 /// What has to be cleared at the start of a pass, if anything.
-pub(super) fn clear_of(rendering: &Rendering) -> Option<Clear> {
+pub(crate) fn clear_of(rendering: &Rendering) -> Option<Clear> {
     let mut colours = [None; MOST_COLOURS];
     let mut constants = alloc::vec![0; 1 + 4 * MOST_COLOURS];
     let mut samples = 1;
@@ -82,9 +82,19 @@ pub(super) fn clear_of(rendering: &Rendering) -> Option<Clear> {
     })
 }
 
+/// The draw that clears: a strip of four vertices for each layer.
+pub(crate) fn clear_draw(rendering: &Rendering) -> Draw {
+    Draw::Vertices {
+        vertices: 4,
+        instances: rendering.layers.max(1),
+        first_vertex: 0,
+        first_instance: 0,
+    }
+}
+
 impl ClearKey {
     /// A strip of four vertices in the corners of the view, an instance for each layer.
-    pub(super) fn vertex(&self) -> Shader {
+    pub(crate) fn vertex(&self) -> Shader {
         let mut shader = Shader::new(Stage::Vertex);
         shader.outputs.push(Varying::float(slot::POSITION, 0xF));
         if self.has_layers {
@@ -113,7 +123,7 @@ impl ClearKey {
         builder.finish()
     }
 
-    pub(super) fn fragment(&self) -> Option<Shader> {
+    pub(crate) fn fragment(&self) -> Option<Shader> {
         if self.colours == [None; MOST_COLOURS] {
             return None;
         }
@@ -131,7 +141,7 @@ impl ClearKey {
         Some(builder.finish())
     }
 
-    pub(super) fn state(&self) -> RenderState {
+    pub(crate) fn state(&self) -> RenderState {
         let stencil = StencilSide {
             on_pass: StencilChange::Replace,
             on_fail: StencilChange::Replace,

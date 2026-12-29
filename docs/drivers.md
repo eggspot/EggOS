@@ -201,6 +201,11 @@ it. Only devices with coherent DMA are driven: a probe refuses the others.
   processors the driver shares the registers, the interrupt and the engines' address table with the
   screens' driver, which leaves it 64 MB of addresses; on cards 96 MB of the GPU's own memory hold
   page tables and contexts. `/proc/driver/display` says whether a GPU works for programs.
+  In the program, `gpu/src/intel/` turns commands into one batch for each list. A table holds a word
+  for an image or a sampler: where its state is among those the driver keeps, once for each that
+  differs, until the memory under it is freed. Colours, depths and stencils lie in the GPU's own
+  tiles, not yet compressed. Compute shaders of ours copy and fill memory; the engine itself counts
+  indirect draws and works out queries.
 
 - **virtio-input** (D113). One event queue of up to 64 entries and 64 event buffers of 8 bytes
   (type, code, value, little-endian) in one 4 KiB region, every buffer always posted: `poll`

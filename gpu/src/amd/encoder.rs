@@ -4,36 +4,29 @@
 use super::AmdDriver;
 use super::entries::{buffer_end, compare_code};
 use super::formats::depth_format;
-use super::heap::Piece;
 use super::pipelines::{
     ComputeNative, FRAGMENT_USER_DATA, Loaded, RenderNative, compute, vertex_user_data,
 };
 use super::queries;
-use super::scratch::HeldScratch;
 use super::surfaces::{write_start, write_targets};
 use super::words::{Drawing, Words, halves};
+use crate::bound::{Bound, MOST_VIEWPORTS, native_of, overlap};
+use crate::clears::{clear_draw, clear_of};
 use crate::command::{
-    Barrier, BindPoint, Bytes, Caches, Command, Draw, DrawCount, DynamicState, IndexKind,
-    Predicate, Range, Rectangle, Rendering, Stages, Viewport,
+    Barrier, Bytes, Caches, Command, Draw, DrawCount, IndexKind, Predicate, Rectangle, Rendering,
+    Stages, Viewport,
 };
 use crate::driver::GpuError;
-use crate::image::{Compare, Float};
-use crate::pipeline::{
-    Cull, DepthBias, DepthStencil, Dynamic, Fill, MOST_PUSH_CONSTANTS, StencilChange, StencilSide,
-    TABLES,
-};
+use crate::near::{ListMemory, Piece};
+use crate::pipeline::{Cull, DepthStencil, Dynamic, Fill, StencilChange, StencilSide};
+use crate::spill::HeldSpill;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use eggos_gpu_abi::Commands;
 use eggos_shader_compiler::amd::{Generation, UserData};
 use eggos_shader_compiler::geometry::Assembly;
 
-/// The tables of ours come after the program's.
-const ALL_TABLES: usize = 16;
-const DATA_BYTES: u64 = 64 << 10;
-const DATA_ALIGNMENT: u64 = 64;
-const MOST_VIEWPORTS: usize = 16;
-const _: () = assert!(TABLES < ALL_TABLES);
+const LIST_ALIGNMENT: u64 = 64;
 
 mod packet {
     pub(super) const SET_BASE: u32 = 0x11;
@@ -76,48 +69,7 @@ pub(super) mod event {
 pub(super) struct List {
     pub calls: Vec<Commands>,
     _pieces: Vec<Piece>,
-    _scratch: Option<HeldScratch>,
-}
-
-/// What is bound for a kind of pipelines.
-#[derive(Debug, Clone)]
-struct Point {
-    tables: [u64; ALL_TABLES],
-    constants: [u8; MOST_PUSH_CONSTANTS],
-    /// Where the constants are in memory, once a shader has wanted them there.
-    constants_at: Option<u64>,
-    is_changed: bool,
-}
-
-impl Point {
-    const NEW: Self = Self {
-        tables: [0; ALL_TABLES],
-        constants: [0; MOST_PUSH_CONSTANTS],
-        constants_at: None,
-        is_changed: true,
-    };
-}
-
-/// All of the drawing state that commands or pipelines say.
-#[derive(Debug, Clone, Copy)]
-struct State {
-    line_width: f32,
-    bias: Option<DepthBias>,
-    blend_constant: [f32; 4],
-    depth_stencil: DepthStencil,
-    cull: Cull,
-    front_is_clockwise: bool,
-    topology: Assembly,
-    discards_all: bool,
-    has_restart: bool,
-    fill: Fill,
-    written: u32,
-    sample_mask: u32,
-}
-
-struct Indices {
-    range: Range,
-    kind: IndexKind,
+    _scratch: Option<HeldSpill>,
 }
 
 /// The registers of a vertex shader that change with each draw.
@@ -131,30 +83,18 @@ struct DrawPlaces {
 pub(super) struct Encoder<'a> {
     driver: &'a AmdDriver,
     pub(super) words: Words,
-    pieces: Vec<Piece>,
-    /// How much of the last piece is taken.
-    taken: u64,
-    points: [Point; 2],
+    memory: ListMemory,
+    bound: Bound,
     render: Option<Arc<RenderNative>>,
     compute: Option<Arc<ComputeNative>>,
-    state: State,
-    is_state_changed: bool,
     is_pipeline_changed: bool,
-    vertices: Vec<(Range, Option<u32>)>,
-    are_vertices_changed: bool,
-    indices: Option<Indices>,
-    viewports: Vec<Viewport>,
-    scissors: Vec<Rectangle>,
-    is_view_changed: bool,
-    rendering: Option<Rendering>,
-    view_index: u32,
     /// A word that the engine writes when what came before is done, and its last value.
     fence: Option<(u64, u32)>,
     /// A word that says whether to run, for queues that only compute.
     runs: Option<u64>,
     has_predicate: bool,
     counts_samples: u32,
-    scratch: Option<HeldScratch>,
+    scratch: Option<HeldSpill>,
     places: DrawPlaces,
 }
 
@@ -162,47 +102,16 @@ fn rounded_down(value: f32) -> u32 {
     value.max(0.0) as u32
 }
 
-/// A piece of ours in [`Command::SetRenderPipeline`]: the driver's part of a pipeline.
-fn native_of<T: 'static>(native: &crate::driver::Native) -> Result<&Arc<T>, GpuError> {
-    native
-        .downcast_ref::<Arc<T>>()
-        .ok_or(GpuError::Invalid("a pipeline of another driver"))
-}
-
 impl<'a> Encoder<'a> {
     pub(super) fn new(driver: &'a AmdDriver, is_compute: bool) -> Self {
         Self {
             driver,
             words: Words::new(driver.generation, is_compute),
-            pieces: Vec::new(),
-            taken: 0,
-            points: [Point::NEW; 2],
+            memory: ListMemory::new(&driver.lists),
+            bound: Bound::new(),
             render: None,
             compute: None,
-            state: State {
-                line_width: 1.0,
-                bias: None,
-                blend_constant: [0.0; 4],
-                depth_stencil: DepthStencil::default(),
-                cull: Cull::None,
-                front_is_clockwise: false,
-                topology: Assembly::Triangles,
-                discards_all: false,
-                has_restart: false,
-                fill: Fill::Solid,
-                written: u32::MAX,
-                sample_mask: u32::MAX,
-            },
-            is_state_changed: true,
             is_pipeline_changed: true,
-            vertices: Vec::new(),
-            are_vertices_changed: true,
-            indices: None,
-            viewports: Vec::new(),
-            scissors: Vec::new(),
-            is_view_changed: true,
-            rendering: None,
-            view_index: 0,
             fence: None,
             runs: None,
             has_predicate: false,
@@ -214,36 +123,6 @@ impl<'a> Encoder<'a> {
 
     fn generation(&self) -> Generation {
         self.words.generation
-    }
-
-    /// Memory for data that goes with the list.
-    pub(super) fn room(&mut self, bytes: u64) -> Result<(usize, u64, u64), GpuError> {
-        let start = self.taken.next_multiple_of(DATA_ALIGNMENT);
-        let fits = self
-            .pieces
-            .last()
-            .is_some_and(|piece| start + bytes <= piece.bytes);
-        let start = if fits { start } else { 0 };
-        if !fits {
-            let piece = self.driver.lists.piece(bytes.max(DATA_BYTES), 4096)?;
-            self.pieces.push(piece);
-        }
-        self.taken = start + bytes;
-        let number = self.pieces.len() - 1;
-        Ok((number, start, self.pieces[number].address + start))
-    }
-
-    /// Puts bytes in memory for shaders; where they are.
-    pub(super) fn data(&mut self, bytes: &[u8]) -> Result<u64, GpuError> {
-        let (piece, start, address) = self.room(bytes.len() as u64)?;
-        self.pieces[piece].write(start, bytes);
-        Ok(address)
-    }
-
-    fn data_words(&mut self, words: &[u32]) -> Result<u64, GpuError> {
-        let (piece, start, address) = self.room(words.len() as u64 * 4)?;
-        self.pieces[piece].write_words(start, words);
-        Ok(address)
     }
 
     /// The scratch memory that the pipelines of a list need at most, for all waves.
@@ -332,22 +211,23 @@ impl<'a> Encoder<'a> {
         let words = core::mem::take(&mut self.words.list);
         const MOST_WORDS: usize = (1 << 20) - 16;
         let mut calls = Vec::new();
+        let mut pieces = self.memory.into_pieces();
         for own in split_packets(&words, MOST_WORDS) {
             let piece = self
                 .driver
                 .lists
-                .piece(own.len() as u64 * 4, DATA_ALIGNMENT)?;
+                .piece(own.len() as u64 * 4, LIST_ALIGNMENT)?;
             piece.write_words(0, own);
             calls.push(Commands {
                 address: piece.address,
                 bytes: own.len() as u32 * 4,
                 flags: 0,
             });
-            self.pieces.push(piece);
+            pieces.push(piece);
         }
         Ok(List {
             calls,
-            _pieces: self.pieces,
+            _pieces: pieces,
             _scratch: self.scratch,
         })
     }
@@ -355,7 +235,7 @@ impl<'a> Encoder<'a> {
     fn command(&mut self, command: &Command) -> Result<(), GpuError> {
         match command {
             Command::BeginRendering(rendering) => self.begin(rendering)?,
-            Command::EndRendering => self.rendering = None,
+            Command::EndRendering => self.bound.rendering = None,
             Command::SetRenderPipeline(pipeline) => {
                 if let Some(native) = &pipeline.native {
                     let own = Arc::clone(native_of::<RenderNative>(native)?);
@@ -366,53 +246,10 @@ impl<'a> Encoder<'a> {
                 let own = native_of::<ComputeNative>(&pipeline.native)?;
                 self.words.list.extend_from_slice(&own.words);
                 self.compute = Some(Arc::clone(own));
-                self.points[1].is_changed = true;
+                self.bound.points[1].is_changed = true;
             }
-            Command::SetTable {
-                point,
-                table,
-                address,
-            } => {
-                if *address != 0 && !self.driver.near.holds(*address) {
-                    return Err(GpuError::Invalid("a table outside the memory for tables"));
-                }
-                let point = self.point(*point);
-                if let Some(own) = point.tables.get_mut(usize::from(*table)) {
-                    point.is_changed |= *own != *address;
-                    *own = *address;
-                }
-            }
-            Command::SetHeaps { .. } => {}
-            Command::PushConstants {
-                point,
-                offset,
-                bytes,
-            } => {
-                let point = self.point(*point);
-                let start = usize::from(*offset);
-                if let Some(own) = point.constants.get_mut(start..start + bytes.len()) {
-                    own.copy_from_slice(bytes);
-                }
-                point.constants_at = None;
-                point.is_changed = true;
-            }
-            Command::SetVertexBuffer {
-                slot,
-                range,
-                stride,
-            } => {
-                let slot = usize::from(*slot);
-                if slot >= self.vertices.len() {
-                    self.vertices.resize(slot + 1, (Range::default(), None));
-                }
-                self.vertices[slot] = (*range, *stride);
-                self.are_vertices_changed = true;
-            }
-            Command::SetIndexBuffer { range, kind } => {
-                self.indices = Some(Indices {
-                    range: *range,
-                    kind: *kind,
-                });
+            Command::SetIndexBuffer { kind, .. } => {
+                self.bound.take(command)?;
                 let code = match kind {
                     IndexKind::Sixteen => 0,
                     IndexKind::ThirtyTwo => 1,
@@ -423,15 +260,18 @@ impl<'a> Encoder<'a> {
                     _ => self.words.packet(packet::INDEX_KIND, &[code]),
                 }
             }
-            Command::SetViewports { first, viewports } => {
-                place_all(&mut self.viewports, *first, viewports);
-                self.is_view_changed = true;
+            Command::SetTable { address, .. } => {
+                if *address != 0 && !self.driver.near.holds(*address) {
+                    return Err(GpuError::Invalid("a table outside the memory for tables"));
+                }
+                self.bound.take(command)?;
             }
-            Command::SetScissors { first, scissors } => {
-                place_all(&mut self.scissors, *first, scissors);
-                self.is_view_changed = true;
-            }
-            Command::SetDynamic(state) => self.set_dynamic(*state),
+            Command::SetHeaps { .. }
+            | Command::PushConstants { .. }
+            | Command::SetVertexBuffer { .. }
+            | Command::SetViewports { .. }
+            | Command::SetScissors { .. }
+            | Command::SetDynamic(_) => self.bound.take(command)?,
             Command::Draw(draw) => self.draw(*draw)?,
             Command::Dispatch { groups } => self.dispatch(*groups)?,
             Command::DispatchIndirect { arguments } => self.dispatch_from(*arguments)?,
@@ -465,13 +305,6 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    fn point(&mut self, point: BindPoint) -> &mut Point {
-        &mut self.points[match point {
-            BindPoint::Drawing => 0,
-            BindPoint::Compute | BindPoint::Rays => 1,
-        }]
-    }
-
     /// Whether an address, or none, can be reached by half of it.
     fn low_half(address: u64) -> u32 {
         address as u32
@@ -488,11 +321,11 @@ impl<'a> Encoder<'a> {
     ) -> Result<Vec<u32>, GpuError> {
         let data = &shader.compiled.user_data;
         let wants_constants = data.contains(&UserData::PushConstants);
-        if wants_constants && self.points[point].constants_at.is_none() {
-            let constants = self.points[point].constants;
-            self.points[point].constants_at = Some(self.data(&constants)?);
+        if wants_constants && self.bound.points[point].constants_at.is_none() {
+            let constants = self.bound.points[point].constants;
+            self.bound.points[point].constants_at = Some(self.memory.put(&constants)?);
         }
-        let own = &self.points[point];
+        let own = &self.bound.points[point];
         let scratch = self.scratch.as_ref();
         let scratch = scratch.map_or([0; 2], |held| halves(held.address()));
         let word = |data: &UserData| match *data {
@@ -501,16 +334,10 @@ impl<'a> Encoder<'a> {
                 Self::low_half(table.copied().unwrap_or(0))
             }
             UserData::PushConstants => Self::low_half(own.constants_at.unwrap_or(0)),
-            UserData::PushConstant(place) => {
-                let start = place as usize * 4;
-                let bytes = own.constants.get(start..start + 4);
-                bytes.map_or(0, |four| {
-                    u32::from_le_bytes([four[0], four[1], four[2], four[3]])
-                })
-            }
+            UserData::PushConstant(place) => own.constant(place),
             UserData::Attributes => Self::low_half(attributes),
             UserData::BaseVertex | UserData::BaseInstance | UserData::DrawIndex => 0,
-            UserData::ViewIndex => self.view_index,
+            UserData::ViewIndex => self.bound.view_index,
             UserData::WorkgroupCount(axis) => groups[usize::from(axis.min(2))],
             UserData::ScratchLow => scratch[0],
             UserData::ScratchHigh => scratch[1],
@@ -520,201 +347,41 @@ impl<'a> Encoder<'a> {
     }
 
     fn set_render(&mut self, own: Arc<RenderNative>) {
-        let state = &own.state;
-        let has = |part: Dynamic| state.dynamic.has(part);
-        let current = &mut self.state;
-        if !has(Dynamic::LINE_WIDTH) {
-            current.line_width = state.raster.line_width.get();
-        }
-        if !has(Dynamic::DEPTH_BIAS) {
-            current.bias = state.raster.bias;
-        }
-        if !has(Dynamic::BLEND_CONSTANT) {
-            current.blend_constant = state.blend_constant.map(Float::get);
-        }
-        let given = state.depth_stencil;
-        let kept = current.depth_stencil;
-        let mut next = given;
-        if has(Dynamic::DEPTH_TEST) {
-            next.depth_compare = kept.depth_compare;
-            next.writes_depth = kept.writes_depth;
-        }
-        if has(Dynamic::DEPTH_BOUNDS) {
-            next.depth_bounds = kept.depth_bounds;
-        }
-        if has(Dynamic::STENCIL_TEST) {
-            next.stencil = kept.stencil;
-        }
-        if let (Some(sides), Some(before)) = (&mut next.stencil, kept.stencil) {
-            for (side, before) in sides.iter_mut().zip(before) {
-                if has(Dynamic::STENCIL_READ_MASK) {
-                    side.read_mask = before.read_mask;
-                }
-                if has(Dynamic::STENCIL_WRITE_MASK) {
-                    side.write_mask = before.write_mask;
-                }
-                if has(Dynamic::STENCIL_REFERENCE) {
-                    side.reference = before.reference;
-                }
-            }
-        }
-        if next.stencil.is_none() {
-            next.stencil = kept.stencil.map(|sides| {
-                sides.map(|side| StencilSide {
-                    compare: Compare::Always,
-                    on_fail: StencilChange::Keep,
-                    on_depth_fail: StencilChange::Keep,
-                    on_pass: StencilChange::Keep,
-                    ..side
-                })
-            });
-        }
-        current.depth_stencil = next;
-        if !has(Dynamic::CULL) {
-            current.cull = state.raster.cull;
-        }
-        if !has(Dynamic::FRONT) {
-            current.front_is_clockwise = state.raster.front_is_clockwise;
-        }
-        if !has(Dynamic::TOPOLOGY) {
-            current.topology = state.assembly;
-        }
-        if !has(Dynamic::DISCARDS_ALL) {
-            current.discards_all = state.raster.discards_all;
-        }
-        if !has(Dynamic::RESTART) {
-            current.has_restart = state.has_restart;
-        }
-        if !has(Dynamic::FILL) {
-            current.fill = state.raster.fill;
-        }
-        if !has(Dynamic::WRITTEN_CHANNELS) {
-            current.written = own.written;
-        }
-        if !has(Dynamic::SAMPLE_MASK) {
-            current.sample_mask = state.multisampling.mask;
-        }
+        self.bound.take_pipeline(&own.state, own.written);
         self.render = Some(own);
         self.is_pipeline_changed = true;
-        self.is_state_changed = true;
-        self.is_view_changed = true;
-        self.are_vertices_changed = true;
-        self.points[0].is_changed = true;
-    }
-
-    fn set_dynamic(&mut self, state: DynamicState) {
-        let own = &mut self.state;
-        let mut sides = own.depth_stencil.stencil.unwrap_or_default();
-        let mut is_stencil = true;
-        match state {
-            DynamicState::StencilReadMask([front, back]) => {
-                (sides[0].read_mask, sides[1].read_mask) = (front, back);
-            }
-            DynamicState::StencilWriteMask([front, back]) => {
-                (sides[0].write_mask, sides[1].write_mask) = (front, back);
-            }
-            DynamicState::StencilReference([front, back]) => {
-                (sides[0].reference, sides[1].reference) = (front, back);
-            }
-            _ => is_stencil = false,
-        }
-        if is_stencil {
-            own.depth_stencil.stencil = Some(sides);
-        }
-        match state {
-            DynamicState::LineWidth(width) => own.line_width = width,
-            DynamicState::DepthBias(bias) => own.bias = bias,
-            DynamicState::BlendConstant(constant) => own.blend_constant = constant,
-            DynamicState::DepthBounds(bounds) => {
-                own.depth_stencil.depth_bounds = bounds.map(|ends| ends.map(Float::of));
-            }
-            DynamicState::Cull(cull) => own.cull = cull,
-            DynamicState::FrontIsClockwise(is_clockwise) => own.front_is_clockwise = is_clockwise,
-            DynamicState::Topology(topology) => own.topology = topology,
-            DynamicState::DepthStencil(all) => own.depth_stencil = all,
-            DynamicState::DiscardsAll(discards) => own.discards_all = discards,
-            DynamicState::HasRestart(has_restart) => own.has_restart = has_restart,
-            DynamicState::Fill(fill) => own.fill = fill,
-            DynamicState::WrittenChannels(written) => own.written = written,
-            DynamicState::SampleMask(mask) => own.sample_mask = mask,
-            DynamicState::StencilReadMask(_)
-            | DynamicState::StencilWriteMask(_)
-            | DynamicState::StencilReference(_) => {}
-        }
-        self.is_state_changed = true;
-        self.is_view_changed = true;
     }
 
     fn begin(&mut self, rendering: &Rendering) -> Result<(), GpuError> {
-        self.view_index = rendering.view_mask.trailing_zeros() % u32::BITS;
         write_targets(&mut self.words, rendering);
-        self.rendering = Some(rendering.clone());
-        self.is_state_changed = true;
-        self.is_view_changed = true;
-        self.points[0].is_changed = true;
+        self.bound.begin(rendering);
         self.clear(rendering)
     }
 
     /// Draws the first colours, depths and stencils.
     fn clear(&mut self, rendering: &Rendering) -> Result<(), GpuError> {
-        let Some(clear) = super::clears::clear_of(rendering) else {
+        let Some(clear) = clear_of(rendering) else {
             return Ok(());
         };
         let native = self.driver.clear_pipeline(&clear.key)?;
-        let before = (
-            self.render.take(),
-            self.state,
-            self.points[0].clone(),
-            core::mem::take(&mut self.viewports),
-            core::mem::take(&mut self.scissors),
-            self.has_predicate,
-        );
-        self.has_predicate = false;
-        self.set_render(native);
-        let point = &mut self.points[0];
-        for (to, word) in point.constants.chunks_exact_mut(4).zip(&clear.constants) {
-            to.copy_from_slice(&word.to_le_bytes());
-        }
-        point.constants_at = None;
-        if let Some(sides) = &mut self.state.depth_stencil.stencil {
-            for side in sides {
-                side.reference = clear.stencil;
-            }
-        }
-        let area = rendering.area;
-        self.viewports = alloc::vec![Viewport {
-            x: area.x as f32,
-            y: area.y as f32,
-            width: area.width as f32,
-            height: area.height as f32,
-            near: 0.0,
-            far: 1.0,
-        }];
-        self.scissors = alloc::vec![area];
-        self.draw(Draw::Vertices {
-            vertices: 4,
-            instances: rendering.layers.max(1),
-            first_vertex: 0,
-            first_instance: 0,
-        })?;
-        let (render, state, point, viewports, scissors, has_predicate) = before;
-        self.state = state;
-        self.points[0] = point;
-        self.points[0].is_changed = true;
-        self.viewports = viewports;
-        self.scissors = scissors;
+        let render = self.render.take();
+        let has_predicate = core::mem::take(&mut self.has_predicate);
+        let before = self
+            .bound
+            .start_clear(&native.state, &clear, rendering.area);
+        self.render = Some(native);
+        self.is_pipeline_changed = true;
+        self.draw(clear_draw(rendering))?;
+        self.bound.end_clear(before);
         self.has_predicate = has_predicate;
         self.render = render;
         self.is_pipeline_changed = true;
-        self.is_state_changed = true;
-        self.is_view_changed = true;
-        self.are_vertices_changed = true;
         Ok(())
     }
 
     fn write_view(&mut self, native: &RenderNative) {
         const LARGEST: f32 = 32767.0;
-        let area = self.rendering.as_ref().map_or(
+        let area = self.bound.rendering.as_ref().map_or(
             Rectangle {
                 x: 0,
                 y: 0,
@@ -734,12 +401,12 @@ impl<'a> Encoder<'a> {
             far: 1.0,
         };
         let count = match native.vertex_facts.has_viewport {
-            true => self.viewports.len().clamp(1, MOST_VIEWPORTS),
+            true => self.bound.viewports.len().clamp(1, MOST_VIEWPORTS),
             false => 1,
         };
         let mut guard = [LARGEST; 2];
         for number in 0..count {
-            let own = self.viewports.get(number).copied().unwrap_or(none);
+            let own = self.bound.viewports.get(number).copied().unwrap_or(none);
             let scale = [own.width / 2.0, own.height / 2.0];
             let centre = [own.x + scale[0], own.y + scale[1]];
             let (deep, start) = match raster.has_negative_depth {
@@ -764,7 +431,7 @@ impl<'a> Encoder<'a> {
                     .drawing(Drawing::same(0x10F + 6 * number), &transform);
                 self.words.drawing(Drawing::same(0xB4 + 2 * number), &ends);
             }
-            let scissor = self.scissors.get(usize::from(number)).copied();
+            let scissor = self.bound.scissors.get(usize::from(number)).copied();
             let corners = overlap(area, scissor.unwrap_or(area));
             let words = match (corners, is_twelve) {
                 (Some([left, top, right, bottom]), true) => {
@@ -779,16 +446,16 @@ impl<'a> Encoder<'a> {
             self.words.drawing(Drawing::same(0x94 + 2 * number), &words);
         }
         let is_area = !matches!(
-            self.state.topology,
+            self.bound.state.topology,
             Assembly::Points | Assembly::Lines | Assembly::LineStrip | Assembly::LineLoop
-        ) && self.state.fill == Fill::Solid;
+        ) && self.bound.state.fill == Fill::Solid;
         let discard = guard.map(|room| if is_area { 1.0 } else { room });
         let words = [guard[1], discard[1], guard[0], discard[0]].map(f32::to_bits);
         self.words.drawing(Drawing(0x2FA, 0x10B), &words);
     }
 
     fn write_state(&mut self, native: &RenderNative) {
-        let own = self.state;
+        let own = self.bound.state;
         let given = &native.state;
         let raster = &given.raster;
         let generation = self.generation();
@@ -1082,6 +749,7 @@ impl<'a> Encoder<'a> {
         let mut words = Vec::with_capacity(native.attributes.len() * 4);
         for own in &native.attributes {
             let (range, stride) = self
+                .bound
                 .vertices
                 .get(usize::from(own.buffer))
                 .copied()
@@ -1105,7 +773,7 @@ impl<'a> Encoder<'a> {
         if words.is_empty() {
             return Ok(0);
         }
-        self.data_words(&words)
+        self.memory.put_words(&words)
     }
 
     /// Writes all that has changed since the last draw.
@@ -1116,14 +784,14 @@ impl<'a> Encoder<'a> {
         if core::mem::take(&mut self.is_pipeline_changed) {
             self.words.list.extend_from_slice(&native.words);
         }
-        if core::mem::take(&mut self.is_state_changed) {
+        if core::mem::take(&mut self.bound.is_state_changed) {
             self.write_state(&native);
         }
-        if core::mem::take(&mut self.is_view_changed) {
+        if core::mem::take(&mut self.bound.is_view_changed) {
             self.write_view(&native);
         }
-        let are_vertices_changed = core::mem::take(&mut self.are_vertices_changed);
-        if core::mem::take(&mut self.points[0].is_changed) || are_vertices_changed {
+        let are_vertices_changed = core::mem::take(&mut self.bound.are_vertices_changed);
+        if core::mem::take(&mut self.bound.points[0].is_changed) || are_vertices_changed {
             let attributes = self.attribute_table(&native)?;
             let first = vertex_user_data(self.generation());
             let passed = native.passed_count();
@@ -1197,7 +865,7 @@ impl<'a> Encoder<'a> {
                 base_vertex,
                 first_instance,
             } => {
-                let Some(own) = &self.indices else {
+                let Some(own) = &self.bound.indices else {
                     return Ok(());
                 };
                 if indices == 0 || instances == 0 {
@@ -1228,7 +896,7 @@ impl<'a> Encoder<'a> {
             }
         }
         if self.places.draw_index.is_some() || matches!(draw, Draw::Indirect { .. }) {
-            self.points[0].is_changed = true;
+            self.bound.points[0].is_changed = true;
         }
         Ok(())
     }
@@ -1239,7 +907,9 @@ impl<'a> Encoder<'a> {
         self.words.packet(packet::SET_BASE, &[DRAWS, low, high]);
         let (operation, source, own_bytes) = match has_indices {
             true => {
-                let Some(own) = &self.indices else { return };
+                let Some(own) = &self.bound.indices else {
+                    return;
+                };
                 let [low, high] = halves(own.range.address);
                 let all = own.range.bytes / u64::from(own.kind.bytes());
                 let all = all.min(u32::MAX.into()) as u32;
@@ -1298,7 +968,7 @@ impl<'a> Encoder<'a> {
         let wants_counts = data
             .iter()
             .any(|data| matches!(data, UserData::WorkgroupCount(_)));
-        if core::mem::take(&mut self.points[1].is_changed) || wants_counts {
+        if core::mem::take(&mut self.bound.points[1].is_changed) || wants_counts {
             let given = groups.unwrap_or([0; 3]);
             let words = self.user_words(&native.shader, 1, 0, 0, given)?;
             if !words.is_empty() {
@@ -1369,7 +1039,7 @@ impl<'a> Encoder<'a> {
             self.words
                 .packet_with(packet::DISPATCH_FROM_MEMORY, flags, &[0, start]);
         }
-        self.points[1].is_changed = true;
+        self.bound.points[1].is_changed = true;
         Ok(())
     }
 
@@ -1435,7 +1105,7 @@ impl<'a> Encoder<'a> {
             self.write_words(to, &words);
             return Ok(());
         }
-        let from = self.data(bytes)?;
+        let from = self.memory.put(bytes)?;
         self.copy(from, to, bytes.len() as u64);
         Ok(())
     }
@@ -1532,7 +1202,7 @@ impl<'a> Encoder<'a> {
             let (address, value) = match self.fence {
                 Some((address, value)) => (address, value + 1),
                 None => {
-                    let address = self.data_words(&[0])?;
+                    let address = self.memory.put_words(&[0])?;
                     self.write_words(address, &[0]);
                     (address, 1)
                 }
@@ -1602,7 +1272,7 @@ impl<'a> Encoder<'a> {
                 .packet(packet::PREDICATE, &[NUMBER_OF_64_BITS | runs, low, high]);
             return Ok(());
         }
-        let runs = self.data_words(&[0])?;
+        let runs = self.memory.put_words(&[0])?;
         self.write_words(runs, &[runs_at_zero.into()]);
         const WORDS_OF_A_WRITE: u32 = 5;
         for half in [address, address + 4] {
@@ -1621,21 +1291,16 @@ impl<'a> Encoder<'a> {
         native: &Arc<ComputeNative>,
         constants: &[u32],
     ) -> Result<(), GpuError> {
-        let before = (self.compute.take(), self.points[1].clone());
+        let before = (self.compute.take(), self.bound.points[1].clone());
         let predicate = (self.has_predicate, self.runs.take());
         self.has_predicate = false;
         self.words.list.extend_from_slice(&native.words);
         self.compute = Some(Arc::clone(native));
-        let point = &mut self.points[1];
-        for (to, word) in point.constants.chunks_exact_mut(4).zip(constants) {
-            to.copy_from_slice(&word.to_le_bytes());
-        }
-        point.constants_at = None;
-        point.is_changed = true;
+        self.bound.points[1].set_constants(constants);
         self.dispatch([1; 3])?;
         (self.has_predicate, self.runs) = predicate;
-        (self.compute, self.points[1]) = before;
-        self.points[1].is_changed = true;
+        (self.compute, self.bound.points[1]) = before;
+        self.bound.points[1].is_changed = true;
         if let Some(own) = &self.compute {
             self.words.list.extend_from_slice(&own.words);
         }
@@ -1645,25 +1310,6 @@ impl<'a> Encoder<'a> {
     pub(super) fn driver(&self) -> &'a AmdDriver {
         self.driver
     }
-}
-
-fn place_all<T: Copy + Default>(all: &mut Vec<T>, first: u32, own: &[T]) {
-    let end = first as usize + own.len();
-    if all.len() < end {
-        all.resize(end, T::default());
-    }
-    all[first as usize..end].copy_from_slice(own);
-}
-
-/// The corners of what two rectangles share: left, top, right and bottom.
-fn overlap(a: Rectangle, b: Rectangle) -> Option<[u32; 4]> {
-    const LARGEST: i64 = 16384;
-    let end = |start: i32, size: u32| (i64::from(start) + i64::from(size)).clamp(0, LARGEST);
-    let left = a.x.max(b.x).max(0) as u32;
-    let top = a.y.max(b.y).max(0) as u32;
-    let right = end(a.x, a.width).min(end(b.x, b.width)) as u32;
-    let bottom = end(a.y, a.height).min(end(b.y, b.height)) as u32;
-    (left < right && top < bottom).then_some([left, top, right, bottom])
 }
 
 /// Cuts a list between packets into parts of at most so many words.
@@ -1690,19 +1336,6 @@ fn split_packets(words: &[u32], most: usize) -> Vec<&[u32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rectangles_overlap_in_what_both_have() {
-        let own = |x, y, width, height| Rectangle {
-            x,
-            y,
-            width,
-            height,
-        };
-        let shared = overlap(own(-10, 5, 30, 20), own(10, 0, 100, 10));
-        assert_eq!(shared, Some([10, 5, 20, 10]));
-        assert_eq!(overlap(own(0, 0, 10, 10), own(10, 0, 5, 5)), None);
-    }
 
     #[test]
     fn long_lists_are_cut_between_packets() {

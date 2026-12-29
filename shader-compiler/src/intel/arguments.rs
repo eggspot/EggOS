@@ -93,6 +93,8 @@ pub(super) struct Stated {
     pub stage: Stage,
     pub shape: Shape,
     pub user_words: u32,
+    /// Whether the driver may only know some of its words when the shader starts.
+    pub has_late_words: bool,
     /// How many vertex attributes, or inputs of a fragment, there are.
     pub inputs: u16,
 }
@@ -205,12 +207,14 @@ impl Laying<'_> {
     }
 
     fn compute(&mut self, stated: Stated) {
+        const INLINE_BYTES: u32 = 32;
         self.next = 1;
         let generation = self.shape.generation;
         let size = u32::from(generation.register_bytes());
         if generation >= Generation::Gfx12Half {
             self.layout.first_words = 1;
-            self.layout.is_in_memory = stated.user_words * 4 > size;
+            self.layout.is_in_memory =
+                stated.has_late_words || stated.user_words * 4 > INLINE_BYTES;
             if !self.layout.is_in_memory {
                 self.words(stated.user_words);
             }

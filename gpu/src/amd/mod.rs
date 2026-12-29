@@ -3,51 +3,49 @@
 //! engines. Images are copied by shaders of ours, so that nothing here has to know the order in
 //! which the GPU puts texels in a block: only how large the blocks are.
 
-mod clears;
 mod code;
 mod encoder;
 mod entries;
 mod formats;
-mod heap;
 mod layout;
 mod pipelines;
 mod queries;
-mod scratch;
 mod surfaces;
 #[cfg(test)]
 mod tests;
 mod words;
 
+use crate::cache::NoCache;
+use crate::clears::ClearKey;
 use crate::command::{Command, QueryKind};
 use crate::driver::{
     BufferEntry, CodeCache, DeviceKind, Driver, Facts, Features, FormatUse, GpuError, Limits,
-    Memory, MemoryPlace, Moment, Native, Queue, RenderParts, Timeline,
+    Memory, MemoryPlace, Native, RenderParts,
 };
 use crate::format::{Coding, Format};
 use crate::image::{
     BorderColour, BufferView, ImageDescription, ImageLayout, ImageView, LINEAR_MODIFIER, Sampler,
     Tiling,
 };
-use crate::kernel::Kernel;
-use crate::system::{File, Lock, System};
+use crate::kernel::{Kernel, kernel_calls};
+use crate::near::{Heap, Near, Piece};
+use crate::spill::SpillMemory;
+use crate::system::{Lock, System};
+use crate::words::put;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use clears::ClearKey;
 use eggos_gpu_abi::{access, amd as facts, driver, queue_kind};
 use eggos_shader_compiler::amd::Generation;
 use eggos_shader_compiler::ir::Shader;
 use encoder::{Encoder, List};
 use entries::{IMAGE_WORDS, SAMPLER_WORDS};
-use heap::{Heap, Near, Piece};
 use pipelines::{ComputeNative, RenderNative};
-use scratch::ScratchMemory;
 
 const CODE_CHUNK_BYTES: u64 = 2 << 20;
 const LIST_CHUNK_BYTES: u64 = 1 << 20;
-const PAGE: u64 = 4096;
 const LARGE_PAGE: u64 = 2 << 20;
 /// The colours for beyond an image's sides that programs choose, four words each.
 const MOST_BORDERS: usize = 4096;
@@ -65,7 +63,7 @@ pub struct AmdDriver {
     near: Arc<Near>,
     code: Arc<Heap>,
     lists: Arc<Heap>,
-    scratch: Arc<ScratchMemory>,
+    scratch: Arc<SpillMemory>,
     /// The waves that may use scratch memory at once: all, and in a shader engine.
     scratch_waves: [u32; 2],
     /// Which render backends there are, a bit each.
@@ -92,19 +90,6 @@ struct Ring {
 struct Borders {
     memory: Memory,
     known: Lock<Vec<[u32; 4]>>,
-}
-
-/// Compiles every time: for the few shaders that are the driver's own.
-struct NoCache;
-
-impl CodeCache for NoCache {
-    fn find(
-        &self,
-        _key: &[u8; 32],
-        make: &mut dyn FnMut() -> Result<Vec<u8>, GpuError>,
-    ) -> Result<Vec<u8>, GpuError> {
-        make()
-    }
 }
 
 fn generation_of(version: u32) -> Option<Generation> {
@@ -247,7 +232,7 @@ impl AmdDriver {
             facts: own,
             code: Heap::new(Arc::clone(&near), code_place, CODE_CHUNK_BYTES),
             lists,
-            scratch: ScratchMemory::new(Arc::clone(&kernel)),
+            scratch: SpillMemory::new(Arc::clone(&kernel)),
             scratch_waves: [all_waves, waves_in_engine],
             backends: fact(facts::RENDER_BACKEND_MASK),
             tile_steering: fact(facts::TILE_STEERING),
@@ -394,12 +379,6 @@ impl Drop for AmdDriver {
     }
 }
 
-fn put(words: &[u32], entry: &mut [u8]) {
-    for (to, word) in entry.chunks_exact_mut(4).zip(words) {
-        to.copy_from_slice(&word.to_le_bytes());
-    }
-}
-
 impl Driver for AmdDriver {
     fn facts(&self) -> &Facts {
         &self.facts
@@ -476,48 +455,8 @@ impl Driver for AmdDriver {
         }
     }
 
-    fn export(&self, memory: &Memory) -> Result<File, GpuError> {
-        self.kernel.export(memory.handle)
-    }
-
-    fn import(&self, file: File, _bytes: u64) -> Result<Memory, GpuError> {
-        let memory = self.kernel.import(file)?;
-        self.kernel.place(memory, access::READ | access::WRITE)
-    }
-
-    fn reserve(&self, bytes: u64) -> Result<u64, GpuError> {
-        let bytes = bytes.next_multiple_of(RING_ALIGNMENT);
-        let address = self.kernel.reserve(bytes, RING_ALIGNMENT)?;
-        let nothing = access::READ | access::WRITE | access::NOTHING;
-        self.kernel
-            .bind(address, bytes, 0, 0, nothing)
-            .inspect_err(|_| self.kernel.release(address, bytes))?;
-        Ok(address)
-    }
-
     fn release(&self, address: u64, bytes: u64) {
-        let bytes = bytes.next_multiple_of(RING_ALIGNMENT);
-        let _ = self.kernel.bind(address, bytes, 0, 0, 0);
-        self.kernel.release(address, bytes);
-    }
-
-    fn bind(
-        &self,
-        address: u64,
-        bytes: u64,
-        memory: Option<(&Memory, u64)>,
-    ) -> Result<(), GpuError> {
-        let access = access::READ | access::WRITE;
-        let bytes = bytes.next_multiple_of(PAGE);
-        match memory {
-            Some((memory, offset)) => {
-                self.kernel
-                    .bind(address, bytes, memory.handle, offset, access)
-            }
-            None => self
-                .kernel
-                .bind(address, bytes, 0, 0, access | access::NOTHING),
-        }
+        self.kernel.release_empty(address, bytes);
     }
 
     fn image_layout(&self, image: &ImageDescription) -> Option<ImageLayout> {
@@ -577,64 +516,5 @@ impl Driver for AmdDriver {
         Ok(Box::new(list))
     }
 
-    fn create_queue(&self, queue_kind: u32, priority: u32) -> Result<Queue, GpuError> {
-        self.kernel.create_queue(queue_kind, priority).map(Queue)
-    }
-
-    fn close_queue(&self, queue: Queue) {
-        self.kernel.close(queue.0);
-    }
-
-    fn submit(
-        &self,
-        queue: Queue,
-        commands: &[&Native],
-        waits: &[Moment],
-        signals: &[Moment],
-    ) -> Result<(), GpuError> {
-        let mut calls = Vec::new();
-        for native in commands {
-            let list = native
-                .downcast_ref::<List>()
-                .ok_or(GpuError::Invalid("a list of another driver"))?;
-            calls.extend_from_slice(&list.calls);
-        }
-        self.kernel.submit(queue.0, &calls, waits, signals)
-    }
-
-    fn create_timeline(&self, value: u64) -> Result<Timeline, GpuError> {
-        self.kernel.create_timeline(value)
-    }
-
-    fn close_timeline(&self, timeline: Timeline) {
-        self.kernel.close(timeline.0);
-    }
-
-    fn read_timeline(&self, timeline: Timeline) -> Result<u64, GpuError> {
-        self.kernel.read_timeline(timeline)
-    }
-
-    fn signal(&self, moment: Moment) -> Result<(), GpuError> {
-        self.kernel.signal(moment)
-    }
-
-    fn wait(&self, moments: &[Moment], for_all: bool, deadline: u64) -> Result<(), GpuError> {
-        self.kernel.wait(moments, for_all, deadline)
-    }
-
-    fn export_timeline(&self, timeline: Timeline) -> Result<File, GpuError> {
-        self.kernel.export(timeline.0)
-    }
-
-    fn import_timeline(&self, file: File) -> Result<Timeline, GpuError> {
-        self.kernel.import_timeline(file)
-    }
-
-    fn clocks(&self) -> Result<[u64; 2], GpuError> {
-        self.kernel.clocks()
-    }
-
-    fn memory_use(&self) -> [u64; 2] {
-        self.kernel.memory_use()
-    }
+    kernel_calls!(List);
 }

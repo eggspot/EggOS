@@ -15,3 +15,8 @@ Everything here is our own code. These were read to learn how formats and graphi
   the words of descriptors mean (`common/ac_descriptors.c`), the numbers of formats
   (`registers/*.json`) and how large tiled images are (`addrlib/`); and AMD's published RDNA and Vega
   register references. The code, its structure and its names are our own.
+- Intel's GPUs (`src/intel/`): Intel's Programmer's Reference Manuals and Mesa's `src/intel/` (MIT
+  licence): the places of fields in commands and states (`genxml/*.xml`), what a list has to set at
+  its start and in which order (`vulkan/`), how levels, layers, samples and tiles are placed
+  (`isl/`), the numbers of formats and since when each can be used (`isl/isl_format.c`), and how
+  the shared cache is divided (`common/`). The code, its structure and its names are our own.

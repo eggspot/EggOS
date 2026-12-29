@@ -478,6 +478,10 @@ fn attempt(
             stage: shader.stage,
             shape,
             user_words: crate::ir::number(prepared.user_data.len()),
+            has_late_words: prepared
+                .user_data
+                .iter()
+                .any(|data| matches!(data, UserData::WorkgroupCount(_))),
             inputs: inputs as u16,
         },
         &arguments_used(&shader, shape, has_scratch),

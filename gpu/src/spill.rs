@@ -9,32 +9,32 @@ use alloc::vec::Vec;
 use eggos_gpu_abi::access;
 
 #[derive(Debug)]
-pub(super) struct ScratchMemory {
+pub(crate) struct SpillMemory {
     kernel: Arc<Kernel>,
     free: Lock<Vec<Memory>>,
 }
 
-/// Scratch memory that goes back when it is dropped.
+/// Such memory that goes back when it is dropped.
 #[derive(Debug)]
-pub(super) struct HeldScratch {
+pub(crate) struct HeldSpill {
     memory: Memory,
-    owner: Arc<ScratchMemory>,
+    owner: Arc<SpillMemory>,
 }
 
-impl HeldScratch {
-    pub(super) fn address(&self) -> u64 {
+impl HeldSpill {
+    pub(crate) fn address(&self) -> u64 {
         self.memory.address
     }
 }
 
-impl Drop for HeldScratch {
+impl Drop for HeldSpill {
     fn drop(&mut self) {
         self.owner.free.with(|free| free.push(self.memory));
     }
 }
 
-impl ScratchMemory {
-    pub(super) fn new(kernel: Arc<Kernel>) -> Arc<Self> {
+impl SpillMemory {
+    pub(crate) fn new(kernel: Arc<Kernel>) -> Arc<Self> {
         Arc::new(Self {
             kernel,
             free: Lock::new(Vec::new()),
@@ -43,7 +43,7 @@ impl ScratchMemory {
 
     /// The smallest that is free and large enough, or new memory. What is too small goes, since
     /// the next list will want as much as this one.
-    pub(super) fn take(self: &Arc<Self>, bytes: u64) -> Result<HeldScratch, GpuError> {
+    pub(crate) fn take(self: &Arc<Self>, bytes: u64) -> Result<HeldSpill, GpuError> {
         let (known, small) = self.free.with(|free| {
             let best = (0..free.len())
                 .filter(|&number| free[number].bytes >= bytes)
@@ -63,14 +63,14 @@ impl ScratchMemory {
                 self.kernel.allocate(bytes, MemoryPlace::Local, access)?
             }
         };
-        Ok(HeldScratch {
+        Ok(HeldSpill {
             memory,
             owner: Arc::clone(self),
         })
     }
 }
 
-impl Drop for ScratchMemory {
+impl Drop for SpillMemory {
     fn drop(&mut self) {
         for memory in self.free.with(core::mem::take) {
             self.kernel.free(&memory);

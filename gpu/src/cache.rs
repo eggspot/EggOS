@@ -152,3 +152,15 @@ impl CodeCache for ShaderCache {
         Ok(code)
     }
 }
+/// Compiles every time: for the few shaders that are a driver's own.
+pub(crate) struct NoCache;
+
+impl CodeCache for NoCache {
+    fn find(
+        &self,
+        _key: &[u8; 32],
+        make: &mut dyn FnMut() -> Result<Vec<u8>, GpuError>,
+    ) -> Result<Vec<u8>, GpuError> {
+        make()
+    }
+}

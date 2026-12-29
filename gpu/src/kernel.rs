@@ -75,6 +75,133 @@ impl Addresses {
     }
 }
 
+/// The parts of a driver that only hand on to the kernel, for one whose lists are `$list` with
+/// their `calls`.
+macro_rules! kernel_calls {
+    ($list:ty) => {
+        fn export(
+            &self,
+            memory: &$crate::driver::Memory,
+        ) -> Result<$crate::system::File, $crate::driver::GpuError> {
+            self.kernel.export(memory.handle)
+        }
+
+        fn import(
+            &self,
+            file: $crate::system::File,
+            _bytes: u64,
+        ) -> Result<$crate::driver::Memory, $crate::driver::GpuError> {
+            let memory = self.kernel.import(file)?;
+            let access = eggos_gpu_abi::access::READ | eggos_gpu_abi::access::WRITE;
+            self.kernel.place(memory, access)
+        }
+
+        fn reserve(&self, bytes: u64) -> Result<u64, $crate::driver::GpuError> {
+            self.kernel.reserve_empty(bytes)
+        }
+
+        fn bind(
+            &self,
+            address: u64,
+            bytes: u64,
+            memory: Option<(&$crate::driver::Memory, u64)>,
+        ) -> Result<(), $crate::driver::GpuError> {
+            self.kernel.bind_part(address, bytes, memory)
+        }
+
+        fn create_queue(
+            &self,
+            queue_kind: u32,
+            priority: u32,
+        ) -> Result<$crate::driver::Queue, $crate::driver::GpuError> {
+            let queue = self.kernel.create_queue(queue_kind, priority);
+            queue.map($crate::driver::Queue)
+        }
+
+        fn close_queue(&self, queue: $crate::driver::Queue) {
+            self.kernel.close(queue.0);
+        }
+
+        fn submit(
+            &self,
+            queue: $crate::driver::Queue,
+            commands: &[&$crate::driver::Native],
+            waits: &[$crate::driver::Moment],
+            signals: &[$crate::driver::Moment],
+        ) -> Result<(), $crate::driver::GpuError> {
+            let mut calls = alloc::vec::Vec::new();
+            for native in commands {
+                let list =
+                    native
+                        .downcast_ref::<$list>()
+                        .ok_or($crate::driver::GpuError::Invalid(
+                            "a list of another driver",
+                        ))?;
+                calls.extend_from_slice(&list.calls);
+            }
+            self.kernel.submit(queue.0, &calls, waits, signals)
+        }
+
+        fn create_timeline(
+            &self,
+            value: u64,
+        ) -> Result<$crate::driver::Timeline, $crate::driver::GpuError> {
+            self.kernel.create_timeline(value)
+        }
+
+        fn close_timeline(&self, timeline: $crate::driver::Timeline) {
+            self.kernel.close(timeline.0);
+        }
+
+        fn read_timeline(
+            &self,
+            timeline: $crate::driver::Timeline,
+        ) -> Result<u64, $crate::driver::GpuError> {
+            self.kernel.read_timeline(timeline)
+        }
+
+        fn signal(&self, moment: $crate::driver::Moment) -> Result<(), $crate::driver::GpuError> {
+            self.kernel.signal(moment)
+        }
+
+        fn wait(
+            &self,
+            moments: &[$crate::driver::Moment],
+            for_all: bool,
+            deadline: u64,
+        ) -> Result<(), $crate::driver::GpuError> {
+            self.kernel.wait(moments, for_all, deadline)
+        }
+
+        fn export_timeline(
+            &self,
+            timeline: $crate::driver::Timeline,
+        ) -> Result<$crate::system::File, $crate::driver::GpuError> {
+            self.kernel.export(timeline.0)
+        }
+
+        fn import_timeline(
+            &self,
+            file: $crate::system::File,
+        ) -> Result<$crate::driver::Timeline, $crate::driver::GpuError> {
+            self.kernel.import_timeline(file)
+        }
+
+        fn clocks(&self) -> Result<[u64; 2], $crate::driver::GpuError> {
+            self.kernel.clocks()
+        }
+
+        fn memory_use(&self) -> [u64; 2] {
+            self.kernel.memory_use()
+        }
+    };
+}
+pub(crate) use kernel_calls;
+
+/// What the addresses that programs fill piece by piece are multiples of, and the least piece.
+const EMPTY_ALIGNMENT: u64 = 64 << 10;
+const PAGE: u64 = 4096;
+
 /// The names of the devices there are: each GPU, by number.
 pub fn devices(system: &dyn System) -> Vec<String> {
     let mut names = system.names(abi::DIRECTORY);
@@ -250,6 +377,36 @@ impl Kernel {
             address,
         })?;
         Ok(())
+    }
+
+    /// Addresses where the GPU finds nothing until memory comes.
+    pub(crate) fn reserve_empty(&self, bytes: u64) -> Result<u64, GpuError> {
+        let bytes = bytes.next_multiple_of(EMPTY_ALIGNMENT);
+        let address = self.reserve(bytes, EMPTY_ALIGNMENT)?;
+        self.bind_part(address, bytes, None)
+            .inspect_err(|_| self.release(address, bytes))?;
+        Ok(address)
+    }
+
+    pub(crate) fn release_empty(&self, address: u64, bytes: u64) {
+        let bytes = bytes.next_multiple_of(EMPTY_ALIGNMENT);
+        let _ = self.bind(address, bytes, 0, 0, 0);
+        self.release(address, bytes);
+    }
+
+    /// Puts memory, or nothing, at a part of such addresses.
+    pub(crate) fn bind_part(
+        &self,
+        address: u64,
+        bytes: u64,
+        memory: Option<(&Memory, u64)>,
+    ) -> Result<(), GpuError> {
+        let access = abi::access::READ | abi::access::WRITE;
+        let bytes = bytes.next_multiple_of(PAGE);
+        match memory {
+            Some((memory, offset)) => self.bind(address, bytes, memory.handle, offset, access),
+            None => self.bind(address, bytes, 0, 0, access | abi::access::NOTHING),
+        }
     }
 
     pub fn export(&self, handle: u32) -> Result<File, GpuError> {

@@ -1,10 +1,10 @@
 //! What a compiled shader needs besides its code, as bytes for the cache on disk.
 
+use crate::stored::{PROMISES, Reader, flags};
 use alloc::vec::Vec;
 use eggos_shader_compiler::amd::{
     Compiled, ComputeFacts, FragmentFacts, Passed, StageFacts, UserData, VertexFacts,
 };
-use eggos_shader_compiler::ir::DepthPromise;
 
 const USER_KINDS: [UserData; 11] = [
     UserData::Table(0),
@@ -43,19 +43,6 @@ fn user_data(kind: u32, detail: u32) -> UserData {
         Some(other) => *other,
         None => UserData::AttributeRing,
     }
-}
-
-const PROMISES: [DepthPromise; 4] = [
-    DepthPromise::Any,
-    DepthPromise::Greater,
-    DepthPromise::Less,
-    DepthPromise::Unchanged,
-];
-
-fn flags(all: &[bool]) -> u32 {
-    all.iter().enumerate().fold(0, |mask, (place, &is_set)| {
-        mask | u32::from(is_set) << place
-    })
 }
 
 /// The bytes that [`load`] makes the same of again.
@@ -119,29 +106,9 @@ pub(super) fn store(compiled: &Compiled) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-struct Reader<'a> {
-    left: &'a [u8],
-}
-
-impl Reader<'_> {
-    fn word(&mut self) -> Option<u32> {
-        let (first, left) = self.left.split_first_chunk::<4>()?;
-        self.left = left;
-        Some(u32::from_le_bytes(*first))
-    }
-
-    fn many(&mut self) -> Option<Vec<u32>> {
-        let count = self.word()? as usize;
-        if count > self.left.len() / 4 {
-            return None;
-        }
-        (0..count).map(|_| self.word()).collect()
-    }
-}
-
 /// The shader that `bytes` hold, if they are whole.
 pub(super) fn load(bytes: &[u8]) -> Option<Compiled> {
-    let mut reader = Reader { left: bytes };
+    let mut reader = Reader::of(bytes);
     let mut next = || reader.word();
     let run_words = next()?;
     let scalars = next()? as u16;
@@ -207,7 +174,7 @@ pub(super) fn load(bytes: &[u8]) -> Option<Compiled> {
         .map(|_| Some(user_data(reader.word()?, reader.word()?)))
         .collect();
     let code = reader.many()?;
-    reader.left.is_empty().then_some(Compiled {
+    reader.is_at_end().then_some(Compiled {
         code,
         run_words,
         scalars,
@@ -223,6 +190,7 @@ pub(super) fn load(bytes: &[u8]) -> Option<Compiled> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eggos_shader_compiler::ir::DepthPromise;
 
     #[test]
     fn a_shader_comes_back_as_it_was() {

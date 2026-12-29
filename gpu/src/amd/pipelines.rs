@@ -4,10 +4,10 @@
 use super::AmdDriver;
 use super::code::{load, store};
 use super::formats::{FetchedFormat, careful_export, fetched_format, written_format};
-use super::heap::Piece;
 use super::words::{Drawing, Words, halves};
 use crate::cache::key_of;
 use crate::driver::{CodeCache, GpuError, RenderParts};
+use crate::near::Piece;
 use crate::pipeline::{Factor, RenderState};
 use alloc::vec::Vec;
 use eggos_shader_compiler::amd::{
